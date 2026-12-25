@@ -38,6 +38,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <unordered_map>
 #include <vector>
@@ -584,11 +585,14 @@ static_assert(!fuller(10, 10) && !fuller(0, 10) && fuller(11, 10));
 // place, or `old` was not placed in a pool's heap. (LarpCity PR #5691.)
 static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old, D3D12_RESOURCE_STATES state,
                        ID3D12Resource** texture, UINT64* bytes, Refusal& refusal) {
-    Piece* from = piece_of(old);
+    const auto release = [](Piece* piece) { piece->Release(); };
+    // Keep the source's placement alive across the allocator's same-pool
+    // search, including a failure or exception. The old resource and its
+    // piece remain unchanged.
+    std::unique_ptr<Piece, decltype(release)> from(piece_of(old), release);
     if (!from) return E_FAIL;
     const int pool = from->pool;
     ID3D12Heap* const old_heap = from->heap;
-    from->Release();
     if (pool < 0 || pool == 1) return E_FAIL;
 #if defined(_MSC_VER) || !defined(_WIN32)
     const D3D12_RESOURCE_DESC desc = old->GetDesc();
@@ -602,12 +606,14 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
     in.CustomPool = heaps->pools[pool];
     in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
     D3D12MA::Allocation* allocation = nullptr;
-    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
+    HRESULT hr = heaps->allocator->LarpAllocateMemoryFromFullerHeap(&in, &info, from->allocation, &allocation);
     if (FAILED(hr)) {
         if (hr == E_OUTOFMEMORY) refusal = Refusal::NoFit; // NEVER_ALLOCATE
         return hr;
     }
-    // Only into a heap that holds more than the one it leaves, or the move frees nothing.
+    // The allocator checked the exact hole and density while searching.
+    // Keep the original check of registered pieces too: creation/retirement
+    // can race after its lock is released, and not all allocations are pieces yet.
     bool denser = false;
     try {
         if (allocation->GetHeap() != old_heap) {

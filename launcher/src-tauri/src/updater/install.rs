@@ -524,52 +524,51 @@ mod tests {
 
     #[test]
     fn rollback_targets_the_configured_core_without_migrating_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path();
-        let current = base.join("vodka-launcher.exe");
-        let sibling = base.join("vodka.exe");
-        let chosen = base.join("separate/vodka.exe");
-        let other = base.join("game.exe");
-        fs::create_dir(base.join("separate")).unwrap();
-        for path in [&sibling, &chosen, &other] {
-            fs::write(path, b"fixture").unwrap();
-        }
-        assert_eq!(rollback_root(base, &current, Path::new("")).unwrap(), base);
-        assert!(rollback_root(base, &current, &other).is_err());
-        assert!(rollback_root(base, &current, Path::new("vodka.exe")).is_err());
-        let file = base.join("launcher-config.json");
-        let mut before = b"\xef\xbb\xbf".to_vec();
-        serde_json::to_writer(
-            &mut before,
-            &serde_json::json!({
-                "paths":{"larpExe": chosen}, "futureSetting": true
-            }),
-        )
-        .unwrap();
-        fs::write(&file, &before).unwrap();
-        let err = rollback_root(base, &current, &chosen).unwrap_err();
-        assert!(err.to_string().contains("reopen VODKA"));
-        assert_eq!(fs::read(&file).unwrap(), before);
-        let before = &before[3..];
-        fs::write(&file, before).unwrap();
-        assert_eq!(
-            rollback_root(base, &current, &chosen).unwrap(),
-            base.join("separate")
-        );
-        assert!(rollback_root(base, &current, &sibling).is_err());
-        assert!(rollback_root(base, &current, Path::new("")).is_err());
-        assert_eq!(fs::read(&file).unwrap(), before);
-        // A second validation runs after download. A deleted config or an
-        // empty selection cannot authorize writes beside the previous path.
-        fs::remove_file(&file).unwrap();
-        for blank in [None, Some(r#"{"paths":{"larpExe":""}}"#), Some("{}")] {
-            if let Some(json) = blank {
-                fs::write(&file, json).unwrap();
+        super::super::tests::isolated_profile(|base| {
+            let current = base.join("vodka-launcher.exe");
+            let sibling = base.join("vodka.exe");
+            let chosen = base.join("install/vodka.exe");
+            let other = base.join("game.exe");
+            for path in [&sibling, &chosen, &other] {
+                fs::write(path, b"fixture").unwrap();
             }
-            assert!(rollback_root(base, &current, &chosen).is_err());
-            assert_eq!(rollback_root(base, &current, &sibling).unwrap(), base);
-            assert_eq!(rollback_root(base, &current, Path::new("")).unwrap(), base);
-        }
+            assert!(rollback_root(base, &current, Path::new("")).is_err());
+            assert!(rollback_root(base, &current, &other).is_err());
+            assert!(rollback_root(base, &current, Path::new("vodka.exe")).is_err());
+            let file = base.join("launcher-config.json");
+            let mut before = b"\xef\xbb\xbf".to_vec();
+            serde_json::to_writer(
+                &mut before,
+                &serde_json::json!({
+                    "paths":{"larpExe": chosen}, "futureSetting": true
+                }),
+            )
+            .unwrap();
+            fs::write(&file, &before).unwrap();
+            let err = rollback_root(base, &current, &chosen).unwrap_err();
+            assert!(err.to_string().contains("reopen VODKA"));
+            assert_eq!(fs::read(&file).unwrap(), before);
+            let before = &before[3..];
+            fs::write(&file, before).unwrap();
+            assert_eq!(
+                rollback_root(base, &current, &chosen).unwrap(),
+                base.join("install")
+            );
+            assert!(rollback_root(base, &current, &sibling).is_err());
+            assert!(rollback_root(base, &current, Path::new("")).is_err());
+            assert_eq!(fs::read(&file).unwrap(), before);
+            // A second validation runs after download. A deleted config or an
+            // empty selection cannot authorize writes beside the previous path.
+            fs::remove_file(&file).unwrap();
+            for blank in [None, Some(r#"{"paths":{"larpExe":""}}"#), Some("{}")] {
+                if let Some(json) = blank {
+                    fs::write(&file, json).unwrap();
+                }
+                assert!(rollback_root(base, &current, &chosen).is_err());
+                assert!(rollback_root(base, &current, &sibling).is_err());
+                assert!(rollback_root(base, &current, Path::new("")).is_err());
+            }
+        });
     }
 
     #[test]

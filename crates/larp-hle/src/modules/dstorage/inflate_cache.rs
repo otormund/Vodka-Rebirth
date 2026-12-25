@@ -5,7 +5,8 @@ use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::Duration;
 
 const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
@@ -33,6 +34,9 @@ struct Shard {
     used: usize,
     order: VecDeque<Key>,
     data: HashMap<Key, (Arc<Vec<u8>>, bool)>,
+    // A cold decode owns the key, not the shard. Allocate a notification
+    // only when another worker is actually ready to inflate the same block.
+    inflating: HashMap<Key, Option<Arc<Finished>>>,
 }
 
 impl Shard {
@@ -72,6 +76,76 @@ impl Shard {
         self.used += cost;
         self.data.insert(key, (value, false));
     }
+}
+
+// Keep the registry bounded even with an unusually large manual worker count.
+// After a short wait a delayed owner must not hold up another worker's request.
+const MAX_INFLATING: usize = 64;
+const JOIN_BUDGET: Duration = Duration::from_millis(2);
+
+#[derive(Default)]
+struct Finished {
+    done: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Finished {
+    fn join(&self, bucket: &Mutex<Shard>, key: &Key, budget: Duration) -> Option<Arc<Vec<u8>>> {
+        let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        let budget = tests::JOIN_PROBE.take().map_or(budget, |(entered, budget)| {
+            assert!(!*done, "the owner must still be inflating");
+            entered.send(()).unwrap();
+            budget
+        });
+        let (done, _) = self.changed.wait_timeout_while(done, budget, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        drop(done);
+        // Recheck even on timeout: the owner (or a disk promotion) may have
+        // inserted just before the deadline. The notification retains no decoded data.
+        let mut shard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+        if under_pressure() { return None; }
+        shard.get(key)
+    }
+}
+
+struct Owner<'a> {
+    bucket: &'a Mutex<Shard>,
+    key: Key,
+}
+
+impl Drop for Owner<'_> {
+    fn drop(&mut self) {
+        // Drop on success, allocation error, replay or unwind alike. A waiter
+        // seeing a failed/evicted block retries with its own compressed source.
+        let follower = self.bucket.lock().unwrap_or_else(|e| e.into_inner())
+            .inflating.remove(&self.key).flatten();
+        if let Some(follower) = follower {
+            *follower.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            follower.changed.notify_all();
+        }
+    }
+}
+
+enum Turn<'a> {
+    Hit(Arc<Vec<u8>>),
+    Owner(Owner<'a>),
+    Join(Arc<Finished>),
+    Independent,
+}
+
+fn turn(bucket: &Mutex<Shard>, key: Key) -> Turn<'_> {
+    let mut shard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+    if under_pressure() { return Turn::Independent; }
+    if let Some(bytes) = shard.get(&key) { return Turn::Hit(bytes); }
+    if let Some(follower) = shard.inflating.get_mut(&key) {
+        return Turn::Join(Arc::clone(follower.get_or_insert_with(Default::default)));
+    }
+    if shard.inflating.len() >= MAX_INFLATING || shard.inflating.try_reserve(1).is_err() {
+        return Turn::Independent;
+    }
+    shard.inflating.insert(key, None);
+    Turn::Owner(Owner { bucket, key })
 }
 
 /// The most a worker keeps in evicted buffers for its next outputs, beside
@@ -208,7 +282,18 @@ fn allocate_output(
     Ok(data)
 }
 
+#[cfg(test)]
+static INFLATE_CALLS: AtomicU64 = AtomicU64::new(0);
+
 fn inflate_uninit(source: &[u8], data: &mut Vec<u8>, size: usize) -> Result<(), HRESULT> {
+    #[cfg(test)]
+    {
+        if let Some((entered, resume)) = tests::INFLATE_GATE.take() {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        INFLATE_CALLS.fetch_add(1, Relaxed);
+    }
     let _zone = larp_tracy::zone!("dstorage: inflate");
     super::stats::timed(super::Phase::Inflate, || {
         debug_assert!(data.is_empty());
@@ -276,7 +361,10 @@ pub(super) fn release_decoded() {
     if let Some(shards) = CACHE.get() {
         for shard in shards {
             let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
-            let old = std::mem::take(&mut *guard);
+            // Owners may be inside allocate_output's pressure retry right now.
+            // Preserve their bounded reservations (they hold no decoded bytes).
+            let inflating = std::mem::take(&mut guard.inflating);
+            let old = std::mem::replace(&mut *guard, Shard { inflating, ..Shard::default() });
             drop(guard);
             drop(old);
         }
@@ -434,6 +522,21 @@ impl Miss {
             };
             data.truncate(n);
             return Ok(Entry::Uncached(data));
+        };
+        // Both workers can miss RAM and the persistent store before either
+        // finishes reading. Coalesce here, without a lock across I/O, decode,
+        // release_decoded, destination writes, or any uncacheable/replay path.
+        let bucket = shard(&key);
+        let _owner = match turn(bucket, key) {
+            Turn::Hit(bytes) => return Ok(Entry::Decoded(bytes)),
+            Turn::Owner(owner) => Some(owner),
+            Turn::Join(finished) => {
+                if let Some(bytes) = finished.join(bucket, &key, JOIN_BUDGET) {
+                    return Ok(Entry::Decoded(bytes));
+                }
+                None
+            }
+            Turn::Independent => None,
         };
         let releases = RELEASES.load(Relaxed);
         let mut data = match take_spare(size, limit) {
@@ -661,10 +764,13 @@ pub(super) mod tests {
     };
     use super::*;
     use std::cell::Cell;
+    use std::sync::mpsc::{self, Receiver, Sender};
 
     thread_local! {
         pub(in super::super) static NOTIFIED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
         pub(in super::super) static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+        pub(super) static INFLATE_GATE: Cell<Option<(Sender<()>, Receiver<()>)>> = const { Cell::new(None) };
+        pub(super) static JOIN_PROBE: Cell<Option<(Sender<()>, Duration)>> = const { Cell::new(None) };
     }
 
     fn compressed(len: usize) -> Vec<u8> {
@@ -1225,6 +1331,189 @@ pub(super) mod tests {
         insert_and_collect(&bucket, key(9000), &Arc::new(vec![9; 8]), budget, &mut retired);
         assert!(retired.is_empty());
         assert!(Arc::ptr_eq(&bucket.lock().unwrap().get(&key(9000)).unwrap(), &decoded));
+    }
+
+    // Both workers have already missed before either finishes its source read.
+    // Finishing the second read must not inflate an already-published block.
+    #[test]
+    fn overlapping_misses_reuse_the_first_verified_inflate() {
+        if !alone("LARP_TEST_INFLATE_OVERLAP") { return; }
+        let bytes = compressed(8192);
+        let (req, _) = memory_request(&bytes, 8192);
+        let Lookup::Miss(first) = lookup_with_limit(&req, MIB) else { panic!("cold cache") };
+        let (ready, go) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                let (req, _) = memory_request(&bytes, 8192);
+                let Lookup::Miss(miss) = lookup_with_limit(&req, MIB) else { panic!("early hit") };
+                ready.wait();
+                go.wait();
+                let Entry::Decoded(value) = miss.serve(&req, SourceBytes::Memory(&bytes)).unwrap()
+                    else { panic!("valid decode") };
+                value
+            });
+            ready.wait();
+            let Entry::Decoded(value) = first.serve(&req, SourceBytes::Memory(&bytes)).unwrap()
+                else { panic!("valid decode") };
+            go.wait();
+            let joined = second.join().unwrap();
+            assert_eq!(value.as_slice(), &[0x33; 8192]);
+            assert!(Arc::ptr_eq(&value, &joined), "same overlapping miss inflated twice");
+            assert_eq!(INFLATE_CALLS.load(Relaxed), 1, "only the owner inflated");
+        });
+    }
+
+    // Hold the first serve inside inflate_uninit, after it has registered
+    // ownership but before it has decoded or published anything. The second
+    // serve must enter Finished::join with `done` locked and still false.
+    // Deliberately replace the test worker's 2 ms budget so the test controls
+    // whether to release the owner or force an immediate timeout, irrespective
+    // of scheduling latency. Neither hook is present in a production build.
+    fn simultaneous_serves(expire_join: bool) {
+        const SIZE: usize = 8192;
+        const WATCHDOG: Duration = Duration::from_secs(30);
+        let bytes = compressed(SIZE);
+        let (_, key) = memory_request(&bytes, SIZE);
+        let serve = || {
+            let (req, _) = memory_request(&bytes, SIZE);
+            let Lookup::Miss(miss) = lookup_with_limit(&req, MIB) else { panic!("early cache hit") };
+            let Entry::Decoded(value) = miss.serve(&req, SourceBytes::Memory(&bytes)).unwrap()
+                else { panic!("valid decode") };
+            value
+        };
+        std::thread::scope(|scope| {
+            let (entered, owner_entered) = mpsc::channel();
+            let (resume_owner, resume) = mpsc::channel();
+            let owner = scope.spawn(move || {
+                INFLATE_GATE.set(Some((entered, resume)));
+                serve()
+            });
+            owner_entered.recv_timeout(WATCHDOG).unwrap();
+            let (entered, join_entered) = mpsc::channel();
+            let follower = scope.spawn(move || {
+                let budget = if expire_join { Duration::ZERO } else { WATCHDOG };
+                JOIN_PROBE.set(Some((entered, budget)));
+                serve()
+            });
+            join_entered.recv_timeout(WATCHDOG).expect("second serve must join the live flight");
+            let followed = if expire_join {
+                // The follower must finish independently while the owner is
+                // still blocked, rather than wait indefinitely or return an
+                // unverified, partially decoded output.
+                let value = follower.join().unwrap();
+                assert_eq!(INFLATE_CALLS.load(Relaxed), 1);
+                assert!(shard(&key).lock().unwrap().inflating.contains_key(&key));
+                resume_owner.send(()).unwrap();
+                value
+            } else {
+                // The owner's completion must wake the follower and return
+                // the same verified Arc, without a second call to the decoder.
+                resume_owner.send(()).unwrap();
+                follower.join().unwrap()
+            };
+            let owned = owner.join().unwrap();
+            assert_eq!(owned.as_slice(), &[0x33; SIZE]);
+            assert_eq!(followed.as_slice(), owned.as_slice());
+            assert_eq!(INFLATE_CALLS.load(Relaxed), if expire_join { 2 } else { 1 });
+            assert_eq!(Arc::ptr_eq(&owned, &followed), !expire_join);
+            let mut shard = shard(&key).lock().unwrap();
+            assert!(!shard.inflating.contains_key(&key));
+            assert!(Arc::ptr_eq(&shard.get(&key).unwrap(), &followed), "cache retains the first published value");
+            assert_eq!((shard.used, shard.data.len()), (followed.capacity(), 1));
+        });
+    }
+
+    #[test]
+    fn simultaneous_serves_wait_for_the_live_owners_verified_output() {
+        if !alone("LARP_TEST_INFLATE_WAIT_OWNER") { return; }
+        simultaneous_serves(false);
+    }
+
+    #[test]
+    fn simultaneous_serves_allow_timeout_fallback_to_finish_before_the_owner() {
+        if !alone("LARP_TEST_INFLATE_JOIN_TIMEOUT") { return; }
+        simultaneous_serves(true);
+    }
+
+    #[test]
+    fn same_key_joins_a_live_owner_but_another_key_in_that_shard_can_inflate() {
+        let bucket = Mutex::new(Shard::default());
+        let Turn::Owner(owner) = turn(&bucket, key(1)) else { panic!("first owner") };
+        let (registered, waiting) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let follower = scope.spawn(|| {
+                let Turn::Join(event) = turn(&bucket, key(1)) else { panic!("duplicate owner") };
+                // Same shard, different key: no suspension behind the first owner.
+                let Turn::Owner(other) = turn(&bucket, key(2)) else { panic!("unrelated owner") };
+                drop(other);
+                assert!(event.join(&bucket, &key(1), Duration::ZERO).is_none());
+                registered.send(()).unwrap();
+                event.join(&bucket, &key(1), Duration::from_secs(5)).expect("published value")
+            });
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            let bytes = Arc::new(vec![42; 8]);
+            bucket.lock().unwrap().insert(key(1), bytes.clone(), MIB, &mut Vec::new());
+            drop(owner);
+            assert!(Arc::ptr_eq(&bytes, &follower.join().unwrap()));
+        });
+        assert!(bucket.lock().unwrap().inflating.is_empty());
+    }
+
+    #[test]
+    fn abandoned_owner_wakes_waiters_without_negative_caching_or_stealing_a_slot() {
+        let bucket = Mutex::new(Shard::default());
+        let Turn::Owner(owner) = turn(&bucket, key(8)) else { panic!("first owner") };
+        let Turn::Join(event) = turn(&bucket, key(8)) else { panic!("duplicate owner") };
+        drop(owner); // same RAII path as an allocation failure or failed inflate/replay
+        assert!(*event.done.lock().unwrap());
+        assert!(event.join(&bucket, &key(8), Duration::ZERO).is_none());
+        let Turn::Owner(retry) = turn(&bucket, key(8)) else { panic!("negative cache") };
+        assert!(matches!(turn(&bucket, key(8)), Turn::Join(_)));
+        drop(retry);
+        assert!(bucket.lock().unwrap().inflating.is_empty());
+    }
+
+    #[test]
+    fn failed_inflate_preserves_private_replay_and_next_attempt() {
+        if !alone("LARP_TEST_INFLATE_PRIVATE_FAILURE") { return; }
+        let mut bytes = compressed(8192);
+        *bytes.last_mut().unwrap() ^= 1;
+        let (req, key) = memory_request(&bytes, 8192);
+        for _ in 0..2 {
+            let Lookup::Miss(miss) = lookup_with_limit(&req, MIB) else { panic!("cached failure") };
+            assert!(matches!(miss.serve(&req, SourceBytes::Memory(&bytes)).unwrap(), Entry::Replay(_)));
+            let shard = shard(&key).lock().unwrap();
+            assert!(!shard.inflating.contains_key(&key));
+            assert!(!shard.data.contains_key(&key));
+        }
+        assert_eq!(INFLATE_CALLS.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn full_flight_table_bounds_tracking_and_still_joins_known_keys() {
+        let bucket = Mutex::new(Shard::default());
+        let owners: Vec<_> = (0..MAX_INFLATING as u64).map(|i| {
+            let Turn::Owner(owner) = turn(&bucket, key(i)) else { panic!("owner {i}") };
+            owner
+        }).collect();
+        assert!(matches!(turn(&bucket, key(0)), Turn::Join(_)));
+        assert!(matches!(turn(&bucket, key(MAX_INFLATING as u64)), Turn::Independent));
+        drop(owners);
+        assert!(bucket.lock().unwrap().inflating.is_empty());
+    }
+
+    #[test]
+    fn memory_reclaim_does_not_replace_a_live_flight_or_keep_its_bytes() {
+        if !alone("LARP_TEST_INFLATE_OWNER_RECLAIM") { return; }
+        let k = key(42);
+        let bucket = shard(&k);
+        let Turn::Owner(owner) = turn(bucket, k) else { panic!("first owner") };
+        let Turn::Join(event) = turn(bucket, k) else { panic!("duplicate owner") };
+        release_decoded();
+        let Turn::Join(after) = turn(bucket, k) else { panic!("lost reservation") };
+        assert!(Arc::ptr_eq(&event, &after));
+        drop(owner);
+        assert!(after.join(bucket, &k, Duration::ZERO).is_none());
     }
 
     #[test]

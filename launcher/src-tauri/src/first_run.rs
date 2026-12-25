@@ -121,7 +121,7 @@ mod tests {
         let first = load_bootstrap(&state).unwrap();
         assert!(first.first_run);
         assert!(!first.config_path.exists());
-        Config::default().save(temp.path()).unwrap();
+        first.config.save(temp.path()).unwrap();
         assert!(!load_bootstrap(&state).unwrap().first_run);
         fs::write(first.config_path, b"{").unwrap();
         let broken = load_bootstrap(&state).unwrap();

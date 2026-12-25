@@ -139,11 +139,11 @@ fn first_import_and_legacy_restore_without_active_tree_return_no_undo_id() {
 fn manual_and_update_backups_preserve_dates_and_do_not_migrate_config() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path();
-    let data = base.join("custom-data");
+    let data = base.join("data");
     let title = data.join(TITLE);
     let config = base.join("launcher-config.json");
     let bytes = serde_json::to_vec(&serde_json::json!({
-        "paths": { "dataDir": data }, "language": "unknown", "future": 1
+        "paths": { "dataDir": data, "cacheDir": base.join("cache") }, "language": "unknown", "future": 1
     }))
     .unwrap();
     write(&config, &bytes);

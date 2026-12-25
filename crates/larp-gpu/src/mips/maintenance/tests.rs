@@ -7,10 +7,14 @@ const NAME: Name = Name {
 };
 
 fn fixture(aliases: usize, loaded: bool) -> (Mips, Arc<Hosted>, Vec<u64>) {
+    fixture_on_heap(aliases, loaded, 7)
+}
+
+fn fixture_on_heap(aliases: usize, loaded: bool, heap: u64) -> (Mips, Arc<Hosted>, Vec<u64>) {
     let mut m = Mips::default();
     let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
     let shape = crate::texevents::handle_shape(&key, 0).unwrap();
-    let source = Hosted::for_compaction_test(7);
+    let source = Hosted::for_compaction_test(heap);
     source.set_sent(1);
     let mut handles = Vec::new();
     for _ in 0..aliases {
@@ -56,6 +60,53 @@ fn fixture(aliases: usize, loaded: bool) -> (Mips, Arc<Hosted>, Vec<u64>) {
         m.store.by_name.get_mut(&NAME).unwrap().users = aliases as u32;
     }
     (m, source, handles)
+}
+
+#[test]
+fn sparse_heap_ranks_match_first_position_for_every_page_length() {
+    let page: Vec<_> = (0..COMPACT_HEAPS as u64)
+        .map(|n| if n % 7 == 0 { u64::MAX } else { n % 37 })
+        .collect();
+    for len in 0..=page.len() {
+        let sparse = &page[..len];
+        let rank = sparse_heap_ranks(sparse);
+        for heap in (0..=64).chain([u64::MAX]) {
+            assert_eq!(rank(heap), sparse.iter().position(|&h| h == heap));
+        }
+    }
+}
+
+#[test]
+fn candidate_scan_preserves_rank_then_handle_order_and_alias_groups() {
+    let (mut m, _, aliases) = fixture(2, false);
+    let mut add = |heap| {
+        let (mut other, _, _) = fixture_on_heap(1, true, heap);
+        insert(&mut m, other.slots[0].record.take().unwrap())
+    };
+    let first = add(42);
+    let _absent = add(99);
+    let busy = add(42);
+    let second = add(42);
+    let priority = add(11);
+    record(&mut m, busy)
+        .unwrap()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .objects = 1;
+    let lock = RwLock::new(Some(m));
+    let order = candidates(&lock, &[11, 42, 11, 7, 42], Caller::Worker).unwrap();
+    let actual: Vec<_> = order
+        .into_iter()
+        .map(|g| {
+            let handles = g.handles.into_iter().map(|m| m.handle).collect::<Vec<_>>();
+            (g.rank, handles)
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [(0, vec![priority]), (1, vec![first]), (1, vec![second]), (3, aliases)]
+    );
 }
 
 fn plan(m: Mips) -> (Mips, Placement) {

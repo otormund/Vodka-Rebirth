@@ -140,6 +140,24 @@ mod tests {
             .join("vodka-launcher.exe");
         fs::create_dir(exe.parent().unwrap()).unwrap();
         fs::write(&exe, b"fixture").unwrap();
+        // ShellLink expands a DOS 8.3 TEMP alias in the target. Use the normal
+        // absolute local path that a launcher obtains from current_exe.
+        #[cfg(windows)]
+        let exe = {
+            let path = exe.canonicalize().unwrap();
+            let mut parts = path.components();
+            match parts.next() {
+                Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+                    std::path::Prefix::VerbatimDisk(drive) => {
+                        let mut absolute = PathBuf::from(format!("{}:", drive as char));
+                        absolute.push(parts.as_path());
+                        absolute
+                    }
+                    _ => exe,
+                },
+                _ => exe,
+            }
+        };
         (desktop, exe)
     }
 

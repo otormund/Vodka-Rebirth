@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
+use std::time::SystemTime;
 
 use larp_game::sgd5;
 use larp_shader::Container;
@@ -28,6 +29,151 @@ fn reserve(buf: &mut Vec<u8>, size: usize) -> io::Result<()> {
 // kind and size in an SGD5 record or the rest of a raw DXBC header.
 const BEFORE: usize = 6;
 const AFTER: usize = 31;
+
+// Discovery has one scanner. Keep at most 4 MiB of speculative candidate
+// bytes and their index, in addition to the existing scan/read buffer. A
+// large or fragmented span is still read in full by the old second pass.
+const CACHE_LIMIT: usize = 4 * BLOCK;
+const CACHE_RANGES: usize = 128;
+const CACHE_BYTES: usize = CACHE_LIMIT - CACHE_RANGES * size_of::<CachedRange>();
+
+struct CachedRange {
+    source: Range<usize>,
+    offset: usize,
+}
+
+#[derive(Default)]
+struct ReadCache {
+    bytes: Vec<u8>,
+    ranges: Vec<CachedRange>,
+    stopped: bool,
+}
+
+impl ReadCache {
+    // Calls arrive in scan order (with the small window overlap). Never
+    // claim a missing prefix or gap as cached, even if later discovery merges
+    // two spans. Such a span takes the normal second-pass read instead.
+    fn remember(&mut self, start: usize, data: &[u8]) {
+        if self.stopped {
+            return;
+        }
+        let end = start + data.len();
+        let next = self
+            .ranges
+            .last()
+            .map_or(start, |r| r.source.end.max(start));
+        if next >= end {
+            return;
+        }
+        let end = end.min(next + CACHE_BYTES - self.bytes.len());
+        if next >= end {
+            self.stopped = true;
+            return;
+        }
+        let adjacent = self.ranges.last().is_some_and(|r| r.source.end == next);
+        let needed = self.bytes.len() + end - next;
+        let capacity = needed
+            .max(self.bytes.capacity().saturating_mul(2))
+            .min(CACHE_BYTES);
+        // The cache is optional. Allocation failure must not make an input
+        // unreadable; the original fallible reserve/read still handles misses.
+        if (!adjacent
+            && (self.ranges.len() == CACHE_RANGES || self.ranges.try_reserve_exact(1).is_err()))
+            || (needed > self.bytes.capacity()
+                && self
+                    .bytes
+                    .try_reserve_exact(capacity - self.bytes.len())
+                    .is_err())
+        {
+            self.stopped = true;
+            return;
+        }
+        let offset = self.bytes.len();
+        self.bytes
+            .extend_from_slice(&data[next - start..end - start]);
+        if adjacent {
+            self.ranges
+                .last_mut()
+                .expect("adjacent cached range")
+                .source
+                .end = end;
+        } else {
+            self.ranges.push(CachedRange {
+                source: next..end,
+                offset,
+            });
+        }
+    }
+
+    fn get(&self, span: Range<usize>) -> Option<&[u8]> {
+        let range = self
+            .ranges
+            .get(self.ranges.partition_point(|r| r.source.end <= span.start))?;
+        if span.start < range.source.start || span.end > range.source.end {
+            return None;
+        }
+        let offset = range.offset + span.start - range.source.start;
+        self.bytes.get(offset..offset + span.len())
+    }
+
+    fn window(&mut self, left: usize, data: &[u8], raw: &[Range<usize>], packed: &[Range<usize>]) {
+        let right = left + data.len();
+        fn overlaps(
+            spans: &[Range<usize>],
+            left: usize,
+            right: usize,
+        ) -> impl Iterator<Item = &Range<usize>> {
+            spans[spans.partition_point(|r| r.end <= left)..]
+                .iter()
+                .take_while(move |r| r.start < right)
+        }
+        let mut raw = overlaps(raw, left, right).peekable();
+        let mut packed = overlaps(packed, left, right).peekable();
+        while !self.stopped {
+            let span = match (raw.peek(), packed.peek()) {
+                (Some(a), Some(b)) if a.start <= b.start => raw.next(),
+                (_, Some(_)) => packed.next(),
+                (Some(_), None) => raw.next(),
+                (None, None) => break,
+            }
+            .expect("nonempty iterator");
+            let start = span.start.max(left);
+            let end = span.end.min(right);
+            self.remember(start, &data[start - left..end - left]);
+        }
+    }
+}
+
+fn open_for_scan(path: &Path) -> io::Result<(File, bool)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ: no open data writer, writable mapping or DELETE
+        // access may coexist with this handle. Retain the same handle across
+        // both passes. If the file is busy, preserve the ordinary read path.
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+        {
+            return Ok((file, true));
+        }
+    }
+    // Other platforms have no portable mandatory deny-write/delete open.
+    // A shared handle must not serve old first-pass bytes.
+    File::open(path).map(|file| (file, false))
+}
+
+fn same_metadata(file: &File, len: u64, modified: Option<SystemTime>) -> bool {
+    // Additional check for the deny-write/delete handle, never a substitute
+    // for its sharing restriction. Inconclusive metadata takes the old read
+    // path; length and timestamp alone don't detect every concurrent change.
+    modified.is_some()
+        && file
+            .metadata()
+            .is_ok_and(|m| m.len() == len && m.modified().ok() == modified)
+}
 
 // Nearby candidates share a read. Never split an overlapping pair:
 // a nested marker must be visited only once, in its original order.
@@ -59,8 +205,11 @@ fn visit_slice(data: &[u8], packed: bool, emit: &mut impl FnMut(Cow<'_, [u8]>) -
 
 /// Stop reading candidates as soon as the downstream queue declines a record.
 pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) -> io::Result<()> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
+    let (mut file, stable) = open_for_scan(path)?;
+    let metadata = file.metadata()?;
+    let original_len = metadata.len();
+    let modified = metadata.modified().ok();
+    let len = original_len;
     if len > MAX_FILE {
         return Ok(());
     }
@@ -75,18 +224,27 @@ pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) ->
         visit_slice(&data, false, &mut emit);
         return Ok(());
     }
-    scan(&mut file, len, emit)
+    scan(
+        &mut file,
+        len,
+        emit,
+        stable && modified.is_some(),
+        |file, len| Ok(original_len == len as u64 && same_metadata(file, original_len, modified)),
+    )
 }
 
-fn scan(
-    input: &mut (impl Read + Seek),
+fn scan<R: Read + Seek>(
+    input: &mut R,
     mut len: usize,
     mut emit: impl FnMut(Cow<'_, [u8]>) -> bool,
+    cache_allowed: bool,
+    mut unchanged: impl FnMut(&mut R, usize) -> io::Result<bool>,
 ) -> io::Result<()> {
     let mut raw = Vec::new();
     let mut packed = Vec::new();
     let mut archive = false;
     let mut buf = Vec::new();
+    let mut cache = ReadCache::default();
     reserve(&mut buf, len.min(BLOCK + BEFORE + AFTER))?;
     let mut previous = 0;
     let mut start = 0usize;
@@ -129,9 +287,13 @@ fn scan(
                 cover(&mut packed, at - BEFORE..at + size);
             }
         }
+        if cache_allowed && !cache.stopped {
+            cache.window(left, data, &raw, &packed);
+        }
         start = until;
     }
 
+    let mut reuse = cache_allowed;
     for (spans, is_packed) in [(&packed, true), (&raw, false)] {
         if is_packed && !archive {
             continue;
@@ -140,12 +302,27 @@ fn scan(
             if range.start >= len {
                 break;
             }
+            let end = range.end.min(len);
+            if reuse && let Some(data) = cache.get(range.start..end) {
+                if unchanged(input, len)? {
+                    // Keep the same input position a complete read would
+                    // leave. No container is parsed without its old span.
+                    input.seek(SeekFrom::Start(end as u64))?;
+                    if !visit_slice(data, is_packed, &mut emit) {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                // Once a change is seen, don't trust any older cached bytes.
+                reuse = false;
+            }
             input.seek(SeekFrom::Start(range.start as u64))?;
-            let size = range.end.min(len) - range.start;
+            let size = end - range.start;
             buf.clear();
             reserve(&mut buf, size)?;
             if input.by_ref().take(size as u64).read_to_end(&mut buf)? < size {
                 len = range.start + buf.len();
+                reuse = false;
             }
             if !visit_slice(&buf, is_packed, &mut emit) {
                 return Ok(());
@@ -166,10 +343,16 @@ mod tests {
         len: usize,
         mut emit: impl FnMut(Cow<'_, [u8]>),
     ) -> io::Result<()> {
-        super::scan(input, len, |bytes| {
-            emit(bytes);
-            true
-        })
+        super::scan(
+            input,
+            len,
+            |bytes| {
+                emit(bytes);
+                true
+            },
+            true,
+            |input, len| Ok(input.seek(SeekFrom::End(0))? == len as u64),
+        )
     }
 
     // Raw deflate containing the same empty DXBC as the small-file scan fixture.
@@ -272,6 +455,330 @@ mod tests {
         assert_eq!(compare(&data), [raw(3, 32)]);
         data.extend_from_slice(b"DXBC");
         compare(&data);
+    }
+
+    struct CountReads<R> {
+        input: R,
+        bytes: usize,
+        reads: usize,
+    }
+
+    impl<R: Read> Read for CountReads<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.input.read(buf)?;
+            self.bytes += n;
+            self.reads += usize::from(n != 0);
+            Ok(n)
+        }
+    }
+
+    impl<R: Seek> Seek for CountReads<R> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.input.seek(pos)
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dense_candidate_windows_reuse_bytes_already_read_from_a_real_file() -> io::Result<()> {
+        let data = raw(7, 16384).repeat(192);
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("vodka-count-{}-{nonce}", std::process::id()));
+        std::fs::write(&path, &data)?;
+        let (file, stable) = open_for_scan(&path)?;
+        assert!(stable, "fixture requires a deny-write/delete handle");
+        let mut input = CountReads {
+            input: file,
+            bytes: 0,
+            reads: 0,
+        };
+        let mut count = 0;
+        let modified = input.input.metadata()?.modified().ok();
+        assert!(
+            modified.is_some(),
+            "fixture filesystem must report modified time"
+        );
+        let result = super::scan(
+            &mut input,
+            data.len(),
+            |s| {
+                assert_eq!(s.as_ref(), &data[..16384]);
+                count += 1;
+                true
+            },
+            true,
+            |input, len| Ok(same_metadata(&input.input, len as u64, modified)),
+        );
+        let (bytes, reads) = (input.bytes, input.reads);
+        drop(input);
+        std::fs::remove_file(&path)?;
+        result?;
+        assert_eq!(count, 192);
+        assert_eq!(bytes, data.len(), "{reads} nonempty reads of {bytes} bytes");
+        eprintln!("dense fixture: {count} containers, {reads} nonempty reads, {bytes} bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_packed_and_raw_spans_share_the_first_pass_in_file_order() {
+        let mut data = raw(1, BLOCK + 128);
+        data[BLOCK - 10..BLOCK - 10 + PACKED.len()].copy_from_slice(PACKED);
+        data[BLOCK + 40..BLOCK + 72].copy_from_slice(&raw(2, 32));
+        data.extend_from_slice(b"SGD5");
+        let mut input = CountReads {
+            input: Cursor::new(&data),
+            bytes: 0,
+            reads: 0,
+        };
+        let expected: Vec<_> = sources(&data)
+            .into_iter()
+            .filter_map(|s| s.bytes().map(Cow::into_owned))
+            .collect();
+        let mut got = Vec::new();
+        scan(&mut input, data.len(), |s| got.push(s.into_owned())).unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(got.iter().map(|s| s[4]).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(input.bytes, data.len());
+    }
+
+    #[test]
+    fn oversized_span_is_reread_in_full_and_keeps_nested_containers() {
+        let mut data = raw(1, CACHE_LIMIT + 64);
+        data[BLOCK..BLOCK + 32].copy_from_slice(&raw(2, 32));
+        let mut input = CountReads {
+            input: Cursor::new(&data),
+            bytes: 0,
+            reads: 0,
+        };
+        let mut ids = Vec::new();
+        scan(&mut input, data.len(), |s| ids.push((s[4], s.len()))).unwrap();
+        assert_eq!(ids, [(1, data.len()), (2, 32)]);
+        assert_eq!(
+            input.bytes,
+            2 * data.len(),
+            "partial span must not be served from cache"
+        );
+    }
+
+    #[test]
+    fn the_cache_never_claims_uncopied_gaps_or_exceeds_its_budget() {
+        let mut cache = ReadCache::default();
+        cache.remember(5, b"123");
+        cache.remember(10, b"456");
+        // A later discovery can overlap both cached spans without having the
+        // earlier gap. Only its new suffix is retained; the gap stays absent.
+        cache.remember(7, b"3xy45678");
+        assert_eq!(cache.get(5..8), Some(&b"123"[..]));
+        assert_eq!(cache.get(10..15), Some(&b"45678"[..]));
+        assert!(cache.get(5..15).is_none());
+        let large = vec![0u8; CACHE_LIMIT + 64];
+        cache.remember(BLOCK, &large);
+        assert_eq!(cache.bytes.len(), CACHE_BYTES);
+        assert!(cache.get(BLOCK..BLOCK + large.len()).is_none());
+        assert!(
+            cache.bytes.capacity() + cache.ranges.capacity() * size_of::<CachedRange>()
+                <= CACHE_LIMIT
+        );
+
+        let mut sparse = ReadCache::default();
+        for i in 0..=CACHE_RANGES {
+            sparse.remember(i * BLOCK, b"abcd");
+        }
+        assert_eq!(sparse.ranges.len(), CACHE_RANGES);
+        assert!(
+            sparse
+                .get(CACHE_RANGES * BLOCK..CACHE_RANGES * BLOCK + 4)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn changed_file_metadata_discards_the_old_candidate_bytes() -> io::Result<()> {
+        use std::io::Write;
+
+        let mut data = raw(1, 32);
+        data.resize(2 * BLOCK, 0);
+        data.extend(raw(2, 32));
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("vodka-change-{}-{nonce}", std::process::id()));
+        std::fs::write(&path, &data)?;
+        let mut input = CountReads {
+            input: File::open(&path)?,
+            bytes: 0,
+            reads: 0,
+        };
+        let modified = input.input.metadata()?.modified().ok();
+        assert!(modified.is_some());
+        let mut ids = Vec::new();
+        let mut checks = 0;
+        let result = super::scan(
+            &mut input,
+            data.len(),
+            |s| {
+                ids.push(s[4]);
+                true
+            },
+            true,
+            |input, len| {
+                checks += 1;
+                // Mutate this fixture between discovery and the read of the
+                // first candidate. The changed size guarantees no mtime race.
+                let mut writer = std::fs::OpenOptions::new().write(true).open(&path)?;
+                writer.seek(SeekFrom::Start(4))?;
+                writer.write_all(&[9])?;
+                writer.set_len(len as u64 + 1)?;
+                drop(writer);
+                Ok(same_metadata(&input.input, len as u64, modified))
+            },
+        );
+        let bytes = input.bytes;
+        drop(input);
+        std::fs::remove_file(&path)?;
+        result?;
+        assert_eq!(checks, 1, "reuse stays disabled after a detected change");
+        assert_eq!(ids, [9, 2], "changed data was not reread");
+        assert_eq!(bytes, data.len() + 64);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cached_visit_holds_a_handle_that_denies_new_write_and_delete_access() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("vodka-share-{}-{nonce}", std::process::id()));
+        std::fs::write(&path, raw(1, BLOCK + 32))?;
+        let mut attempts = None;
+        let result = visit(&path, |_| {
+            let write = std::fs::OpenOptions::new().write(true).open(&path);
+            // Request the DELETE right without actually deleting or renaming.
+            let delete = std::fs::OpenOptions::new()
+                .access_mode(0x0001_0000)
+                .open(&path);
+            attempts = Some((
+                write.err().and_then(|e| e.raw_os_error()),
+                delete.err().and_then(|e| e.raw_os_error()),
+            ));
+            false
+        });
+        // The access restriction is scoped to the scanner, not the file.
+        let writable_after_visit = std::fs::OpenOptions::new().write(true).open(&path);
+        drop(writable_after_visit?);
+        std::fs::remove_file(&path)?;
+        result?;
+        assert_eq!(
+            attempts,
+            Some((Some(32), Some(32))),
+            "expected ERROR_SHARING_VIOLATION for WRITE/DELETE"
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_shared_writer_forces_reread_even_with_same_length_and_modified_time()
+    -> io::Result<()> {
+        use std::io::Write;
+
+        let mut data = raw(1, 32);
+        data.resize(2 * BLOCK, 0);
+        data.extend(raw(2, 32));
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("vodka-writer-{}-{nonce}", std::process::id()));
+        std::fs::write(&path, &data)?;
+        let mut writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        let metadata = writer.metadata()?;
+        let modified = metadata.modified()?;
+        let mut ids = Vec::new();
+        let mut mutation = Ok(());
+        let result = visit(&path, |s| {
+            ids.push(s[4]);
+            if ids.len() == 1 {
+                mutation = (|| -> io::Result<()> {
+                    writer.seek(SeekFrom::Start((2 * BLOCK + 4) as u64))?;
+                    writer.write_all(&[9])?;
+                    writer.flush()?;
+                    writer.set_times(std::fs::FileTimes::new().set_modified(modified))?;
+                    let after = writer.metadata()?;
+                    assert_eq!(metadata.len(), after.len());
+                    assert_eq!(modified, after.modified()?);
+                    Ok(())
+                })();
+            }
+            mutation.is_ok()
+        });
+        drop(writer);
+        std::fs::remove_file(&path)?;
+        result?;
+        mutation?;
+        assert_eq!(ids, [1, 9], "shared writer's new body was not reread");
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_read_and_cached_seek_errors_remain_errors() {
+        struct FailingRead {
+            input: Cursor<Vec<u8>>,
+            sought: bool,
+        }
+        impl Read for FailingRead {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.sought {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                self.input.read(buf)
+            }
+        }
+        impl Seek for FailingRead {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.sought = true;
+                self.input.seek(pos)
+            }
+        }
+        let data = raw(1, CACHE_LIMIT + 64);
+        let len = data.len();
+        let mut input = FailingRead {
+            input: Cursor::new(data),
+            sought: false,
+        };
+        let error = super::scan(
+            &mut input,
+            len,
+            |_| panic!("body read failed"),
+            true,
+            |_, _| panic!("too large for the cache"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+        struct FailingSeek(Cursor<Vec<u8>>);
+        impl Read for FailingSeek {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Seek for FailingSeek {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                Err(io::Error::from(io::ErrorKind::InvalidInput))
+            }
+        }
+        let len = BLOCK + 32;
+        let mut input = FailingSeek(Cursor::new(raw(3, len)));
+        let error = super::scan(
+            &mut input,
+            len,
+            |_| panic!("seek failed"),
+            true,
+            |_, _| Ok(true),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

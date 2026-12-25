@@ -147,16 +147,13 @@ export function renderSection(section: Section, filtering: boolean): string {
           fields(keys, filtering))).join('')
     case 'launcher':
       return renderAppearanceSection() +
-        group('Behavior', fields(['autoMinimize', 'autoRuntimes']) + renderLauncherRows() + renderSubviewLink('version')) +
+        group('Behavior', fields(['autoMinimize']) + renderLauncherRows() + renderSubviewLink('version')) +
         group('Folders', gameTabPathKeys.map(renderPathSettingRow).join('')) +
         (state.boot?.platform?.runnerChoices.length ? renderPins() : '')
     case 'version':
       return filtering ? '' : `<div class="version-view">
         <h2>${tx('Installed v{0}', state.boot.appVersion)}</h2>
-        ${state.boot.platform?.updateMode === 'manual'
-          ? `<button class="btn" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>`
-          : `<button class="btn" data-action="check-update">${icons.refresh}${tx('Check for updates')}</button>
-            <button class="btn" data-action="previous-versions">${icons.revert}${tx('Other versions')}</button>`}
+        <p>Offline foundation. Updates and component downloads are disabled.</p>
       </div>`
     case 'experimental': {
       const count = experimentalOverrides().length

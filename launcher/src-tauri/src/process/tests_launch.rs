@@ -1,9 +1,22 @@
 use super::*;
 
-#[test]
-fn playtest_export_matches_full_and_play_without_writing() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+// Each contract gets a real, disposable Rebirth layout and a private child environment.
+// Nothing below launches the command it builds.
+macro_rules! isolated_launch_test {
+    ($name:ident, |$root:ident| $body:block) => {
+        #[test]
+        fn $name() {
+            crate::tests_contract::isolated_rebirth(|_, _| {}, |base| {
+                let install = base.join("install");
+                fs::create_dir_all(&install).unwrap();
+                let $root = install.as_path();
+                $body
+            });
+        }
+    };
+}
+
+isolated_launch_test!(playtest_export_matches_full_and_play_without_writing, |root| {
     let mut cfg = shader_config(root);
     fs::write(&cfg.paths.larp_exe, b"fixture").unwrap();
     cfg.launch.prepare_mode = "fast".into();
@@ -22,34 +35,31 @@ fn playtest_export_matches_full_and_play_without_writing() {
         assert!(dry.get_envs().eq(live.get_envs()));
         fs::remove_dir_all(&cfg.paths.cache_dir).unwrap();
     }
-}
+});
 
-#[test]
-fn playtest_migrates_legacy_launch_settings_like_gui_without_saving() {
+isolated_launch_test!(playtest_migrates_legacy_launch_settings_like_gui_without_saving, |root| {
     for workers in [0, 1, 6, 12] {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
+        let base = root.parent().unwrap();
         let mut cfg = shader_config(root);
         fs::write(&cfg.paths.larp_exe, b"fixture").unwrap();
-        cfg.paths.larp_exe = root.join("larp.exe");
         cfg.launch.rt = "off".into();
         cfg.launch.subrender_workers = workers;
         cfg.launch.rain_fix = false;
         cfg.rain_fix_default_v090 = false;
-        let path = root.join("launcher-config.json");
+        let path = base.join("launcher-config.json");
         let original = serde_json::to_vec(&cfg).unwrap();
         fs::write(&path, &original).unwrap();
-        let saved = Config::read_saved(root).unwrap().unwrap();
+        let saved = Config::read_saved(base).unwrap().unwrap();
         let dry = playtest_command(saved, Kind::Play, 0x10de).unwrap();
         assert_eq!(fs::read(&path).unwrap(), original);
-        let mut gui = Config::load(root).unwrap();
+        let mut gui = Config::load(base).unwrap();
         configure_for_vendor(&mut gui, Kind::Play, Some(0x10de)).unwrap();
         let live = planned(&LaunchContext, &gui, root, Kind::Play, false).unwrap();
         assert_eq!(dry.get_program(), live.get_program());
         assert!(dry.get_args().eq(live.get_args()));
         assert!(dry.get_envs().eq(live.get_envs()));
     }
-}
+});
 
 #[test]
 fn truekeys_requires_both_loaders_and_the_ini() {
@@ -121,16 +131,13 @@ fn truekeys_preserves_user_overrides_and_skips_non_play_commands() {
     }
 }
 
-#[test]
-fn title_executable_is_never_the_runner_for_play_or_preparation() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+isolated_launch_test!(title_executable_is_never_the_runner_for_play_or_preparation, |root| {
     let mut cfg = shader_config(root);
     let folder = cfg.paths.game_dir.clone();
     for name in ["vodka.exe", "larp.exe", "my-runtime.exe"] {
         let runner = folder.join(name);
         fs::write(&runner, b"runner").unwrap();
-        assert_eq!(runtime_dir(&runner).unwrap(), folder);
+        assert!(runtime_dir(&runner).is_err(), "noncanonical: {}", runner.display());
     }
 
     let title = folder.join(GAME_EXE.to_ascii_uppercase());
@@ -139,19 +146,16 @@ fn title_executable_is_never_the_runner_for_play_or_preparation() {
     assert!(!config::migrate_core_exe(&mut cfg.paths, Some(&folder)));
     assert_eq!(cfg.paths.larp_exe, title);
     let message = "Check the VODKA core in Settings → Launcher → Folders.";
-    assert_eq!(runtime_dir(&title).unwrap_err().to_string(), message);
+    assert!(runtime_dir(&title).is_err());
     for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
         let err = prepare_command(&cfg, root, kind).unwrap_err();
         assert_eq!(err.to_string(), message);
     }
-}
+});
 
-#[test]
-fn play_and_prepare_check_the_same_shader_subdirectory_before_launch() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+isolated_launch_test!(play_and_prepare_check_the_same_shader_subdirectory_before_launch, |root| {
     let game = root.join("game");
-    let cache = root.join("custom cache");
+    let cache = root.parent().unwrap().join("cache");
     fs::create_dir(&game).unwrap();
     fs::create_dir(&cache).unwrap();
     fs::create_dir(root.join("shader-replace")).unwrap();
@@ -160,7 +164,7 @@ fn play_and_prepare_check_the_same_shader_subdirectory_before_launch() {
         paths: config::Paths {
             game_dir: game,
             larp_exe: root.join("vodka.exe"),
-            data_dir: root.join("data"),
+            data_dir: root.parent().unwrap().join("data"),
             cache_dir: cache.clone(),
             ..Default::default()
         },
@@ -184,10 +188,11 @@ fn play_and_prepare_check_the_same_shader_subdirectory_before_launch() {
         assert_eq!(path, Some(cache.as_os_str()));
         assert!(shaders.is_dir());
     }
-}
+});
 
 fn shader_config(root: &Path) -> Config {
-    let game = root.join("game");
+    let base = root.parent().unwrap();
+    let game = base.join("game");
     fs::create_dir_all(&game).unwrap();
     fs::create_dir_all(root.join("shader-replace")).unwrap();
     fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -195,8 +200,8 @@ fn shader_config(root: &Path) -> Config {
         paths: config::Paths {
             game_dir: game,
             larp_exe: root.join("vodka.exe"),
-            data_dir: root.join("custom profile"),
-            cache_dir: root.join("cache"),
+            data_dir: base.join("data"),
+            cache_dir: base.join("cache"),
             ..Default::default()
         },
         ..Default::default()
@@ -221,10 +226,7 @@ fn set_frame_generation(cfg: &Config, generator: &str, multiplier: &str) {
     .unwrap();
 }
 
-#[test]
-fn shader_preparation_forwards_the_profile_without_creating_it() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+isolated_launch_test!(shader_preparation_forwards_the_profile_without_creating_it, |root| {
     let mut cfg = shader_config(root);
     for (mode, warp, shared) in [
         ("fast", None, false),
@@ -246,12 +248,9 @@ fn shader_preparation_forwards_the_profile_without_creating_it() {
     }
     assert!(!cfg.paths.data_dir.exists());
     assert!(!cfg.paths.game_dir.join("bindings.ini").exists());
-}
+});
 
-#[test]
-fn auto_resolution_overrides_only_a_different_console_default() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+isolated_launch_test!(auto_resolution_overrides_only_a_different_console_default, |root| {
     let mut cfg = shader_config(root);
     cfg.launch.prepare_mode = "balanced".into();
     for (console, resolution, expected) in [
@@ -266,13 +265,10 @@ fn auto_resolution_overrides_only_a_different_console_default() {
             assert_eq!(child_env(&cmd, "LARP_RESOLUTION"), expected.map(std::ffi::OsStr::new));
         }
     }
-}
+});
 
 #[cfg(windows)]
-#[test]
-fn only_play_gets_the_display_and_none_for_last_used() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+isolated_launch_test!(only_play_gets_the_display_and_none_for_last_used, |root| {
     let mut cfg = shader_config(root);
     cfg.launch.prepare_mode = "balanced".into();
     let id = r"\\?\DISPLAY#DEL41A8#uid1";
@@ -283,12 +279,9 @@ fn only_play_gets_the_display_and_none_for_last_used() {
         let shaders = build(&LaunchContext, &cfg, root, Kind::Shaders, None, true, Some((1920, 1080))).unwrap();
         assert_eq!(child_env(&shaders, "LARP_DISPLAY"), None);
     }
-}
+});
 
-#[test]
-fn auto_ultrawide_leaves_the_native_display_size_to_the_game() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+isolated_launch_test!(auto_ultrawide_leaves_the_native_display_size_to_the_game, |root| {
     let mut cfg = shader_config(root);
     cfg.launch.prepare_mode = "balanced".into();
     for (display, ultrawide, resolution, s, x) in [
@@ -321,12 +314,9 @@ fn auto_ultrawide_leaves_the_native_display_size_to_the_game() {
             }
         }
     }
-}
+});
 
-#[test]
-fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+isolated_launch_test!(balanced_matches_play_manifest_inputs_without_play_side_effects, |root| {
     let mut cfg = shader_config(root);
     cfg.launch.prepare_mode = "balanced".into();
     let check = |cfg: &Config, keys: &[&str]| {
@@ -357,7 +347,7 @@ fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
         ("dlss-int8", "dlssg_sm86.dll"),
         ("xess", "libxess_fg.dll"),
     ] {
-        let path = cfg.paths.game_dir.join("bin").join(dir);
+        let path = root.join(dir);
         fs::create_dir_all(&path).unwrap();
         fs::write(path.join(file), b"marker").unwrap();
     }
@@ -388,14 +378,14 @@ fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
     );
     assert!(!root.join(MFG_UI_INI).exists());
     cfg.launch.dlss_int8 = "off".into();
-    check(&cfg, &["LARP_MFG_UNLOCKER"]);
-    assert!(root.join(MFG_UI_INI).is_file());
-}
+    for kind in [Kind::Shaders, Kind::Play] {
+        let command = prepare_command_for_adapter(&cfg, root, kind, None).unwrap();
+        assert_eq!(child_env(&command, "LARP_MFG_UNLOCKER"), None);
+    }
+    assert!(!root.join(MFG_UI_INI).exists());
+});
 
-#[test]
-fn balanced_respects_xess_and_tolerates_missing_play_only_files() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+isolated_launch_test!(balanced_respects_xess_and_tolerates_missing_play_only_files, |root| {
     let mut cfg = shader_config(root);
     cfg.launch.prepare_mode = "balanced".into();
     cfg.launch.disable_native_mods = true;
@@ -411,7 +401,7 @@ fn balanced_respects_xess_and_tolerates_missing_play_only_files() {
     set_frame_generation(&cfg, "default", "2x");
     let prep = prepare_command_for_adapter(&cfg, root, Kind::Shaders, None).unwrap();
     assert!(child_env(&prep, "LARP_MFG_UNLOCKER").is_none());
-    assert!(prepare_command(&cfg, root, Kind::Play).is_err());
+    assert!(child_env(&prepare_command(&cfg, root, Kind::Play).unwrap(), "LARP_MFG_UNLOCKER").is_none());
 
     fs::write(&cfg.launch.mfg_unlocker, b"marker").unwrap();
     let ini = settings::path(&cfg.paths.data_dir);
@@ -428,12 +418,9 @@ fn balanced_respects_xess_and_tolerates_missing_play_only_files() {
     }
     assert_eq!(fs::read(ini).unwrap(), saved);
     assert!(!root.join(MFG_UI_INI).exists());
-}
+});
 
-#[test]
-fn play_falls_back_only_for_missing_saved_bindings() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+isolated_launch_test!(play_falls_back_only_for_missing_saved_bindings, |root| {
     let game = root.join("game");
     fs::create_dir_all(&game).unwrap();
     fs::create_dir_all(root.join("shader-replace")).unwrap();
@@ -442,8 +429,8 @@ fn play_falls_back_only_for_missing_saved_bindings() {
         paths: config::Paths {
             game_dir: game.clone(),
             larp_exe: root.join("vodka.exe"),
-            data_dir: root.join("data"),
-            cache_dir: root.join("cache"),
+            data_dir: root.parent().unwrap().join("data"),
+            cache_dir: root.parent().unwrap().join("cache"),
             bindings: root.join("moved").join("bindings.ini"),
             ..Default::default()
         },
@@ -457,7 +444,7 @@ fn play_falls_back_only_for_missing_saved_bindings() {
             .and_then(|(_, v)| v.map(PathBuf::from))
             .unwrap()
     };
-    let default = game.join("bindings.ini");
+    let default = config.paths.data_dir.join("bindings.ini");
     assert_eq!(selected(&config), default);
     assert!(default.is_file() && !config.paths.bindings.exists());
     fs::write(&default, b"existing custom bindings").unwrap();
@@ -465,16 +452,15 @@ fn play_falls_back_only_for_missing_saved_bindings() {
     assert_eq!(fs::read(&default).unwrap(), b"existing custom bindings");
     config.paths.bindings = root.join("custom.ini");
     fs::write(&config.paths.bindings, b"custom").unwrap();
-    assert_eq!(selected(&config), config.paths.bindings);
+    let error = prepare_command(&config, root, Kind::Play).unwrap_err();
+    assert!(format!("{error:#}").contains("Key bindings file"));
+    assert_eq!(fs::read(&config.paths.bindings).unwrap(), b"custom");
     config.paths.bindings = game.join(GAME_EXE);
     let err = prepare_command(&config, root, Kind::Play).unwrap_err();
     assert!(format!("{err:#}").contains("Key bindings file"));
-}
+});
 
-#[test]
-fn play_and_the_keybinds_tab_use_the_same_default_bindings_file() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+isolated_launch_test!(play_and_the_keybinds_tab_use_the_same_default_bindings_file, |root| {
     let game = root.join("game");
     fs::create_dir_all(&game).unwrap();
     fs::create_dir_all(root.join("shader-replace")).unwrap();
@@ -483,8 +469,8 @@ fn play_and_the_keybinds_tab_use_the_same_default_bindings_file() {
         paths: config::Paths {
             game_dir: game.clone(),
             larp_exe: root.join("vodka.exe"),
-            data_dir: root.join("data"),
-            cache_dir: root.join("cache"),
+            data_dir: root.parent().unwrap().join("data"),
+            cache_dir: root.parent().unwrap().join("cache"),
             ..Default::default()
         },
         ..Default::default()
@@ -519,18 +505,19 @@ fn play_and_the_keybinds_tab_use_the_same_default_bindings_file() {
     assert!(!in_game.exists());
     assert_eq!(fs::read(&in_data).unwrap(), b"edited bindings");
 
-    // A file in the game folder comes first for both.
+    // Even an existing legacy game-folder file must not supersede the Rebirth copy.
     fs::write(&in_game, b"custom bindings").unwrap();
-    assert_eq!(play(), in_game);
-    assert_eq!(tab(), in_game);
-}
+    assert_eq!(play(), in_data);
+    assert_eq!(tab(), in_data);
+    assert_eq!(fs::read(in_game).unwrap(), b"custom bindings");
+});
 
-#[test]
-fn play_sets_dlss_int8_environment_only_when_enabled() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("launcher");
-    let game = temp.path().join("game");
-    let runtime = game.join("bin").join("dlss-int8");
+isolated_launch_test!(play_sets_dlss_int8_environment_only_when_enabled, |root| {
+    let base = root.parent().unwrap();
+    let game = base.join("game");
+    fs::create_dir_all(root.join("shader-replace")).unwrap();
+    let runtime = root.join("dlss-int8");
+    fs::create_dir_all(&game).unwrap();
     fs::create_dir_all(&runtime).unwrap();
     fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
     fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -538,20 +525,20 @@ fn play_sets_dlss_int8_environment_only_when_enabled() {
         paths: config::Paths {
             game_dir: game,
             larp_exe: root.join("vodka.exe"),
-            data_dir: temp.path().join("data"),
-            cache_dir: temp.path().join("cache"),
+            data_dir: base.join("data"),
+            cache_dir: base.join("cache"),
             ..Default::default()
         },
         ..Default::default()
     };
 
-    let child = prepare_command(&config, &root, Kind::Play).unwrap();
+    let child = prepare_command(&config, root, Kind::Play).unwrap();
     assert!(child.get_envs().all(|(key, value)| {
         !key.to_string_lossy().starts_with("LARP_DLSS_INT8") || value.is_none()
     }));
 
     config.launch.dlss_int8 = "m-int8".into();
-    let child = prepare_command(&config, &root, Kind::Play).unwrap();
+    let child = prepare_command(&config, root, Kind::Play).unwrap();
     let env: std::collections::HashMap<_, _> = child.get_envs().collect();
     assert_eq!(
         env[std::ffi::OsStr::new("LARP_DLSS_INT8")],
@@ -561,35 +548,31 @@ fn play_sets_dlss_int8_environment_only_when_enabled() {
         env[std::ffi::OsStr::new("LARP_DLSS_INT8_DIR")],
         Some(runtime.as_os_str())
     );
-}
+});
 
-#[test]
-fn ada_uses_only_one_ngx_hook_when_int8_upscaling_is_selected() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+isolated_launch_test!(ada_uses_only_one_ngx_hook_when_int8_upscaling_is_selected, |root| {
     let mut cfg = shader_config(root);
     cfg.launch.dlss_int8 = "m-int8".into();
     cfg.launch.mfg_unlocker = root.join("custom.dll");
+    cfg.launch.use_mfg_unlocker = true; // Simulate a stale saved selection.
     fs::write(&cfg.launch.mfg_unlocker, b"marker").unwrap();
     fs::create_dir(root.join("streamline")).unwrap();
     fs::write(root.join("streamline/sl.interposer.dll"), b"marker").unwrap();
     for mult in ["2x", "3x", "4x"] {
         set_frame_generation(&cfg, "dlss", mult);
-        let child =
-            prepare_command_for_gpu(&cfg, root, Kind::Play, None, || Some("ada".into())).unwrap();
-        assert_eq!(
-            child_env(&child, "LARP_MFG_UNLOCKER"),
-            (mult != "2x").then_some(cfg.launch.mfg_unlocker.as_os_str())
-        );
-        assert_eq!(child_env(&child, "LARP_DLSS_INT8").is_some(), mult == "2x");
-        assert!(child_env(&child, "LARP_DLSS_INT8_FG").is_none());
+        let prepared = prepare_command_for_gpu(&cfg, root, Kind::Play, None, || Some("ada".into()));
+        if mult == "2x" {
+            let child = prepared.unwrap();
+            assert!(child_env(&child, "LARP_MFG_UNLOCKER").is_none());
+            assert!(child_env(&child, "LARP_DLSS_INT8").is_some());
+            assert!(child_env(&child, "LARP_DLSS_INT8_FG").is_none());
+        } else {
+            assert!(prepared.unwrap_err().to_string().contains("disabled"));
+        }
     }
-}
+});
 
-#[test]
-fn int8_frame_generation_is_independent_of_the_unlocker_toggle() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+isolated_launch_test!(int8_frame_generation_is_independent_of_the_unlocker_toggle, |root| {
     let mut cfg = shader_config(root);
     cfg.launch.prepare_mode = "balanced".into();
     cfg.launch.dlss_int8 = "auto-precision".into();
@@ -628,13 +611,10 @@ fn int8_frame_generation_is_independent_of_the_unlocker_toggle() {
         }
     }
     assert!(!root.join(MFG_UI_INI).exists());
-}
+});
 
-/// Both launch kinds must agree on the saved selection.
-#[test]
-fn play_and_preparation_load_the_unlocker_only_for_active_dlss() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+// Both launch kinds must agree on the saved selection.
+isolated_launch_test!(play_rejects_and_preparation_omits_the_disabled_unlocker, |root| {
     let mut cfg = shader_config(root);
     cfg.launch.prepare_mode = "balanced".into();
     for (dir, file) in [
@@ -652,7 +632,7 @@ fn play_and_preparation_load_the_unlocker_only_for_active_dlss() {
         || Some("unknown".into()),
         || None,
     ];
-    let unlocker = root.join("mfg").join("MFGUnlocker.dll");
+    cfg.launch.use_mfg_unlocker = true; // Unvalidated selection: Play fails closed; preparation never loads MFG.
     for (neural, generator, mult, ready) in [
         ("off", "default", "off", false),
         ("off", "dlss", "off", false),
@@ -675,13 +655,14 @@ fn play_and_preparation_load_the_unlocker_only_for_active_dlss() {
         for kind in [Kind::Play, Kind::Shaders] {
             let label = format!("{neural} {generator} {mult} {kind:?}");
             for arch in older {
-                let child = prepare_command_for_gpu(&cfg, root, kind, None, arch).unwrap();
-                assert_eq!(
-                    child_env(&child, "LARP_MFG_UNLOCKER"),
-                    ready.then_some(unlocker.as_os_str()),
-                    "{label}"
-                );
-                assert!(child_env(&child, "LARP_DLSS_INT8_FG").is_none());
+                let result = prepare_command_for_gpu(&cfg, root, kind, None, arch);
+                if ready && kind == Kind::Play {
+                    assert!(result.unwrap_err().to_string().contains("disabled"), "{label}");
+                } else {
+                    let child = result.unwrap();
+                    assert!(child_env(&child, "LARP_MFG_UNLOCKER").is_none(), "{label}");
+                    assert!(child_env(&child, "LARP_DLSS_INT8_FG").is_none());
+                }
             }
             for arch in others {
                 let child = prepare_command_for_gpu(&cfg, root, kind, None, arch).unwrap();
@@ -690,7 +671,7 @@ fn play_and_preparation_load_the_unlocker_only_for_active_dlss() {
             }
         }
     }
-}
+});
 
 /// Linux passes the launcher's own environment on, so a variable can start
 /// XeSS whatever the settings say. No DLSS hook may load beside it.
@@ -745,9 +726,9 @@ fn an_inherited_xess_rate_keeps_every_dlss_hook_out() {
             for int8 in ["off", "m-int8"] {
                 let launch = config::LaunchOptions {
                     dlss_int8: int8.into(),
+                    use_mfg_unlocker: true, // Exercise the legacy selection algorithm, not product defaults.
                     ..Default::default()
                 };
-                assert!(launch.use_mfg_unlocker);
                 let runtime = dlss_fg_runtime(&launch, true, choice, || Some(arch.into()));
                 if xess.is_some() {
                     assert_eq!(runtime, DlssFg::NoPlugin, "{label} {arch} {int8}");
@@ -798,7 +779,7 @@ fn mfg_first_launch_menu_is_marked_seen() {
 }
 
 #[test]
-fn mfg_unlocker_auto_resolves_and_requires_streamline() {
+fn mfg_unlocker_is_not_resolved_even_with_a_legacy_opt_in() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("bin");
     let game = temp.path().join("game");
@@ -807,7 +788,8 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
     fs::write(&mfg, b"dll").unwrap();
 
     let mut launch = config::LaunchOptions::default();
-    assert!(launch.use_mfg_unlocker);
+    assert!(!launch.use_mfg_unlocker);
+    launch.use_mfg_unlocker = true; // Even a stale, explicit opt-in cannot resolve an external DLL.
     let resolve =
         |launch: &config::LaunchOptions, streamline, arch: Option<&str>, generator: &str, mult: &str| {
             let saved = Values::from([
@@ -817,7 +799,7 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
             let choice = FrameGenChoice::resolve(|_| None, &saved);
             let runtime =
                 dlss_fg_runtime(launch, streamline, choice, || arch.map(str::to_owned));
-            resolve_mfg_unlocker(&root, &game, launch, runtime).unwrap()
+            resolve_mfg_unlocker(&root, &game, launch, runtime)
         };
     for (arch, mult, expected) in [
         ("blackwell", "2x", false),
@@ -833,27 +815,28 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
         ("blackwell", "off", false),
         ("unknown", "2x", false),
     ] {
-        assert_eq!(
-            resolve(&launch, true, Some(arch), "dlss", mult),
-            expected.then(|| mfg.clone()),
-            "{arch} {mult}"
-        );
+        let result = resolve(&launch, true, Some(arch), "dlss", mult);
+        if expected {
+            assert!(result.unwrap_err().to_string().contains("disabled"), "{arch} {mult}");
+        } else {
+            assert_eq!(result.unwrap(), None, "{arch} {mult}");
+        }
     }
-    assert_eq!(resolve(&launch, false, Some("ampere"), "dlss", "2x"), None);
-    assert_eq!(resolve(&launch, true, None, "dlss", "2x"), None);
-    assert_eq!(resolve(&launch, true, Some("ampere"), "fsr", "2x"), None);
-    assert_eq!(resolve(&launch, true, Some("ampere"), "xess", "2x"), None);
-    assert_eq!(resolve(&launch, true, Some("ada"), "fsr", "4x"), None);
+    assert_eq!(resolve(&launch, false, Some("ampere"), "dlss", "2x").unwrap(), None);
+    assert_eq!(resolve(&launch, true, None, "dlss", "2x").unwrap(), None);
+    assert_eq!(resolve(&launch, true, Some("ampere"), "fsr", "2x").unwrap(), None);
+    assert_eq!(resolve(&launch, true, Some("ampere"), "xess", "2x").unwrap(), None);
+    assert_eq!(resolve(&launch, true, Some("ada"), "fsr", "4x").unwrap(), None);
 
     launch.use_mfg_unlocker = false;
-    assert_eq!(resolve(&launch, true, Some("ada"), "dlss", "3x"), None);
+    assert_eq!(resolve(&launch, true, Some("ada"), "dlss", "3x").unwrap(), None);
     for mult in ["off", "2x"] {
-        assert_eq!(resolve(&launch, true, Some("ampere"), "dlss", mult), None);
+        assert_eq!(resolve(&launch, true, Some("ampere"), "dlss", mult).unwrap(), None);
     }
     launch.use_mfg_unlocker = true;
     launch.dlss_int8 = "m-int8".into();
     for arch in ["turing", "ampere"] {
-        assert_eq!(resolve(&launch, true, Some(arch), "dlss", "2x"), None);
+        assert_eq!(resolve(&launch, true, Some(arch), "dlss", "2x").unwrap(), None);
     }
 }
 
@@ -893,8 +876,7 @@ fn prepare_command_literal_keys() -> Vec<String> {
     keys
 }
 
-#[test]
-fn every_key_prepare_command_sets_is_managed() {
+isolated_launch_test!(every_key_prepare_command_sets_is_managed, |root| {
     let literals = prepare_command_literal_keys();
     // (a sanity check that the scan found the body: these are set on every launch)
     for key in [
@@ -933,10 +915,11 @@ fn every_key_prepare_command_sets_is_managed() {
     }
 
     // And what a launch with every optional key turned on really sets.
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("launcher");
-    let game = temp.path().join("game");
-    let runtime = game.join("bin").join("dlss-int8");
+    let base = root.parent().unwrap();
+    let game = base.join("game");
+    fs::create_dir_all(root.join("shader-replace")).unwrap();
+    let runtime = root.join("dlss-int8");
+    fs::create_dir_all(&game).unwrap();
     fs::create_dir_all(&runtime).unwrap();
     fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
     fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -944,8 +927,8 @@ fn every_key_prepare_command_sets_is_managed() {
         paths: config::Paths {
             game_dir: game,
             larp_exe: root.join("vodka.exe"),
-            data_dir: temp.path().join("data"),
-            cache_dir: temp.path().join("cache"),
+            data_dir: base.join("data"),
+            cache_dir: base.join("cache"),
             ..Default::default()
         },
         ..Default::default()
@@ -967,7 +950,7 @@ fn every_key_prepare_command_sets_is_managed() {
     launch.dstorage_cache_gb = Some(4);
     launch.gpu_crash_diagnostics = true;
     launch.game_display = "primary".into();
-    let child = prepare_command(&config, &root, Kind::Play).unwrap();
+    let child = prepare_command(&config, root, Kind::Play).unwrap();
     let set: Vec<String> = child
         .get_envs()
         .filter(|(_, value)| value.is_some())
@@ -1000,21 +983,20 @@ fn every_key_prepare_command_sets_is_managed() {
             "{key} is set by prepare_command but not managed"
         );
     }
-}
+});
 
-#[test]
-fn optional_overrides_preserve_auto_and_route_playstation_independently_of_effects() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("launcher");
-    let game = temp.path().join("game");
+isolated_launch_test!(optional_overrides_preserve_auto_and_route_playstation_independently_of_effects, |root| {
+    let base = root.parent().unwrap();
+    let game = base.join("game");
+    fs::create_dir_all(root.join("shader-replace")).unwrap();
     fs::create_dir_all(&game).unwrap();
     fs::write(game.join(GAME_EXE), b"exe").unwrap();
     let mut config = Config {
         paths: config::Paths {
             game_dir: game,
             larp_exe: root.join("vodka.exe"),
-            data_dir: temp.path().join("data"),
-            cache_dir: temp.path().join("cache"),
+            data_dir: base.join("data"),
+            cache_dir: base.join("cache"),
             ..Default::default()
         },
         ..Default::default()
@@ -1026,7 +1008,7 @@ fn optional_overrides_preserve_auto_and_route_playstation_independently_of_effec
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .and_then(|(_, value)| value.map(|v| v.to_owned()))
     };
-    let child = prepare_command(&config, &root, Kind::Play).unwrap();
+    let child = prepare_command(&config, root, Kind::Play).unwrap();
     assert_eq!(launch_env(&child, "LARP_D3D12_DRED"), None);
     assert_eq!(config.launch.ds_input, PlayStationInput::Auto);
     for key in ["LARP_DUALSENSE", "LARP_DS_SDL", "LARP_SDL_PATH"] {
@@ -1044,7 +1026,7 @@ fn optional_overrides_preserve_auto_and_route_playstation_independently_of_effec
             config.launch.ds_haptics = enabled;
             config.launch.ds_trigger_strength = "weak".into();
             config.launch.ds_lightbar = "amber".into();
-            let child = prepare_command(&config, &root, Kind::Play).unwrap();
+            let child = prepare_command(&config, root, Kind::Play).unwrap();
             assert_eq!(launch_env(&child, "LARP_D3D12_DRED"), Some("1".into()));
             assert_eq!(launch_env(&child, "LARP_DUALSENSE"), Some(hid.into()));
             assert_eq!(launch_env(&child, "LARP_DS_SDL"), Some(sdl.into()));
@@ -1058,7 +1040,7 @@ fn optional_overrides_preserve_auto_and_route_playstation_independently_of_effec
             }
         }
     }
-}
+});
 
 #[test]
 fn unmanaged_larp_overrides_pass_through() {
@@ -1082,13 +1064,12 @@ fn unmanaged_larp_overrides_pass_through() {
     assert!(is_managed_larp_env("LARP_CACHE_DIR"));
 }
 
-#[test]
-fn unreadable_mfg_settings_are_left_alone() {
+isolated_launch_test!(unreadable_mfg_settings_are_left_alone, |root| {
     // The unlocker's ini can hold bytes that are not UTF-8 (an ANSI or
     // UTF-16 file): a failed read must not replace the user's settings.
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("launcher");
-    let game = temp.path().join("game");
+    let base = root.parent().unwrap();
+    let game = base.join("game");
+    fs::create_dir_all(root.join("shader-replace")).unwrap();
     for (dir, file) in [
         ("mfg", "MFGUnlocker.dll"),
         ("streamline", "sl.interposer.dll"),
@@ -1103,8 +1084,8 @@ fn unreadable_mfg_settings_are_left_alone() {
         paths: config::Paths {
             game_dir: game,
             larp_exe: root.join("vodka.exe"),
-            data_dir: temp.path().join("data"),
-            cache_dir: temp.path().join("cache"),
+            data_dir: base.join("data"),
+            cache_dir: base.join("cache"),
             ..Default::default()
         },
         ..Default::default()
@@ -1113,28 +1094,21 @@ fn unreadable_mfg_settings_are_left_alone() {
     let ansi = b"[Overlay]\r\nLayoutScale=1.5\r\nFont=Caf\xe9\r\n[Hotkeys]\r\nMenu=45\r\n";
     fs::write(&ini, ansi).unwrap();
     set_frame_generation(&config, "dlss", "2x");
-    let child = prepare_command(&config, &root, Kind::Play).unwrap();
-    assert!(
-        child
-            .get_envs()
-            .any(|(key, value)| key == "LARP_MFG_UNLOCKER" && value.is_some())
-    );
+    let child = prepare_command(&config, root, Kind::Play).unwrap();
+    assert!(child_env(&child, "LARP_MFG_UNLOCKER").is_none());
     assert_eq!(fs::read(&ini).unwrap(), ansi);
 
-    // A missing file is still created, and a readable one still updated.
+    // Rebirth must neither create the disabled plugin’s file nor rewrite it.
     fs::remove_file(&ini).unwrap();
-    prepare_command(&config, &root, Kind::Play).unwrap();
-    assert_eq!(
-        fs::read(&ini).unwrap(),
-        b"[Overlay]\r\nFirstLaunchMenuShown=1\r\n"
-    );
+    prepare_command(&config, root, Kind::Play).unwrap();
+    assert!(!ini.exists());
     fs::write(&ini, b"[Overlay]\r\nLayoutScale=1.5\r\n").unwrap();
-    prepare_command(&config, &root, Kind::Play).unwrap();
+    prepare_command(&config, root, Kind::Play).unwrap();
     assert_eq!(
         fs::read(&ini).unwrap(),
-        b"[Overlay]\r\nLayoutScale=1.5\r\nFirstLaunchMenuShown=1\r\n"
+        b"[Overlay]\r\nLayoutScale=1.5\r\n"
     );
-}
+});
 
 #[test]
 fn powershell_quoting_doubles_every_quote_powershell_reads_as_one() {

@@ -219,8 +219,24 @@ fn users_all_shown(store: &Store, g: &Group) -> bool {
     }
 }
 
+// Heap ranks also index allocator revisions. Preserve the first occurrence if
+// an ID is repeated; never use the hash table's iteration order as priority.
+fn sparse_heap_ranks(sparse: &[u64]) -> impl Fn(u64) -> Option<usize> + '_ {
+    let index = (sparse.len() > 1).then(|| {
+        let mut ranks = HashMap::with_capacity(sparse.len());
+        for (rank, &heap) in sparse.iter().enumerate() {
+            ranks.entry(heap).or_insert(rank);
+        }
+        ranks
+    });
+    move |heap| match &index {
+        Some(ranks) => ranks.get(&heap).copied(),
+        None => (sparse.first() == Some(&heap)).then_some(0),
+    }
+}
+
 fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Option<Vec<Group>> {
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    let rank = sparse_heap_ranks(sparse);
     let mut guard = caller.acquire_read(lock)?;
     let has_sparse_kept = guard.as_ref().is_some_and(|m| {
         !m.store.kept.is_empty()

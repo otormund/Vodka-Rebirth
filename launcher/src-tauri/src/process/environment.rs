@@ -68,6 +68,7 @@ pub(super) fn overlay_theme_env(theme: &config::Theme) -> String {
 #[cfg(windows)]
 pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LOG",
+    "LARP_LOG_FILE",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
     "LARP_SHADER_REPLACE",
@@ -291,7 +292,7 @@ fn build_for_adapter(
         );
         #[cfg(windows)]
         anyhow::bail!(
-            "Missing 'shader-replace' folder next to vodka.exe ({}). Extract the full vodka-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
+            "Missing 'shader-replace' folder next to vodka.exe ({}). The offline Rebirth launcher does not download or repair shader packs.",
             root.join("shader-replace").display()
         );
     };
@@ -612,30 +613,32 @@ mod sdl_switch_tests {
     fn larp_sdl_triage_switch_passes_through_every_input_mode() {
         const KEY: &str = "LARP_SDL";
         assert!(!is_managed_larp_env(KEY), "{KEY} must reach the game when set by hand");
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("launcher");
-        let game = temp.path().join("game");
-        fs::create_dir_all(&game).unwrap();
-        fs::write(game.join(GAME_EXE), b"exe").unwrap();
-        let mut config = Config {
-            paths: config::Paths {
-                game_dir: game,
-                larp_exe: root.join("vodka.exe"),
-                data_dir: temp.path().join("data"),
-                cache_dir: temp.path().join("cache"),
+        crate::tests_contract::isolated_rebirth(|_, _| {}, |base| {
+            let root = base.join("install");
+            fs::create_dir_all(root.join("shader-replace")).unwrap();
+            let game = base.join("game");
+            fs::create_dir_all(&game).unwrap();
+            fs::write(game.join(GAME_EXE), b"exe").unwrap();
+            let mut config = Config {
+                paths: config::Paths {
+                    game_dir: game,
+                    larp_exe: root.join("vodka.exe"),
+                    data_dir: base.join("data"),
+                    cache_dir: base.join("cache"),
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        for mode in [PlayStationInput::Auto, PlayStationInput::Native, PlayStationInput::Sdl] {
-            config.launch.ds_input = mode;
-            for kind in [Kind::Play, Kind::Shaders] {
-                let child = prepare_command(&config, &root, kind).unwrap();
-                assert!(
-                    !child.get_envs().any(|(key, _)| key.eq_ignore_ascii_case(KEY)),
-                    "{KEY} named by the launch in {mode:?} for {kind:?}"
-                );
+            };
+            for mode in [PlayStationInput::Auto, PlayStationInput::Native, PlayStationInput::Sdl] {
+                config.launch.ds_input = mode;
+                for kind in [Kind::Play, Kind::Shaders] {
+                    let child = prepare_command(&config, &root, kind).unwrap();
+                    assert!(
+                        !child.get_envs().any(|(key, _)| key.eq_ignore_ascii_case(KEY)),
+                        "{KEY} named by the launch in {mode:?} for {kind:?}"
+                    );
+                }
             }
-        }
+        });
     }
 }

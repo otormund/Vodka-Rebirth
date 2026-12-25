@@ -368,10 +368,12 @@ fn interrupted_switch_requires_explicit_recovery_after_first_or_last_move() -> R
     for count in [1, 2] {
         let temp = tempfile::tempdir()?;
         let base = temp.path();
-        let mut config = Config::default();
-        let dir = base.join("mods");
-        config.paths.mods_dir = dir.clone();
-        fs::create_dir(&dir)?;
+        let mut config = Config::initial(base);
+        let install = base.join("install");
+        let dir = install.join("mods");
+        fs::create_dir_all(&dir)?;
+        config.paths.larp_exe = install.join("vodka.exe");
+        fs::write(&config.paths.larp_exe, b"fixture")?;
         for file in ["one.dll", "two.asi"] {
             fs::write(dir.join(file), b"live")?;
         }
@@ -404,14 +406,9 @@ fn interrupted_switch_requires_explicit_recovery_after_first_or_last_move() -> R
         changed.paths.mods_dir = other.clone();
         let journal = fs::read(base.join(FILE))?;
         let error = edit(base, changed, Action::Restore).unwrap_err();
-        assert!(error.to_string().contains(dir.to_str().unwrap()));
+        assert!(error.to_string().contains("External mod directories"));
         assert_eq!(fs::read(base.join(FILE))?, journal);
 
-        // A newly selected core adds its own folder to the original selection.
-        if count == 2 {
-            config.paths.larp_exe = runner.join("vodka.exe");
-            fs::write(&config.paths.larp_exe, [])?;
-        }
         let restored = edit(base, config, Action::Restore)?;
         assert_eq!(fs::read(other.join("one.dll"))?, b"other");
         assert!(!restored.launch.disable_native_mods);
@@ -458,27 +455,22 @@ fn invalid_sidecar_is_never_reset_by_an_edit() -> Result<()> {
 }
 
 #[test]
-fn changing_extra_folders_preserves_detached_choices_and_leaves_unknown_files_alone() -> Result<()>
-{
+fn external_folders_never_change_selections_or_unknown_files() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let base = temp.path();
-    let first = base.join("first");
-    let second = base.join("second");
-    for dir in [&first, &second] {
-        fs::create_dir(dir)?;
-        fs::write(dir.join("same.dll"), b"original")?;
+    let mut config = Config::initial(base);
+    for name in ["first", "second"] {
+        let dir = base.join(name);
+        fs::create_dir(&dir)?;
+        let file = dir.join("same.dll");
+        fs::write(&file, b"original")?;
+        config.paths.mods_dir = dir;
+        let err = edit(base, config.clone(), Action::Create("Other".into())).unwrap_err();
+        assert!(err.to_string().contains("External mod directories"));
+        assert_eq!(fs::read(file)?, b"original");
+        assert!(!base.join(FILE).exists());
+        assert!(!base.join("launcher-config.json").exists());
     }
-    let mut config = Config::default();
-    config.paths.mods_dir = first.clone();
-    let mut config = edit(base, config, Action::Create("Other".into()))?;
-    assert!(!first.join("same.dll").exists());
-    config.paths.mods_dir = second.clone();
-    let config = edit(base, config, Action::Select("Default".into()))?;
-    assert!(second.join("same.dll").exists());
-    let mut config = edit(base, config, Action::Select("Other".into()))?;
-    config.paths.mods_dir = first.clone();
-    edit(base, config, Action::Select("Default".into()))?;
-    assert!(first.join("same.dll").exists() && second.join("same.dll").exists());
     Ok(())
 }
 
@@ -486,10 +478,12 @@ fn changing_extra_folders_preserves_detached_choices_and_leaves_unknown_files_al
 fn failed_config_save_preserves_previous_sidecar_and_files() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let base = temp.path();
-    let mut config = Config::default();
-    config.paths.mods_dir = base.join("mods");
-    fs::create_dir(&config.paths.mods_dir)?;
-    let path = config.paths.mods_dir.join("one.asi");
+    let mut config = Config::initial(base);
+    let mods = base.join("install/mods");
+    fs::create_dir_all(&mods)?;
+    config.paths.larp_exe = base.join("install/vodka.exe");
+    fs::write(&config.paths.larp_exe, b"fixture")?;
+    let path = mods.join("one.asi");
     fs::write(&path, b"live")?;
     store(base, &Profiles::default())?;
     let before = fs::read(base.join(FILE))?;

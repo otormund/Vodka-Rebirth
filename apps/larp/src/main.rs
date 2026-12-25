@@ -1,8 +1,10 @@
-//! `larp`: the command-line front end.
-//!
-//! Every command reads the user's own files and writes only to stdout or to
-//! the user's cache directory (outside the repository).
+// `larp`: the command-line front end.
+//
+// Every command reads the user's own files and writes only to stdout or to
+// the user's cache directory (outside the repository).
 
+#[cfg(feature = "rebirth-playtest")]
+mod internal_playtest;
 mod agility;
 mod batch_contexts;
 mod census;
@@ -83,8 +85,8 @@ static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 #[derive(Parser)]
 #[command(
     name = "vodka",
-    version,
-    about = "VODKA - Run an Xbox Series title natively on Windows"
+    version = larp_core::rebirth::VERSION,
+    about = "Vodka Rebirth - Independent continuation based on VODKA 0.9.2"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -281,6 +283,10 @@ enum Command {
 
 impl Command {
     /// Whether this starts the title: only `run` with `--execute` does.
+    fn foundation_allows(&self) -> bool {
+        matches!(self, Self::Config | Self::Inspect { .. } | Self::Census { .. } | Self::LibExports { .. } | Self::ShaderInfo { .. })
+    }
+
     fn starts_title(&self) -> bool {
         matches!(self, Command::Run { execute: true, .. })
     }
@@ -299,9 +305,18 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "rebirth-playtest")]
+    if env!("CARGO_BIN_NAME") == "vodka-playtest" {
+        return internal_playtest::start();
+    }
+    // Reject inherited legacy state before initializing logging, drivers or title services.
+    let _ = larp_core::Config::load()?;
     #[cfg(windows)]
     tune_allocator();
     let cli = Cli::try_parse();
+    if let Ok(options) = &cli && !options.command.foundation_allows() {
+        anyhow::bail!("Rebirth 0.0.1 permits only offline inspection. Gameplay, pipeline preparation and driver changes await a validated build.");
+    }
     // The title's 32-bit graphics heap needs 185 MB in one piece below 4 GB.
     // Keep its place before the log's thread, the mods, the title's images
     // and the drivers can take it. Nothing but a run of the title needs it.
@@ -309,7 +324,7 @@ fn main() -> Result<()> {
         .as_ref()
         .is_ok_and(|cli| cli.command.starts_title())
         .then(larp_hle::modules::xmem::reserve_low4g_cushion);
-    larp_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
+    larp_gpu::overlay::set_version(larp_core::rebirth::VERSION);
     larp_core::logging::init();
     struct LogFlushGuard;
     impl Drop for LogFlushGuard {
@@ -336,7 +351,8 @@ fn main() -> Result<()> {
     std::hint::black_box("VODKA-CPU:x86-64-v3;");
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(
-        version = env!("CARGO_PKG_VERSION"),
+        rebirth_version = larp_core::rebirth::VERSION,
+        upstream_engine = env!("CARGO_PKG_VERSION"),
         build = std::hint::black_box(BUILD_ID),
         "vodka build"
     );
@@ -466,11 +482,7 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),
-        Command::Nvprofile => {
-            let status = larp_hle::nvprofile::command();
-            larp_core::logging::flush();
-            std::process::exit(status)
-        }
+        Command::Nvprofile => anyhow::bail!("Driver profile changes are disabled in Vodka Rebirth"),
     }
 }
 

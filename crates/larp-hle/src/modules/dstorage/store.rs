@@ -1741,7 +1741,10 @@ impl Store {
     }
 
     fn keep(&'static self, bytes: &[u8]) -> Option<Kept> {
-        let reservation = self.reserve(bytes.len() as u64)?;
+        self.copy_reserved(bytes, self.reserve(bytes.len() as u64)?)
+    }
+
+    fn copy_reserved(&self, bytes: &[u8], reservation: Reservation) -> Option<Kept> {
         // A disk cache is optional. A failed copy allocation must leave
         // the decoded destination and all future reservations usable.
         let mut data = Vec::new();
@@ -1839,6 +1842,17 @@ impl Wanted<'_> {
 
     pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
         self.writable(bytes.len())?.keep(bytes)
+    }
+
+    /// Take an uncached private decode once its destination has succeeded.
+    /// Reserve the same prefix as keep(); never charge less than the allocation.
+    pub(super) fn keep_scratch(&self, bytes: Scratch) -> Option<Kept> {
+        let store = self.writable(bytes.len())?;
+        let reservation = store.reserve(bytes.len() as u64)?;
+        match bytes.into_exact() {
+            Ok(data) => Some(Kept { data: Payload::Owned(data), reservation }),
+            Err(scratch) => store.copy_reserved(&scratch, reservation),
+        }
     }
 
     pub(super) fn keep_shared(&self, bytes: &Arc<Vec<u8>>) -> Option<Kept> {
@@ -2233,6 +2247,75 @@ mod tests {
         LOCAL_STORE.set(None);
     }
 
+    #[test]
+    fn uncached_zlib_lends_only_its_exact_private_allocation_to_the_writer() {
+        use super::super::{Destination, FILE_VTABLE, File, Instance, Object, Served, execute, inflate_cache};
+
+        static LOCAL: OnceLock<Store> = OnceLock::new();
+        let dir = TempDir::new("scratch-handoff");
+        let store = LOCAL.get_or_init(|| Store::new(&dir.0, 16 << 20));
+        LOCAL_STORE.set(Some(store));
+        inflate_cache::tests::LIMIT.set(Some(0)); // Decode privately; do not admit to RAM.
+        let size = ZLIB_STORE_MIN_BYTES as usize;
+        let payload = vec![0x53; size];
+        let mut buf = vec![0; zlib_rs::compress_bound(size)];
+        let (stream, status) = zlib_rs::compress_slice(&mut buf, &payload, Default::default());
+        assert_eq!(status, zlib_rs::ReturnCode::Ok);
+        let path = dir.0.join("test.rpf");
+        std::fs::write(&path, &*stream).unwrap();
+        let handle = std::fs::File::open(&path).unwrap();
+        let file = Instance {
+            base: Object::new("dstorage file", &FILE_VTABLE),
+            refs: std::sync::atomic::AtomicU32::new(1),
+            state: File::new(handle, Some(fake_file("test.rpf"))),
+        };
+        let mut out = vec![0xa5; size + 17];
+        let mut req = Request {
+            options: ZLIB,
+            source: std::ptr::from_ref(&file).cast(),
+            source_size: stream.len() as u32,
+            destination: out.as_mut_ptr().cast(),
+            ..fake_request(0, size as u32)
+        };
+
+        assert!(execute(&req, Some(&Destination::Refused)).is_err());
+        assert!(store.queue.lock().unwrap().is_empty());
+        assert_eq!(store.pending.load(Relaxed), 0);
+        assert!(out.iter().all(|&b| b == 0xa5));
+
+        // A full writer cannot take the scratch. It returns to its worker's pool.
+        let scratch_ptr = Scratch::intermediate(size).unwrap().as_ptr();
+        store.pending.store(QUEUE_BYTES, Relaxed);
+        assert!(matches!(execute(&req, Some(&Destination::Title)), Ok(Served::Decoded)));
+        assert!(store.queue.lock().unwrap().is_empty());
+        assert_eq!(store.pending.swap(0, Relaxed), QUEUE_BYTES);
+        assert_eq!(Scratch::intermediate(size).unwrap().as_ptr(), scratch_ptr);
+
+        assert!(matches!(execute(&req, Some(&Destination::Title)), Ok(Served::Decoded)));
+        let entry = store.queue.lock().unwrap().pop_front().unwrap();
+        assert_eq!(&out[..size], payload);
+        assert_eq!(&entry.bytes.data[..], payload);
+        assert_eq!(store.pending.load(Relaxed), size as u64);
+        assert_eq!(entry.bytes.data.as_ptr(), scratch_ptr, "writer copied the private decode");
+        drop(entry);
+        assert_eq!(store.pending.load(Relaxed), 0);
+
+        // Padding is not cache data and cannot be smuggled past the byte limit.
+        req.destination_size = out.len() as u32;
+        let padded_ptr = Scratch::intermediate(out.len()).unwrap().as_ptr();
+        store.pending.store(QUEUE_BYTES - size as u64, Relaxed);
+        assert!(matches!(execute(&req, Some(&Destination::Title)), Ok(Served::Decoded)));
+        let entry = store.queue.lock().unwrap().pop_front().unwrap();
+        assert_eq!(store.pending.load(Relaxed), QUEUE_BYTES);
+        assert_eq!(&entry.bytes.data[..], payload);
+        assert_ne!(entry.bytes.data.as_ptr(), padded_ptr);
+        assert_eq!(&out[size..], &[0xa5; 17]);
+        drop(entry);
+        assert_eq!(store.pending.swap(0, Relaxed), QUEUE_BYTES - size as u64);
+        assert_eq!(Scratch::intermediate(out.len()).unwrap().as_ptr(), padded_ptr);
+        inflate_cache::tests::LIMIT.set(None);
+        LOCAL_STORE.set(None);
+    }
     fn make_entry(file: &FileId, offset: u64, payload: &[u8]) -> Entry {
         static FIXTURE: LazyLock<Store> = LazyLock::new(|| Store::new(Path::new(""), u64::MAX));
         let key = fake_key(file, offset, payload.len() as u32);

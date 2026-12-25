@@ -5844,6 +5844,14 @@ public:
         size_t allocationCount,
         Allocation** pAllocations);
 
+    // larp: relocation only; unlike Allocate, no grow or source-heap fit.
+    HRESULT AllocateFromFullerHeap(
+        UINT64 size,
+        UINT64 alignment,
+        const ALLOCATION_DESC& allocDesc,
+        Allocation* pSourceAllocation,
+        Allocation** pAllocation);
+
     void Free(Allocation* hAllocation);
 
     HRESULT CreateResource(
@@ -6280,6 +6288,12 @@ public:
     HRESULT AllocateMemory(
         const ALLOCATION_DESC* pAllocDesc,
         const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
+        Allocation** ppAllocation);
+
+    HRESULT LarpAllocateMemoryFromFullerHeap(
+        const ALLOCATION_DESC* pAllocDesc,
+        const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
+        Allocation* pSourceAllocation,
         Allocation** ppAllocation);
 
     // Unregisters allocation from the collection of dedicated allocations.
@@ -6953,6 +6967,23 @@ HRESULT AllocatorPimpl::AllocateMemory(
             return hr;
     }
     return hr;
+}
+
+HRESULT AllocatorPimpl::LarpAllocateMemoryFromFullerHeap(
+    const ALLOCATION_DESC* pAllocDesc,
+    const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
+    Allocation* pSourceAllocation,
+    Allocation** ppAllocation)
+{
+    // The source and destination must be from this allocator and the very
+    // same pool. Do not route through the committed-allocation fallback.
+    if (pSourceAllocation->m_Allocator != this)
+        return E_INVALIDARG;
+    PoolPimpl* const pool = pAllocDesc->CustomPool->m_Pimpl;
+    if (!pool || pool->AlwaysCommitted())
+        return E_INVALIDARG;
+    return pool->GetBlockVector()->AllocateFromFullerHeap(pAllocInfo->SizeInBytes,
+        pAllocInfo->Alignment, *pAllocDesc, pSourceAllocation, ppAllocation);
 }
 
 HRESULT AllocatorPimpl::CreateAliasingResource(
@@ -8712,6 +8743,52 @@ HRESULT BlockVector::Allocate(
     return hr;
 }
 
+HRESULT BlockVector::AllocateFromFullerHeap(
+    UINT64 size,
+    UINT64 alignment,
+    const ALLOCATION_DESC& allocDesc,
+    Allocation* pSourceAllocation,
+    Allocation** pAllocation)
+{
+    *pAllocation = NULL;
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+
+    // A source from another size/use class, an owned heap, or a pool
+    // whose blocks differ in size cannot establish this density ordering.
+    NormalBlock* const source = pSourceAllocation->GetBlock();
+    if (!m_ExplicitBlockSize || !source || source->GetBlockVector() != this ||
+        (allocDesc.Flags & ALLOCATION_FLAG_NEVER_ALLOCATE) == 0)
+        return E_INVALIDARG;
+    if (size > m_PreferredBlockSize || D3D12MA_DEBUG_MARGIN > m_PreferredBlockSize - size)
+        return E_OUTOFMEMORY;
+
+    // In the same fixed-size pool, occupied bytes give a density ordering.
+    // Read the allocator's live metadata under its lock, not an earlier
+    // sampled heap total. The selected hole must still pass the exact
+    // allocation request (including alignment), just as on normal placement.
+    const auto occupied = [](NormalBlock* block) {
+        return block->m_pMetadata->GetSize() - block->m_pMetadata->GetSumFreeSize();
+    };
+    const UINT64 sourceTaken = occupied(source);
+    if (!sourceTaken)
+        return E_INVALIDARG;
+
+    // m_Blocks is incrementally sorted, not necessarily dense-first. A
+    // generic first fit followed by rejection can miss a usable fuller
+    // heap later in the same vector. Keep looking, without a trial in the
+    // source or an equally/sparsely occupied heap, and without growing.
+    for (NormalBlock* block : m_Blocks)
+    {
+        if (block == source || occupied(block) <= sourceTaken)
+            continue;
+        const HRESULT hr = AllocateFromBlock(block, size, alignment, allocDesc.Flags,
+            allocDesc.pPrivateData, allocDesc.Flags & ALLOCATION_FLAG_STRATEGY_MASK, pAllocation);
+        if (SUCCEEDED(hr))
+            return hr;
+    }
+    return E_OUTOFMEMORY;
+}
+
 void BlockVector::Free(Allocation* hAllocation)
 {
     NormalBlock* pBlockToDelete = NULL;
@@ -10367,6 +10444,23 @@ HRESULT Allocator::AllocateMemory(
     }
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     return m_Pimpl->AllocateMemory(pAllocDesc, pAllocInfo, ppAllocation);
+}
+
+HRESULT Allocator::LarpAllocateMemoryFromFullerHeap(
+    const ALLOCATION_DESC* pAllocDesc,
+    const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
+    Allocation* pSourceAllocation,
+    Allocation** ppAllocation)
+{
+    if (ppAllocation) *ppAllocation = NULL;
+    if (!ValidateAllocateMemoryParameters(pAllocDesc, pAllocInfo, ppAllocation) ||
+        !pSourceAllocation || !pAllocDesc->CustomPool ||
+        (pAllocDesc->Flags & ALLOCATION_FLAG_NEVER_ALLOCATE) == 0 ||
+        (pAllocDesc->Flags & ALLOCATION_FLAG_COMMITTED) != 0)
+        return E_INVALIDARG;
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return m_Pimpl->LarpAllocateMemoryFromFullerHeap(pAllocDesc, pAllocInfo,
+        pSourceAllocation, ppAllocation);
 }
 
 HRESULT Allocator::CreateAliasingResource(

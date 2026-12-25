@@ -324,6 +324,8 @@ fn snapshot(launch: LaunchOptions, settings: Values) -> SettingsProfile {
 }
 
 pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(Config, Values)> {
+    // Refuse an invalid layout before reading settings or applying a change.
+    config.rebirth_layout(base)?;
     let path = if config.paths.data_dir.as_os_str().is_empty() {
         None
     } else {
@@ -471,7 +473,12 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
     Ok((config, values))
 }
 
-pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
+pub(crate) fn export_checked(base: &Path, config: Config, path: &Path) -> Result<()> {
+    config.rebirth_layout(base)?;
+    export(config, path)
+}
+
+fn export(config: Config, path: &Path) -> Result<()> {
     ensure!(
         path.is_absolute()
             && path
@@ -514,6 +521,30 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::fixture;
+
+    #[test]
+    fn invalid_layout_is_rejected_before_processing_a_profile_action() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(root.path());
+        config.paths.cache_dir = root.path().join("wrong-cache");
+        let result = edit(root.path(), config, Action::Create(String::new())).unwrap_err();
+        assert!(result.to_string().contains("data/cache path refused"), "{result:#}");
+        assert!(!root.path().join("launcher-config.json").exists());
+    }
+
+    #[test]
+    fn export_refuses_noncanonical_layout_without_creating_a_report() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = fixture::at(root.path());
+        let out = root.path().join("profile.json");
+        config.paths.data_dir = root.path().join("wrong-data");
+        assert!(export_checked(root.path(), config, &out).is_err());
+        assert!(!out.exists());
+        export_checked(root.path(), fixture::at(root.path()), &out).unwrap();
+        let file: Value = serde_json::from_slice(&fs::read(out).unwrap()).unwrap();
+        assert_eq!(file["name"], "Default");
+    }
 
     // On Linux, loading fills paths the player left empty and records them as
     // automatic. Compare what would be stored, as `Config::save` does.
@@ -565,8 +596,7 @@ mod tests {
     fn full_overlay_round_trips_in_the_old_profile_format() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let mut config = Config::default();
-        config.paths.data_dir = base.join("data");
+        let config = fixture::at(root.path());
         let path = base.join("Legacy.json");
         fs::write(&path, r#"{"launch":{"perfOverlay":true},"settings":{"panel_key":"f8"}}"#).unwrap();
         let (config, values) = edit(base, config, Action::Import(path.clone())).unwrap();
@@ -592,8 +622,7 @@ mod tests {
         for key in ["f5", "f6", "f7", "f8"] {
             let root = tempfile::tempdir().unwrap();
             let base = root.path();
-            let mut config = Config::default();
-            config.paths.data_dir = base.join("data");
+            let config = fixture::at(root.path());
             let path = base.join("Legacy.json");
             fs::write(&path, serde_json::json!({
                 "launch": {}, "settings": {"panel_key": key}
@@ -611,8 +640,7 @@ mod tests {
     fn switches_and_saves_profiles_without_touching_unmanaged_settings() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let mut config = Config::default();
-        config.paths.data_dir = base.join("data");
+        let config = fixture::at(root.path());
         config.save(base).unwrap();
         let (mut config, _) = edit(base, config, Action::Create("Quality".into())).unwrap();
         config.launch.vsync = true;
@@ -650,8 +678,7 @@ mod tests {
     fn a_failed_import_or_switch_keeps_the_profile_and_its_settings() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let mut config = Config::default();
-        config.paths.data_dir = base.join("data");
+        let config = fixture::at(root.path());
         config.save(base).unwrap();
         let dir = crate::config::data_dir(&config.paths.data_dir).unwrap();
         settings::atomic_write(&settings::path(&dir), b"[picture]\nframe_rate = 40\n").unwrap();
@@ -672,8 +699,7 @@ mod tests {
     fn copying_a_profile_preserves_edits_and_selecting_default_uses_vodka_defaults() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let mut config = Config::default();
-        config.paths.data_dir = base.join("data");
+        let mut config = fixture::at(root.path());
         config.launch.vsync = true;
         settings::atomic_write(
             &settings::path(&config.paths.data_dir),
@@ -694,8 +720,7 @@ mod tests {
     fn leaving_default_keeps_changes_made_in_game() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let mut config = Config::default();
-        config.paths.data_dir = base.join("data");
+        let config = fixture::at(root.path());
         let ini = settings::path(&config.paths.data_dir);
         let (config, _) = edit(base, config, Action::Create("Profile 1".into())).unwrap();
         let (config, _) = edit(base, config, Action::Select("Default".into())).unwrap();
@@ -731,8 +756,7 @@ mod tests {
     fn leaving_an_untouched_default_or_copying_it_adds_no_profile() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let mut config = Config::default();
-        config.paths.data_dir = base.join("data");
+        let mut config = fixture::at(root.path());
         // Machine-local choices are not part of a profile.
         config.launch.game_language = "fr-FR".into();
         let file = base.join("Shared.json");
@@ -756,8 +780,7 @@ mod tests {
     fn leaving_default_again_with_the_same_changes_adds_no_second_copy() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let mut config = Config::default();
-        config.paths.data_dir = base.join("data");
+        let config = fixture::at(root.path());
         let ini = settings::path(&config.paths.data_dir);
         let (mut config, _) = edit(base, config, Action::Create("Quality".into())).unwrap();
         // Select Default, change the frame rate as F10 does, then leave.
@@ -800,8 +823,7 @@ mod tests {
     #[test]
     fn exporting_default_includes_changes_made_in_game() {
         let root = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
-        config.paths.data_dir = root.path().join("data");
+        let config = fixture::at(root.path());
         settings::atomic_write(
             &settings::path(&config.paths.data_dir),
             b"[picture]\nframe_rate = 40\n",
@@ -819,8 +841,7 @@ mod tests {
     #[test]
     fn keyboard_gas_is_local_even_when_exporting_a_custom_profile() {
         let root = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
-        config.paths.data_dir = root.path().join("data");
+        let mut config = fixture::at(root.path());
         let bindings = config.paths.data_dir.join("bindings.ini");
         let path = root.path().join("profile.json");
         for name in ["Default", "Driving"] {
@@ -856,7 +877,7 @@ mod tests {
         assert_eq!(file["launch"], launch);
         assert_eq!(file["settings"], serde_json::json!({}));
         let path = root.path().join("Default.json");
-        let (config, values) = edit(root.path(), Config::default(), Action::Import(path)).unwrap();
+        let (config, values) = edit(root.path(), fixture::at(root.path()), Action::Import(path)).unwrap();
         assert_eq!(config.active_profile, "Default (2)");
         assert_eq!(config.launch, Default::default());
         assert!(values.is_empty());
@@ -866,8 +887,7 @@ mod tests {
     fn round_trips_custom_profiles_without_overwriting_existing_profiles() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let mut config = Config::default();
-        config.paths.data_dir = base.join("data");
+        let config = fixture::at(root.path());
         let (mut config, _) = edit(base, config, Action::Create("Quality".into())).unwrap();
         config.launch.vsync = true;
         settings::atomic_write(
@@ -913,24 +933,28 @@ mod tests {
     #[test]
     fn restores_the_ini_when_saving_the_selection_fails() {
         let root = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
-        config.paths.data_dir = root.path().join("data");
+        let config = fixture::at(root.path());
         let path = settings::path(&config.paths.data_dir);
         let original = b"[picture]\nupscaler = dlss\n";
         settings::atomic_write(&path, original).unwrap();
         let (config, _) = edit(root.path(), config, Action::Create("New".into())).unwrap();
-        let bad_base = root.path().join("launcher-config.json");
-        assert!(edit(&bad_base, config, Action::Select("Default".into())).is_err());
+        let config_path = root.path().join("launcher-config.json");
+        fs::remove_file(&config_path).unwrap();
+        fs::create_dir(&config_path).unwrap();
+        assert!(edit(root.path(), config, Action::Select("Default".into())).is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     #[test]
-    fn dll_is_local_across_sharing_switching_and_deleting() {
+    fn profiles_preserve_local_choices_and_never_adopt_external_plugins() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let mut config = Config::default();
+        let mut config = fixture::at(root.path());
         let local = base.join("private.dll");
-        config.launch.mfg_unlocker = local.clone();
+        let mut invalid = config.clone();
+        invalid.launch.mfg_unlocker = local;
+        assert!(edit(base, invalid, Action::Create("Rejected".into())).is_err());
+        assert!(!base.join("launcher-config.json").exists());
         config.launch.ultimate_edition = true;
         config.launch.vice_city_pack = true;
         config.launch.game_language = "fr-FR".into();
@@ -962,7 +986,8 @@ mod tests {
         assert_eq!(shared["launch"]["autoMinimize"], true);
         assert_eq!(shared["launch"].get("steadierSound"), None);
         shared["launch"]["steadierSound"] = "ignored local value".into();
-        assert_eq!(shared["launch"]["autoRuntimes"], true);
+        assert_eq!(shared["launch"]["autoRuntimes"], false);
+        shared["launch"]["autoRuntimes"] = true.into();
         assert_eq!(shared["launch"]["gpuCrashDiagnostics"], false);
         assert_eq!(shared["launch"].get("gpuCrashAuto"), None);
         assert_eq!(shared["launch"].get("gameDisplay"), None);
@@ -981,7 +1006,7 @@ mod tests {
         let (mut config, _) = edit(base, config, Action::Import(path)).unwrap();
         assert!(config.launch.vsync);
         assert!(on_display(&config));
-        assert_eq!(config.launch.mfg_unlocker, local);
+        assert!(config.launch.mfg_unlocker.as_os_str().is_empty());
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
         assert!(config.launch.steadier_sound);
@@ -1000,12 +1025,12 @@ mod tests {
         assert!(!config.launch.vsync);
         assert_eq!(config.launch.mip_bias, Some(-0.5));
         assert!(on_display(&config));
-        assert_eq!(config.launch.mfg_unlocker, local);
+        assert!(config.launch.mfg_unlocker.as_os_str().is_empty());
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
         let (config, _) = edit(base, config, Action::Delete).unwrap();
         assert!(on_display(&config));
-        assert_eq!(config.launch.mfg_unlocker, local);
+        assert!(config.launch.mfg_unlocker.as_os_str().is_empty());
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
         assert!(config.launch.steadier_sound);
@@ -1014,7 +1039,7 @@ mod tests {
         assert_eq!(Config::load(base).unwrap().active_profile, "Default");
         let (config, _) = edit(base, config, Action::Select("Mine (2)".into())).unwrap();
         let (config, _) = edit(base, config, Action::Select("Default".into())).unwrap();
-        assert_eq!(config.launch.mfg_unlocker, local);
+        assert!(config.launch.mfg_unlocker.as_os_str().is_empty());
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
     }
@@ -1023,7 +1048,7 @@ mod tests {
     fn names_are_trimmed_unique_and_default_is_protected() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let config = Config::default();
+        let config = fixture::at(root.path());
         assert!(edit(base, config.clone(), Action::Rename("Other".into())).is_err());
         let (config, _) = edit(base, config, Action::Create("  Éco ".into())).unwrap();
         assert_eq!(config.active_profile, "Éco");
@@ -1041,7 +1066,7 @@ mod tests {
     fn imports_clean_embedded_names_and_falls_back_to_the_stem() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("Filename.json");
-        let mut config = Config::default();
+        let mut config = fixture::at(root.path());
         let long = "界".repeat(48);
         let truncated = "界".repeat(40);
         let suffixed = format!("{} (2)", "界".repeat(36));
@@ -1073,11 +1098,11 @@ mod tests {
         for json in ["[]", r#""hi""#, "42", "null", " true "] {
             fs::write(&path, json).unwrap();
             let error =
-                edit(root.path(), Config::default(), Action::Import(path.clone())).unwrap_err();
+                edit(root.path(), fixture::at(root.path()), Action::Import(path.clone())).unwrap_err();
             assert_eq!(error.to_string(), "profile-root", "{json}");
         }
         fs::write(&path, "[] trailing").unwrap();
-        let error = edit(root.path(), Config::default(), Action::Import(path)).unwrap_err();
+        let error = edit(root.path(), fixture::at(root.path()), Action::Import(path)).unwrap_err();
         assert_eq!(error.to_string(), "invalid-profile");
         assert!(!root.path().join("launcher-config.json").exists());
     }
@@ -1088,7 +1113,7 @@ mod tests {
         let base = root.path();
         let path = base.join("Filename.json");
         let shaped = "می\u{200c}خواهم";
-        let (config, _) = edit(base, Config::default(), Action::Create(shaped.into())).unwrap();
+        let (config, _) = edit(base, fixture::at(base), Action::Create(shaped.into())).unwrap();
         assert_eq!(config.active_profile, shaped);
         for name in [
             "\u{200b}",
@@ -1114,8 +1139,8 @@ mod tests {
         let base = root.path();
         fs::write(
             base.join("launcher-config.json"),
-            r#"{"activeProfile":"Mine","launch":{"cardBudget":8,"streamBudget":512},
-                "profiles":{"Old":{"launch":{"cardBudget":511,"streamBudget":16,"keptMipsMb":1},"settings":{}}}}"#,
+            fixture::saved_json(base, r#"{"activeProfile":"Mine","launch":{"cardBudget":8,"streamBudget":512},
+                "profiles":{"Old":{"launch":{"cardBudget":511,"streamBudget":16,"keptMipsMb":1},"settings":{}}}}"#),
         ).unwrap();
         let loaded = Config::load(base).unwrap();
         assert_eq!(Config::read_saved(base).unwrap().unwrap(), stored(loaded.clone()));
@@ -1137,7 +1162,7 @@ mod tests {
             &path,
             r#"{"launch":{"cardBudget":512,"streamBudget":512,"keptMipsMb":1},"settings":{}}"#,
         ).unwrap();
-        let mut config = Config::default();
+        let mut config = fixture::at(root.path());
         config.active_profile = "Mine".into();
         config.launch.card_budget = Some(8);
         config.profiles.entry("Old".into()).or_default().launch.stream_budget = Some(511);
@@ -1155,7 +1180,7 @@ mod tests {
         let path = root.path().join("test.json");
         let error = |json: &str| {
             fs::write(&path, json).unwrap();
-            edit(root.path(), Config::default(), Action::Import(path.clone()))
+            edit(root.path(), fixture::at(root.path()), Action::Import(path.clone()))
                 .unwrap_err()
                 .to_string()
         };
@@ -1264,7 +1289,7 @@ mod tests {
     fn explicit_rr_hint_survives_profile_export() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("model.json");
-        let mut config = Config::default();
+        let mut config = fixture::at(root.path());
         config.launch.rr_preset = "E".into();
         export(config, &path).unwrap();
         let file: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
@@ -1319,7 +1344,7 @@ mod tests {
             br#"{"name":"x","launch":{},"settings":{},"paths":{}}"#.to_vec(),
         ] {
             fs::write(&path, bytes).unwrap();
-            assert!(edit(base, Config::default(), Action::Import(path.clone())).is_err());
+            assert!(edit(base, fixture::at(base), Action::Import(path.clone())).is_err());
             assert!(!base.join("launcher-config.json").exists());
         }
     }
@@ -1330,8 +1355,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
         let path = base.join("Invalid.json");
-        let mut config = Config::default();
-        config.paths.data_dir = base.join("data");
+        let config = fixture::at(root.path());
         let ini = settings::path(&config.paths.data_dir);
         let original = b"[picture]\nframe_rate = 60\n";
         settings::atomic_write(&ini, original).unwrap();
@@ -1393,8 +1417,7 @@ mod tests {
     fn failed_import_removes_new_ini_when_config_cannot_be_saved() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let mut config = Config::default();
-        config.paths.data_dir = base.join("data");
+        let config = fixture::at(root.path());
         let ini = settings::path(&config.paths.data_dir);
         let file = base.join("New.json");
         fs::write(
@@ -1402,8 +1425,10 @@ mod tests {
             r#"{"name":"New","launch":{},"settings":{"frame_rate":"60"}}"#,
         )
         .unwrap();
-        let error = edit(&file, config, Action::Import(file.clone())).unwrap_err();
-        assert!(error.to_string().contains("Creating"), "{error:#}");
+        // A directory at the config filename forces a real persistence failure after the INI write.
+        fs::create_dir(base.join("launcher-config.json")).unwrap();
+        let error = edit(base, config, Action::Import(file.clone())).unwrap_err();
+        assert!(format!("{error:#}").contains("launcher-config.json"), "{error:#}");
         assert!(!ini.exists());
     }
 
@@ -1424,8 +1449,7 @@ mod tests {
     fn controller_settings_stay_on_this_pc() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let mut config = Config::default();
-        config.paths.data_dir = base.join("data");
+        let config = fixture::at(root.path());
         let ini = settings::path(&config.paths.data_dir);
         let controller = controller_section();
         settings::atomic_write(&ini, format!("[picture]\nframe_rate = 60\n\n{controller}").as_bytes()).unwrap();
@@ -1480,8 +1504,7 @@ mod tests {
     fn controller_settings_alone_leave_default_chosen() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let mut config = Config::default();
-        config.paths.data_dir = base.join("data");
+        let config = fixture::at(root.path());
         let data = config.paths.data_dir.clone();
         let ini = settings::path(&data);
         config.save(base).unwrap();
@@ -1526,8 +1549,7 @@ mod tests {
     fn raw_reflections_off_is_omitted_from_snapshots_exports_and_loaded_configs() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let mut config = Config::default();
-        config.paths.data_dir = base.join("data");
+        let config = fixture::at(root.path());
         let ini = settings::path(&config.paths.data_dir);
 
         // Exporting with raw_reflections = off omits the key so 0.9.0 accepts the file.
@@ -1567,7 +1589,7 @@ mod tests {
         fs::create_dir_all(&saved_dir).unwrap();
         fs::write(
             saved_dir.join("launcher-config.json"),
-            r#"{"activeProfile":"Default","profiles":{"Clean":{"launch":{},"settings":{"raw_reflections":"off","frame_rate":"60"}},"Keep":{"launch":{},"settings":{"raw_reflections":"on"}}}}"#,
+            fixture::saved_json(&saved_dir, r#"{"activeProfile":"Default","profiles":{"Clean":{"launch":{},"settings":{"raw_reflections":"off","frame_rate":"60"}},"Keep":{"launch":{},"settings":{"raw_reflections":"on"}}}}"#),
         )
         .unwrap();
         let loaded = Config::load(&saved_dir).unwrap();

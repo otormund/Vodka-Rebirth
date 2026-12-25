@@ -229,6 +229,30 @@ test('native shader warnings keep the affected paths and point to the localized 
   await setLanguage('en', null)
 })
 
+test('Rebirth shader diagnostics are localized without recommending legacy downloads', async () => {
+  const native = read('../src-tauri/src/pcsetup/shaders.rs')
+  const missing = 'Missing shader-replace folder in the Rebirth installation. This offline launcher does not download shader files.'
+  const empty = 'The Rebirth shader-replace folder has no recognized shader files. This offline check does not install or repair the pack.'
+  const template = 'Incomplete bundled shader pack ({0} missing) in {1}. No files were restored: this Rebirth check only reports the contents of the pack. Missing files: {2}.'
+  const literal = template.replace('{0}', '{missing}').replace('{1}', '{}').replace('{2}', '{names}')
+  for (const value of [missing, empty, literal]) assert.ok(native.includes(JSON.stringify(value)), value)
+  const path = 'F:/Rebirth (offline)/shader-replace'
+  const file = 'abc.compute.dxil, xyz.compute.views'
+  const source = template.replace('{0}', '2').replace('{1}', path).replace('{2}', file)
+  await setLanguage('en', null)
+  assert.equal(backendText(source), source)
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    for (const text of [missing, empty]) assert.notEqual(backendText(text), text, lang)
+    const localized = backendText(source)
+    assert.notEqual(localized, source, lang)
+    assert.equal(localized, t(template, 2, path, file), lang)
+    for (const detail of ['2', path, file]) assert.ok(localized.includes(detail), lang + ' ' + detail)
+    assert.ok(!localized.includes('vodka-win64.zip'), lang)
+  }
+  await setLanguage('en', null)
+})
+
 test('Windows display language, regional aliases and manual overrides', async () => {
   for (const [tag, expected] of [
     ['ar-SA', 'ar'], ['es_MX', 'es'], ['pt-PT', 'pt-BR'], ['zh-SG', 'zh-CN'],
@@ -895,7 +919,8 @@ function requiredMessages() {
     "Disabled in Windows settings. The current state could not be checked.",
     "Check pending. Recheck when the installation is no longer in use.",
     "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).",
-    "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.",
+    "Missing shader-replace folder in the Rebirth installation. This offline launcher does not download shader files.",
+    "The Rebirth shader-replace folder has no recognized shader files. This offline check does not install or repair the pack.",
     "Downloading official archive",
     "Verifying archive files",
     "Installing verified files",
@@ -1479,13 +1504,15 @@ test('Play: the missing shader-replace launch error is localized and keeps its p
   assert.ok(literal, 'The launch environment no longer sends this message')
   const path = 'F:\\Games (SSD)\\VODKA\\shader-replace'
   const message = literal.replace('{}', path)
-  const key = 'Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.'
+  const key = "Missing 'shader-replace' folder next to vodka.exe ({0}). The offline Rebirth launcher does not download or repair shader packs."
   await setLanguage('en', null)
   assert.equal(backendText(message), message)
   for (const code of languages) {
     await setLanguage(code, null)
     assert.notEqual(backendText(message), message, code + ' shows the English backend text')
-    assert.equal(backendText(message), t(key) + ' (' + path + ')', code)
+    assert.equal(backendText(message), t(key, path), code)
+    assert.ok(backendText(message).includes(path), code + ' loses path')
+    assert.ok(!backendText(message).includes('vodka-win64.zip'), code)
   }
 })
 

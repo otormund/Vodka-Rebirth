@@ -6,9 +6,10 @@
 //! read as with XInput (`host::keys`).
 //!
 //! One thread owns SDL. It starts it, then every [`TICK`] ([`IDLE_TICK`] while
-//! no pad is open) updates the pads,
-//! opens those that came and closes those that went, writes each slot's
-//! state into a snapshot, and applies the motor speeds the title asked for.
+//! no pad is open) updates the pads, closes disconnected handles, writes each
+//! slot's state into a snapshot, and applies the motor speeds the title asked
+//! for. Device lists are refreshed every [`DISCOVERY_TICK`] or immediately
+//! when an open pad disconnects.
 //! [`Sdl::pad`] reads the snapshot and never calls SDL. Pads take the lowest
 //! free slot in the order SDL lists them (the order they connected); a slot
 //! is free again when its pad goes. A pad beyond the slots gets one when
@@ -46,6 +47,9 @@ use super::{
 const TICK: Duration = Duration::from_millis(1);
 /// The period while no pad is open: only a pad coming is looked for then.
 const IDLE_TICK: Duration = Duration::from_millis(16);
+/// Discover newly connected/mapped devices at the same cadence as an idle
+/// thread. Open pads still update and check their connection every TICK.
+const DISCOVERY_TICK: Duration = IDLE_TICK;
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -475,6 +479,8 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// Last attempted device-list refresh (even when SDL could not list).
+    last_discovery: Option<Instant>,
 }
 
 fn period<T>(pads: &[Option<T>]) -> Duration {
@@ -491,14 +497,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
             return;
         }
     };
-    let mut thread = Thread {
-        api,
-        shared,
-        pads: [const { None }; PADS],
-        changes: [0; PADS],
-        refused: Vec::new(),
-        rumble_refused: false,
-    };
+    let mut thread = Thread::new(api, shared);
     // The first poll sees the pads there are.
     thread.tick();
     if ready.send(Ok(what)).is_err() {
@@ -511,27 +510,50 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
     }
 }
 
-impl Thread<'_> {
+impl<'a> Thread<'a> {
+    fn new(api: Api, shared: &'a Shared) -> Self {
+        Self {
+            api, shared, pads: [const { None }; PADS], changes: [0; PADS],
+            refused: Vec::new(), rumble_refused: false, last_discovery: None,
+        }
+    }
+
     fn tick(&mut self) {
         pump();
+        self.tick_at(Instant::now());
+    }
+
+    fn tick_at(&mut self, now: Instant) {
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
-        self.plug();
+        let idle = period(&self.pads) == IDLE_TICK;
+        // Missing/backwards time rebases to this sample; a long gap does
+        // not cause catch-up scans. Idle ticks retain the old enumeration.
+        let discovery_due = self.last_discovery.and_then(|last| now.checked_duration_since(last))
+            .is_none_or(|elapsed| elapsed >= DISCOVERY_TICK);
+        if idle || discovery_due {
+            self.plug(now, false);
+        } else if self.close_gone(None, true) {
+            // Fill a newly vacant slot even between periodic list refreshes.
+            // Remaining handles were already checked on this tick.
+            self.plug(now, true);
+        }
         self.read();
         self.rumble();
     }
 
-    /// Closes the pads that went, opens those that came.
-    fn plug(&mut self) {
-        let Some(listed) = self.api.gamepads() else {
-            return;
-        };
+    /// Close disconnected handles immediately. A successful complete list
+    /// can also retire devices that are no longer mapped as gamepads.
+    fn close_gone(&mut self, listed: Option<&[u32]>, check_connection: bool) -> bool {
+        let mut closed = false;
         for slot in 0..PADS {
             let Some(pad) = &self.pads[slot] else {
                 continue;
             };
-            // SAFETY: an open gamepad.
-            if listed.contains(&pad.id) && unsafe { (self.api.gamepad_connected)(pad.gamepad) } {
+            let missing = listed.is_some_and(|ids| !ids.contains(&pad.id));
+            // SAFETY: an open gamepad. A list failure is not evidence of
+            // removal; check the handle itself on the fast path as usual.
+            if !missing && (!check_connection || unsafe { (self.api.gamepad_connected)(pad.gamepad) }) {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
@@ -539,7 +561,20 @@ impl Thread<'_> {
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            closed = true;
         }
+        closed
+    }
+
+    /// Refresh the device list, preserving its order and the old refusal
+    /// and slot rules. No list failure can leave a known-dead handle open.
+    fn plug(&mut self, now: Instant, connections_checked: bool) {
+        self.last_discovery = Some(now);
+        let listed = self.api.gamepads();
+        self.close_gone(listed.as_deref(), !connections_checked);
+        let Some(listed) = listed else {
+            return;
+        };
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
             if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
@@ -679,6 +714,347 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Every function is called on the test's SDL-owning thread. Model
+    // SDL_GetGamepads's allocation until SDL_free, and track handle use.
+    #[derive(Default)]
+    struct FakeSdl {
+        listed: Vec<u32>,
+        disconnected: Vec<u32>,
+        refuse_open: Vec<u32>,
+        fail_list: bool,
+        allocated: Option<Box<[u32]>>,
+        open: Vec<u32>,
+        opened: Vec<u32>,
+        open_attempts: Vec<u32>,
+        closed: Vec<u32>,
+        updates: usize,
+        enumerations: usize,
+        connected_checks: usize,
+        raw_reads: usize,
+        invalid_calls: usize,
+        south: bool,
+        axis_x: i16,
+        rumbles: Vec<(u32, u16, u16, u32)>,
+    }
+
+    thread_local! {
+        static FAKE: std::cell::RefCell<FakeSdl> = std::cell::RefCell::new(FakeSdl::default());
+    }
+
+    fn fake<R>(f: impl FnOnce(&mut FakeSdl) -> R) -> R {
+        FAKE.with(|state| f(&mut state.borrow_mut()))
+    }
+
+    fn fake_shared(listed: &[u32]) -> Shared {
+        fake(|f| *f = FakeSdl { listed: listed.to_vec(), ..Default::default() });
+        Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) }
+    }
+
+    // IDs serve as inert handles; no fake pointer is dereferenced.
+    fn id(handle: Gamepad) -> u32 { handle as usize as u32 }
+
+    fn valid(f: &mut FakeSdl, handle: Gamepad, require_connected: bool) -> bool {
+        let ok = f.open.contains(&id(handle)) && (!require_connected || !f.disconnected.contains(&id(handle)));
+        f.invalid_calls += usize::from(!ok);
+        ok
+    }
+
+    unsafe extern "C" fn fake_version() -> c_int { 3_004_000 }
+    unsafe extern "C" fn fake_void() {}
+    unsafe extern "C" fn fake_hint(_: *const c_char, _: *const c_char) -> bool { true }
+    unsafe extern "C" fn fake_init(_: u32) -> bool { true }
+    unsafe extern "C" fn fake_error() -> *const c_char { c"fixture error".as_ptr() }
+    unsafe extern "C" fn fake_events(_: bool) {}
+    unsafe extern "C" fn fake_update() { fake(|f| f.updates += 1); }
+    unsafe extern "C" fn fake_list(count: *mut c_int) -> *mut u32 {
+        fake(|f| {
+            f.enumerations += 1;
+            if f.fail_list {
+                return std::ptr::null_mut();
+            }
+            f.invalid_calls += usize::from(f.allocated.is_some());
+            let mut ids: Box<[u32]> = f.listed.iter().copied().chain([0]).collect();
+            // SAFETY: the caller gives room for a count, as SDL's contract.
+            unsafe { *count = f.listed.len() as c_int; }
+            let ptr = ids.as_mut_ptr();
+            f.allocated = Some(ids);
+            ptr
+        })
+    }
+    unsafe extern "C" fn fake_free(ptr: *mut c_void) {
+        fake(|f| {
+            let correct = f.allocated.as_mut().is_some_and(|ids| ids.as_mut_ptr().cast::<c_void>() == ptr);
+            f.invalid_calls += usize::from(!correct);
+            f.allocated = None;
+        });
+    }
+    unsafe extern "C" fn fake_open(id: u32) -> Gamepad {
+        fake(|f| {
+            f.open_attempts.push(id);
+            if f.refuse_open.contains(&id) {
+                return std::ptr::null_mut();
+            }
+            f.invalid_calls += usize::from(f.open.contains(&id) || !f.listed.contains(&id) || f.open.len() >= PADS);
+            f.open.push(id);
+            f.opened.push(id);
+            id as usize as Gamepad
+        })
+    }
+    unsafe extern "C" fn fake_close(handle: Gamepad) {
+        fake(|f| {
+            if valid(f, handle, false) {
+                f.open.retain(|&open| open != id(handle));
+                f.closed.push(id(handle));
+            }
+        });
+    }
+    unsafe extern "C" fn fake_connected(handle: Gamepad) -> bool {
+        fake(|f| {
+            f.connected_checks += 1;
+            valid(f, handle, false) && !f.disconnected.contains(&id(handle))
+        })
+    }
+    unsafe extern "C" fn fake_name(handle: Gamepad) -> *const c_char {
+        fake(|f| { valid(f, handle, true); });
+        c"Fixture pad".as_ptr()
+    }
+    unsafe extern "C" fn fake_button(handle: Gamepad, button: c_int) -> bool {
+        fake(|f| {
+            f.raw_reads += usize::from(button == 0);
+            valid(f, handle, true) && button == 0 && f.south
+        })
+    }
+    unsafe extern "C" fn fake_axis(handle: Gamepad, axis: c_int) -> i16 {
+        fake(|f| if valid(f, handle, true) && axis == 0 { f.axis_x } else { 0 })
+    }
+    unsafe extern "C" fn fake_rumble(handle: Gamepad, low: u16, high: u16, length: u32) -> bool {
+        fake(|f| {
+            f.rumbles.push((id(handle), low, high, length));
+            valid(f, handle, true)
+        })
+    }
+
+    fn fake_api() -> Api {
+        Api {
+            get_version: fake_version, set_main_ready: fake_void, set_hint: fake_hint,
+            init: fake_init, quit: fake_void, get_error: fake_error, free: fake_free,
+            set_joystick_events_enabled: fake_events, set_gamepad_events_enabled: fake_events,
+            update_gamepads: fake_update, get_gamepads: fake_list, open_gamepad: fake_open,
+            close_gamepad: fake_close, gamepad_connected: fake_connected, get_gamepad_name: fake_name,
+            get_gamepad_button: fake_button, get_gamepad_axis: fake_axis, rumble_gamepad: fake_rumble,
+        }
+    }
+
+    #[test]
+    fn active_pad_polling_is_independent_of_device_discovery() {
+        let shared = fake_shared(&[1]);
+        let mut worker = Thread::new(fake_api(), &shared);
+        let start = Instant::now();
+        for tick in 0..1000 {
+            let pressed = tick % 2 == 1;
+            fake(|f| {
+                f.south = pressed;
+                f.axis_x = if pressed { i16::MAX } else { 0 };
+            });
+            if tick == 1 {
+                lock(&shared.rumble)[0] = Some(Motors::default());
+            }
+            worker.tick_at(start + Duration::from_millis(tick));
+            let snapshot = lock(&shared.pads)[0].unwrap();
+            assert_eq!(snapshot.id, 1);
+            assert_eq!(snapshot.state.buttons, if pressed { A } else { 0 });
+            assert_eq!(snapshot.state.left_x, if pressed { 1.0 } else { 0.0 });
+            assert_eq!(snapshot.changes, tick as u32 + 1);
+        }
+        fake(|f| {
+            assert_eq!(f.updates, 1000);
+            assert_eq!(f.raw_reads, 1001); // one initial read plus every tick
+            assert_eq!(f.connected_checks, 999);
+            assert_eq!(f.rumbles, [(1, 0, 0, 0)]);
+            assert_eq!(f.enumerations, 63); // 0,16,..,992 ms, not 1000
+            assert_eq!(f.invalid_calls, 0);
+            assert!(f.allocated.is_none());
+        });
+        worker.stop();
+        fake(|f| assert_eq!(f.closed, [1]));
+    }
+
+    fn slot_ids(shared: &Shared) -> [Option<u32>; PADS] {
+        lock(&shared.pads).map(|pad| pad.map(|p| p.id))
+    }
+
+    #[test]
+    fn idle_scans_are_unchanged_and_active_hotplug_is_bounded() {
+        let shared = fake_shared(&[]);
+        let mut worker = Thread::new(fake_api(), &shared);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        worker.tick_at(at(0));
+        worker.tick_at(at(16));
+        fake(|f| assert_eq!(f.enumerations, 2));
+        assert_eq!(period(&worker.pads), IDLE_TICK);
+
+        fake(|f| f.listed = vec![1]);
+        worker.tick_at(at(32));
+        assert_eq!(slot_ids(&shared), [Some(1), None, None, None]);
+        assert_eq!(period(&worker.pads), TICK);
+        fake(|f| f.listed.push(2));
+        for ms in 33..48 {
+            worker.tick_at(at(ms));
+            assert_eq!(slot_ids(&shared), [Some(1), None, None, None]);
+        }
+        fake(|f| assert_eq!(f.enumerations, 3));
+        worker.tick_at(at(48));
+        assert_eq!(slot_ids(&shared), [Some(1), Some(2), None, None]);
+        fake(|f| {
+            assert_eq!(f.enumerations, 4);
+            assert_eq!(f.connected_checks, 16);
+            assert_eq!(f.opened, [1, 2]);
+            assert_eq!(f.invalid_calls, 0);
+        });
+        worker.stop();
+    }
+
+    #[test]
+    fn disconnect_releases_slot_and_replaces_waiting_pad_in_the_same_fast_tick() {
+        let shared = fake_shared(&[4, 3, 2, 1, 5]);
+        let mut worker = Thread::new(fake_api(), &shared);
+        let start = Instant::now();
+        worker.tick_at(start);
+        assert_eq!(slot_ids(&shared), [Some(4), Some(3), Some(2), Some(1)]);
+        fake(|f| {
+            f.disconnected.push(3);
+            f.listed.retain(|&id| id != 3);
+            f.south = true;
+        });
+        worker.tick_at(start + TICK);
+        assert_eq!(slot_ids(&shared), [Some(4), Some(5), Some(2), Some(1)]);
+        let replacement = lock(&shared.pads)[1].unwrap();
+        assert_eq!(replacement.changes, 2);
+        assert_eq!(replacement.state.buttons, A);
+        fake(|f| {
+            assert_eq!(f.enumerations, 2);
+            assert_eq!(f.connected_checks, 4); // no double checks of remaining handles
+            assert_eq!(f.opened, [4, 3, 2, 1, 5]);
+            assert_eq!(f.closed, [3]);
+            assert_eq!(f.invalid_calls, 0); // close precedes open, no use-after-close
+        });
+        worker.stop();
+        fake(|f| {
+            assert_eq!(f.closed, [3, 4, 5, 2, 1]);
+            assert!(f.open.is_empty());
+        });
+    }
+
+    #[test]
+    fn failed_device_list_never_invents_disconnect_or_keeps_known_dead_handle() {
+        let shared = fake_shared(&[1]);
+        let mut worker = Thread::new(fake_api(), &shared);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        worker.tick_at(at(0));
+        fake(|f| {
+            f.fail_list = true;
+            f.south = true;
+        });
+        worker.tick_at(at(16));
+        assert_eq!(slot_ids(&shared), [Some(1), None, None, None]);
+        assert_eq!(lock(&shared.pads)[0].unwrap().state.buttons, A);
+        fake(|f| assert!(f.closed.is_empty()));
+
+        // SDL cannot list devices, but the already-open handle reports lost.
+        fake(|f| {
+            f.disconnected.push(1);
+            f.listed.clear();
+        });
+        lock(&shared.rumble)[0] = Some(Motors::default());
+        worker.tick_at(at(17));
+        assert_eq!(slot_ids(&shared), [None; PADS]);
+        assert!(lock(&shared.rumble)[0].is_none());
+        assert_eq!(period(&worker.pads), IDLE_TICK);
+        fake(|f| {
+            assert_eq!(f.enumerations, 3);
+            assert_eq!(f.closed, [1]);
+            assert!(f.rumbles.is_empty());
+            assert_eq!(f.invalid_calls, 0);
+        });
+
+        fake(|f| {
+            f.fail_list = false;
+            f.listed = vec![2];
+            f.south = false;
+        });
+        worker.tick_at(at(33)); // idle cadence, reconnect with a new instance
+        let reconnected = lock(&shared.pads)[0].unwrap();
+        assert_eq!(reconnected.id, 2);
+        assert!(!reconnected.state.pressed());
+        assert_eq!(reconnected.changes, 3);
+        fake(|f| {
+            assert_eq!(f.opened, [1, 2]);
+            assert_eq!(f.invalid_calls, 0);
+        });
+        worker.stop();
+    }
+
+    #[test]
+    fn list_only_removal_and_refused_open_follow_the_same_rules_at_each_scan() {
+        let shared = fake_shared(&[1, 2, 2]);
+        let mut worker = Thread::new(fake_api(), &shared);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        fake(|f| f.refuse_open.push(2));
+        worker.tick_at(at(0));
+        worker.tick_at(at(16));
+        fake(|f| assert_eq!(f.open_attempts, [1, 2]));
+        assert_eq!(worker.refused, [2]);
+
+        fake(|f| f.listed = vec![1]);
+        worker.tick_at(at(32));
+        assert!(worker.refused.is_empty());
+        fake(|f| {
+            f.refuse_open.clear();
+            f.listed = vec![1, 2, 2];
+        });
+        worker.tick_at(at(48));
+        assert_eq!(slot_ids(&shared), [Some(1), Some(2), None, None]);
+        fake(|f| assert_eq!(f.open_attempts, [1, 2, 2]));
+
+        // A mapping/list change can remove a still physically connected pad.
+        fake(|f| f.listed = vec![2]);
+        worker.tick_at(at(49));
+        assert_eq!(slot_ids(&shared), [Some(1), Some(2), None, None]);
+        worker.tick_at(at(64));
+        assert_eq!(slot_ids(&shared), [None, Some(2), None, None]);
+        fake(|f| {
+            assert_eq!(f.closed, [1]);
+            assert_eq!(f.invalid_calls, 0);
+        });
+        worker.stop();
+    }
+
+    #[test]
+    fn discovery_rebases_after_backward_time_and_never_catches_up_in_a_burst() {
+        let shared = fake_shared(&[1]);
+        let mut worker = Thread::new(fake_api(), &shared);
+        let start = Instant::now() + Duration::from_secs(1);
+        worker.tick_at(start);
+        worker.tick_at(start + TICK);
+        fake(|f| assert_eq!(f.enumerations, 1));
+        worker.tick_at(start - TICK);
+        worker.tick_at(start);
+        fake(|f| assert_eq!(f.enumerations, 2));
+        worker.tick_at(start + Duration::from_secs(10));
+        worker.tick_at(start + Duration::from_secs(10) + TICK);
+        fake(|f| {
+            assert_eq!(f.enumerations, 3);
+            assert_eq!(f.updates, 6);
+            assert_eq!(f.raw_reads, 7);
+            assert_eq!(f.connected_checks, 5);
+            assert_eq!(f.invalid_calls, 0);
+        });
+        worker.stop();
+    }
 
     #[test]
     fn explicit_native_wins_over_sdl_without_changing_other_modes() {

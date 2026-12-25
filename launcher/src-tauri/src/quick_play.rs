@@ -250,24 +250,29 @@ mod tests {
 
     #[test]
     fn saved_play_migrates_only_after_admission_and_propagates_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Launcher::new(dir.path().to_owned());
-        let mut config = Config::default();
-        for skip in [false, true] {
-            config.launch.skip_intro = skip;
-            config.save(dir.path()).unwrap();
-            let result = guarded_start(&state, None, |loaded| {
-                assert_eq!(loaded.launch.skip_intro, skip);
-                assert!(state.settings_io.try_lock().is_err());
-                assert!(state.operations.try_lock().is_err());
-                Err("preflight failed".into())
-            });
-            assert_eq!(result.unwrap_err(), "preflight failed");
-        }
-        std::fs::write(dir.path().join("launcher-config.json"), "{").unwrap();
-        let error =
-            guarded_start(&state, None, |_| panic!("launched with invalid config")).unwrap_err();
-        assert!(error.contains("launcher-config.json"));
+        let check = |base: &std::path::Path| {
+            let state = Launcher::new(base.to_owned());
+            let mut config = Config::initial(base);
+            for skip in [false, true] {
+                config.launch.skip_intro = skip;
+                config.save(base).unwrap();
+                let result = guarded_start(&state, None, |loaded| {
+                    assert_eq!(loaded.launch.skip_intro, skip);
+                    assert!(state.settings_io.try_lock().is_err());
+                    assert!(state.operations.try_lock().is_err());
+                    Err("preflight failed".into())
+                });
+                assert_eq!(result.unwrap_err(), "preflight failed");
+            }
+            std::fs::write(base.join("launcher-config.json"), "{").unwrap();
+            let error =
+                guarded_start(&state, None, |_| panic!("launched with invalid config")).unwrap_err();
+            assert!(error.contains("launcher-config.json"));
+        };
+        #[cfg(windows)]
+        crate::tests_contract::isolated_rebirth(|_, _| {}, check);
+        #[cfg(not(windows))]
+        check(tempfile::tempdir().unwrap().path());
     }
 
     #[test]

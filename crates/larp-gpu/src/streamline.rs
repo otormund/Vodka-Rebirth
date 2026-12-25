@@ -360,12 +360,57 @@ impl From<&str> for Refused {
     }
 }
 
-static API: OnceLock<Result<Api, Refused>> = OnceLock::new();
+/// Keep the result and whether Streamline was tried in the same publication.
+/// A refusal after an attempt differs from a skipped startup: NGX may have
+/// retained a callback registered by a subsequently unloaded plugin.
+struct Bootstrap {
+    result: Result<Api, Refused>,
+    attempted: bool,
+}
+
+impl Bootstrap {
+    fn tried(result: Result<Api, Refused>) -> Self {
+        Self { result, attempted: true }
+    }
+
+    fn skipped(why: Refused) -> Self {
+        Self { result: Err(why), attempted: false }
+    }
+
+    fn was_attempted(slot: &OnceLock<Self>) -> bool {
+        slot.get().is_some_and(|startup| startup.attempted)
+    }
+}
+
+static API: OnceLock<Bootstrap> = OnceLock::new();
+
+pub(crate) fn bootstrap_attempted() -> bool {
+    Bootstrap::was_attempted(&API)
+}
+
+#[test]
+fn skipped_streamline_startup_is_not_an_attempt_but_failed_startup_is() {
+    let skipped = OnceLock::new();
+    assert!(!Bootstrap::was_attempted(&skipped));
+    for cause in [Cause::Files, Cause::NotRequested] {
+        let slot = OnceLock::new();
+        let value = slot.get_or_init(|| Bootstrap::skipped(Refused { cause, why: "skipped".into() }));
+        assert!(value.result.is_err());
+        assert!(!Bootstrap::was_attempted(&slot));
+        // A later call cannot relabel a skipped, already-published startup.
+        slot.get_or_init(|| panic!("must not initialize again"));
+        assert!(!Bootstrap::was_attempted(&slot));
+    }
+    let failed = OnceLock::new();
+    let value = failed.get_or_init(|| Bootstrap::tried(Err("unsupported".into())));
+    assert!(value.result.is_err());
+    assert!(Bootstrap::was_attempted(&failed));
+}
 
 /// Whether Streamline is set up: the swap chain is its proxy, Reflex goes
 /// through it and DLSS frame generation is there.
 pub fn active() -> bool {
-    matches!(API.get(), Some(Ok(_)))
+    API.get().is_some_and(|startup| startup.result.is_ok())
 }
 
 /// Swap-chain buffer count when Streamline owns the swap chain.
@@ -383,22 +428,19 @@ pub(crate) fn buffers() -> u32 {
 }
 
 fn api() -> Option<&'static Api> {
-    API.get()?.as_ref().ok()
+    API.get()?.result.as_ref().ok()
 }
 
 /// For the settings menu and the log: why Streamline is not set up, if it
 /// is not.
 pub fn status() -> Option<String> {
-    match API.get() {
-        Some(Err(refused)) => Some(refused.why.clone()),
-        _ => None,
-    }
+    API.get()?.result.as_ref().err().map(|refused| refused.why.clone())
 }
 
 /// The cause behind [`status`]. `None` while Streamline is set up, or was
 /// not tried in this run.
 pub(crate) fn refused() -> Option<Cause> {
-    API.get()?.as_ref().err().map(|refused| refused.cause)
+    API.get()?.result.as_ref().err().map(|refused| refused.cause)
 }
 
 /// Explicit interposer requests must still take effect before swap-chain creation.
@@ -413,7 +455,7 @@ pub(crate) fn skip_for_fg_off() {
     load_dlss_int8();
     API.get_or_init(|| {
         let installed = folder().is_some_and(|d| d.join("sl.interposer.dll").is_file());
-        Err(if installed {
+        Bootstrap::skipped(if installed {
             Refused { cause: Cause::NotRequested, why: "skipped at startup (frame generation off)".into() }
         } else {
             Refused { cause: Cause::Files, why: "sl.interposer.dll not found".into() }
@@ -426,8 +468,8 @@ pub(crate) fn skip_for_fg_off() {
 pub(crate) fn init(device: &ID3D12Device) {
     load_mfg_unlocker();
     load_dlss_int8();
-    let found = API.get_or_init(|| load(device));
-    match found {
+    let found = API.get_or_init(|| Bootstrap::tried(load(device)));
+    match &found.result {
         Ok(_) => tracing::info!(
             "Streamline: on; DLSS frame generation and Reflex go through it, the swap chain is its proxy"
         ),

@@ -126,47 +126,54 @@ fn overlay_warning_follows_rtss_not_msi_afterburner() {
 
 #[test]
 fn only_system_fix_ids_are_authorized_and_only_two_require_a_runner() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let exe = root.join("custom.exe");
-    fs::write(&exe, "").unwrap();
-    assert!(matches!(setup_fix("gpupref", &exe), Ok(SetupFix::GpuPref(p)) if p == exe));
-    assert!(matches!(setup_fix("nvprofile", &exe), Ok(SetupFix::NvProfile(p)) if p == exe));
-    for id in [
-        "driver",
-        "preset",
-        "cpu",
-        "gpu",
-        "memory",
-        "gamefiles",
-        "overlays",
-        "remappers",
-        "HAGS",
-        "shaders ",
-        "unknown",
-        "",
-    ] {
-        assert!(setup_fix(id, &exe).is_err(), "{id}");
-    }
-    for name in [
-        crate::config::GAME_EXE,
-        "vodka-launcher.exe",
-        "larp-launcher.exe",
-        "custom.dll",
-        "missing.exe",
-    ] {
-        let invalid = root.join(name);
-        if name != "missing.exe" {
-            fs::write(&invalid, "").unwrap();
+    crate::tests_contract::isolated_rebirth(|_, _| {}, |root| {
+        let exe = root.join("custom.exe");
+        fs::write(&exe, "").unwrap();
+        for id in ["gpupref", "nvprofile"] {
+            assert!(setup_fix(id, &exe).is_err());
         }
-        assert!(setup_fix("gpupref", &invalid).is_err());
-        assert!(setup_fix("nvprofile", &invalid).is_err());
-        assert!(setup_fix("pagefile", &invalid).is_err());
-        assert!(setup_fix("dxr", &invalid).is_err());
-        assert!(matches!(setup_fix("hags", &invalid), Ok(SetupFix::Hags)));
-        assert!(matches!(
-            setup_fix("shaders", &invalid),
-            Ok(SetupFix::Shaders)
-        ));
-    }
+        // These are pure fix-descriptor checks, never system changes.
+        let runner = root.join("install").join("vodka.exe");
+        fs::create_dir(root.join("install")).unwrap();
+        fs::write(&runner, "").unwrap();
+        assert!(matches!(setup_fix("gpupref", &runner), Ok(SetupFix::GpuPref(p)) if p == runner));
+        assert!(matches!(setup_fix("nvprofile", &runner), Ok(SetupFix::NvProfile(p)) if p == runner));
+        for id in [
+            "driver",
+            "preset",
+            "cpu",
+            "gpu",
+            "memory",
+            "gamefiles",
+            "overlays",
+            "remappers",
+            "HAGS",
+            "shaders ",
+            "unknown",
+            "",
+        ] {
+            assert!(setup_fix(id, &exe).is_err(), "{id}");
+        }
+        for name in [
+            crate::config::GAME_EXE,
+            "vodka-launcher.exe",
+            "larp-launcher.exe",
+            "custom.dll",
+            "missing.exe",
+        ] {
+            let invalid = root.join(name);
+            if name != "missing.exe" {
+                fs::write(&invalid, "").unwrap();
+            }
+            assert!(setup_fix("gpupref", &invalid).is_err());
+            assert!(setup_fix("nvprofile", &invalid).is_err());
+            assert!(setup_fix("pagefile", &invalid).is_err());
+            assert!(setup_fix("dxr", &invalid).is_err());
+            assert!(matches!(setup_fix("hags", &invalid), Ok(SetupFix::Hags)));
+            assert!(matches!(
+                setup_fix("shaders", &invalid),
+                Ok(SetupFix::Shaders)
+            ));
+        }
+    });
 }

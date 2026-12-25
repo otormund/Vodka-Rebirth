@@ -1,6 +1,5 @@
-//! Release selection is repeated at install time. The UI supplies a tag, never URLs.
+//! Release lookups are disabled. Historical metadata validation is retained for offline tests.
 use super::*;
-use serde::de::DeserializeOwned;
 
 // v0.4.15 introduced the shared launcher/core build stamp.
 const FIRST_PAIRED_BUILD: &str = "0.4.15";
@@ -11,10 +10,14 @@ pub(super) fn stable(tag: &str) -> Option<SemVer> {
 }
 
 fn rollback_version(tag: &str) -> Result<SemVer> {
+    rollback_version_before(tag, CURRENT_VERSION)
+}
+
+fn rollback_version_before(tag: &str, current: &str) -> Result<SemVer> {
     let version = stable(tag).context("Choose a stable release tag such as v0.6.2")?;
     ensure!(
         version >= parse_semver(FIRST_PAIRED_BUILD).unwrap()
-            && version < parse_semver(CURRENT_VERSION).context("Invalid launcher version")?,
+            && version < parse_semver(current).context("Invalid launcher version")?,
         "Choose an older VODKA release from v{FIRST_PAIRED_BUILD} onward"
     );
     Ok(version)
@@ -31,22 +34,7 @@ pub(super) fn response_text(response: reqwest::blocking::Response, limit: u64) -
     Ok(text)
 }
 
-fn fetch<T: DeserializeOwned>(suffix: &str) -> Result<T> {
-    let client = http_client(Duration::from_secs(20))?;
-    let request = client.get(format!("{RELEASE_API}{suffix}")).header("Accept", "application/json");
-    let name = RELEASE_HOST;
-    let response = request
-        .send()
-        .with_context(|| format!("Checking {name} for releases"))?;
-    ensure!(
-        response.status().is_success(),
-        "{name} returned HTTP {}",
-        response.status()
-    );
-    serde_json::from_str(&response_text(response, 8 * 1024 * 1024)?)
-        .with_context(|| format!("Parsing {name} release metadata"))
-}
-
+#[cfg(test)]
 fn info(release: ReleaseMetadata, requested: Option<&str>) -> Result<UpdateInfo> {
     let tag = release.tag_name.as_str();
     ensure!(
@@ -105,26 +93,19 @@ fn info(release: ReleaseMetadata, requested: Option<&str>) -> Result<UpdateInfo>
     })
 }
 
-pub(super) fn release(tag: Option<&str>) -> Result<UpdateInfo> {
-    let suffix = match tag {
-        Some(tag) => {
-            ensure!(stable(tag).is_some(), "Invalid release tag");
-            format!("/tags/{tag}")
-        }
-        None => "/latest".to_owned(),
-    };
-    info(fetch(&suffix)?, tag)
+pub(super) fn release(_: Option<&str>) -> Result<UpdateInfo> {
+    bail!(NO_UPDATE_SOURCE)
 }
 
-pub(super) fn rollback(tag: &str) -> Result<UpdateInfo> {
-    rollback_version(tag)?;
-    release(Some(tag)).with_context(|| format!("Could not verify {tag}"))
+pub(super) fn rollback(_: &str) -> Result<UpdateInfo> {
+    bail!(NO_UPDATE_SOURCE)
 }
 
-fn eligible(releases: Vec<ReleaseMetadata>) -> Vec<UpdateInfo> {
+#[cfg(test)]
+fn eligible_before(releases: Vec<ReleaseMetadata>, current: &str) -> Vec<UpdateInfo> {
     let mut versions = std::collections::BTreeMap::new();
     for release in releases {
-        if let Ok(version) = rollback_version(&release.tag_name)
+        if let Ok(version) = rollback_version_before(&release.tag_name, current)
             && let Ok(info) = info(release, None)
         {
             versions.entry(version).or_insert(info);
@@ -134,7 +115,7 @@ fn eligible(releases: Vec<ReleaseMetadata>) -> Vec<UpdateInfo> {
 }
 
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
-    Ok(eligible(fetch("?limit=100")?))
+    bail!(NO_UPDATE_SOURCE)
 }
 
 // The checksum authenticates the ZIP against the release metadata. Check the
@@ -172,7 +153,11 @@ pub(super) fn launcher_backup(bytes: &[u8]) -> bool {
 }
 
 pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()> {
-    let version = rollback_version(tag)?;
+    verify_pair_before(tag, CURRENT_VERSION, core, launcher)
+}
+
+fn verify_pair_before(tag: &str, current: &str, core: &[u8], launcher: &[u8]) -> Result<()> {
+    let version = rollback_version_before(tag, current)?;
     ensure!(
         build_stamp(core)? == build_stamp(launcher)?,
         "Launcher and runner builds do not match"
@@ -234,8 +219,11 @@ mod tests {
             &format!("v{CURRENT_VERSION}"),
         ] {
             assert!(rollback_version(tag).is_err(), "{tag}");
+            assert!(rollback_version_before(tag, "0.9.2").is_err(), "{tag}");
         }
-        assert!(rollback_version("v0.4.15").is_ok());
+        assert!(rollback_version_before("v0.9.2", "0.9.2").is_err());
+        assert!(rollback_version_before("v0.4.15", "0.9.2").is_ok());
+        assert!(rollback_version("v0.4.15").is_err());
     }
 
     #[test]
@@ -250,7 +238,7 @@ mod tests {
         input[6].assets.pop();
         input[7].assets.remove(0);
         assert_eq!(
-            eligible(input)
+            eligible_before(input, "0.9.2")
                 .into_iter()
                 .map(|i| i.latest_version)
                 .collect::<Vec<_>>(),
@@ -281,10 +269,11 @@ mod tests {
         for word in [0xfeef04bdu32, 0x10000, 5, 0, 5, 0] {
             exe.extend(word.to_le_bytes());
         }
-        verify_pair("v0.5.0", core, &exe).unwrap();
-        assert!(verify_pair("v0.5.1", core, &exe).is_err());
-        exe[20] = b'f';
         assert!(verify_pair("v0.5.0", core, &exe).is_err());
+        verify_pair_before("v0.5.0", "0.9.2", core, &exe).unwrap();
+        assert!(verify_pair_before("v0.5.1", "0.9.2", core, &exe).is_err());
+        exe[20] = b'f';
+        assert!(verify_pair_before("v0.5.0", "0.9.2", core, &exe).is_err());
         assert!(build_stamp(b"MZ...VODKA-BUILD-ID:dev;").is_err());
     }
 

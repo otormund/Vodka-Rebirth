@@ -65,6 +65,19 @@ pub(crate) fn isolated(setup: impl FnOnce(&mut Command, &Path), check: impl FnOn
     );
 }
 
+// Override the OS data location only in a child test harness, never in parallel tests or on the host.
+pub(crate) fn isolated_rebirth(setup: impl FnOnce(&mut Command, &Path), check: impl FnOnce(&Path)) {
+    isolated(|child, root| {
+        child.env("LOCALAPPDATA", root).env("XDG_DATA_HOME", root);
+        setup(child, root);
+    }, |root| {
+        let base = root.join(crate::rebirth::ID);
+        assert_eq!(crate::rebirth::root().unwrap(), base);
+        fs::create_dir_all(&base).unwrap();
+        check(&base);
+    });
+}
+
 #[test]
 #[cfg(windows)]
 fn empty_config_has_the_windows_wire_defaults() {
@@ -85,14 +98,14 @@ fn empty_config_has_the_windows_wire_defaults() {
             "ultimateEdition": false, "viceCityPack": false,
             "dlssPreset": "default", "rrPreset": "auto", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
             "subrenderWorkers": 0, "lazyPipelines": false, "prepareMode": "full",
-            "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": true,
+            "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": false,
             "gameLanguage": "auto", "ultrawide": false, "noLetterbox": false, "disableNativeMods": false,
             "allowTearing": true, "vsync": false, "asyncCompute": true,
             "steadierSound": false, "weatherFix": false, "rainFix": true, "gpuCrashDiagnostics": false,
             "gpuCrashAuto": true,
             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
             "dsLightbar": "dynamic", "dsHaptics": true, "dstorageCacheGb": null,
-            "useMfgUnlocker": true, "mfgUnlocker": "",
+            "useMfgUnlocker": false, "mfgUnlocker": "",
             "gameDisplay": "last", "gameDisplayName": ""
         }
     }"#,
@@ -109,150 +122,74 @@ fn empty_config_has_the_windows_wire_defaults() {
 
 #[cfg(windows)]
 #[test]
-fn initial_paths_distinguish_working_directory_portable_and_base() {
-    isolated(
-        |_, _| {},
-        |root| {
-            let base = root.join("app config");
-            let install = root.join("install");
-            let game = root.join("work");
-            let initial = || Config::load(&base).unwrap().paths;
-            assert_eq!(
-                initial(),
-                Paths {
-                    data_dir: base.join("data"),
-                    cache_dir: base.join("cache"),
-                    ..Paths::default()
-                }
-            );
-
-            fs::write(install.join("vodka-portable.txt"), "").unwrap();
-            assert!(portable_directory(&install));
-            assert!(!use_legacy_directory(&install, false));
-            fs::create_dir(install.join("cache")).unwrap();
-            fs::create_dir(install.join("data")).unwrap();
-            fs::write(install.join("vodka.exe"), "").unwrap();
-            fs::write(install.join(GAME_EXE), "").unwrap();
-            assert_eq!(initial().game_dir, install);
-            assert_eq!(initial().data_dir, install.join("data"));
-
-            fs::write(game.join(GAME_EXE), "").unwrap();
-            fs::write(game.join("bindings.ini"), "").unwrap();
-            fs::write(game.join("vodka.exe"), "").unwrap();
-            fs::create_dir(game.join("data")).unwrap();
-            fs::create_dir(game.join("cache")).unwrap();
-            assert_eq!(
-                initial(),
-                Paths {
-                    game_dir: game.clone(),
-                    larp_exe: install.join("vodka.exe"),
-                    bindings: game.join("bindings.ini"),
-                    data_dir: game.join("data"),
-                    cache_dir: install.join("cache"),
-                    ..Paths::default()
-                }
-            );
-            assert!(!base.exists());
-        },
-    );
-}
-
-#[cfg(windows)]
-#[test]
-fn initial_environment_beats_discovery_but_saved_paths_win_on_reload() {
-    isolated(
-        |child, root| {
-            for (key, dir) in [
-                ("LARP_GAME_DIR", "game"),
-                ("LARP_DATA_DIR", "profile"),
-                ("LARP_CACHE_DIR", "warm cache"),
-                ("LARP_MNK_BINDINGS", "keys.ini"),
-                ("LARP_SHADER_REPLACE", "pack"),
-            ] {
-                child.env(key, root.join(dir));
-            }
-        },
-        |root| {
-            let base = root.join("install");
-            fs::create_dir_all(root.join("game/bin")).unwrap();
-            fs::write(root.join("game/bin/larp.exe"), "").unwrap();
-            fs::write(root.join("work").join(GAME_EXE), "").unwrap();
-            fs::create_dir(base.join("cache")).unwrap();
-            fs::create_dir(root.join("game/data")).unwrap();
-            let mut config = Config::load(&base).unwrap();
-            assert_eq!(
-                config.paths,
-                Paths {
-                    game_dir: root.join("game"),
-                    larp_exe: root.join("game/bin/larp.exe"),
-                    data_dir: root.join("profile"),
-                    cache_dir: root.join("warm cache"),
-                    bindings: root.join("keys.ini"),
-                    shader_replace: root.join("pack"),
-                    ..Paths::default()
-                }
-            );
-            config.paths.data_dir = root.join("saved");
-            config.paths.cache_dir = root.join("saved cache");
-            config.save(&base).unwrap();
-            assert!(portable_directory(&base));
-            assert!(use_legacy_directory(&base, false));
-            assert_eq!(Config::load(&base).unwrap(), config);
-        },
-    );
+fn initial_paths_ignore_legacy_dirs_files_and_inherited_settings() {
+    isolated(|child, root| {child.env("LARP_GAME_DIR", root.join("work")).env("LARP_DATA_DIR",root.join("old-data")).env("LARP_CACHE_DIR",root.join("old-cache"));}, |root| {
+        let base=root.join("rebirth");let game=root.join("work");
+        fs::write(game.join(GAME_EXE), b"fixture").unwrap();fs::write(game.join("vodka.exe"), b"legacy").unwrap();
+        let initial=Config::initial(&base);assert!(initial.paths.game_dir.as_os_str().is_empty());assert!(initial.paths.larp_exe.as_os_str().is_empty());
+        assert_eq!(initial.paths.data_dir,base.join("data"));assert_eq!(initial.paths.cache_dir,base.join("cache"));assert!(!base.exists());
+        fs::create_dir_all(base.join("install")).unwrap();let local=base.join("install/vodka.exe");fs::write(&local,b"fixture").unwrap();
+        assert_eq!(Config::initial(&base).paths.larp_exe,local);
+    });
 }
 
 #[test]
 #[cfg(windows)]
-fn migration_prefers_legacy_sibling_and_persists_repairs() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let file = root.join("launcher-config.json");
-    let old = root.join("old");
-    fs::create_dir(&old).unwrap();
-    let stamp = format!("MZ\0VODKA-BUILD-ID:{};", env!("VODKA_BUILD_ID"));
-    fs::write(old.join("vodka.exe"), &stamp).unwrap();
-    fs::write(root.join("vodka.exe"), &stamp).unwrap();
-    let mut paths = Paths {
-        larp_exe: old.join("LARP.EXE"),
-        ..Paths::default()
-    };
-    assert!(config::migrate_core_exe(&mut paths, Some(root)));
-    assert_eq!(paths.larp_exe, old.join("vodka.exe"));
-    assert!(!config::migrate_core_exe(&mut paths, Some(root)));
-    paths.larp_exe = old.join("missing.exe");
-    assert!(config::migrate_core_exe(&mut paths, Some(root)));
-    assert_eq!(paths.larp_exe, root.join("vodka.exe"));
-
-    for (workers, clamped) in [(0, 0), (1, 5), (5, 5), (6, 6), (7, 7), (8, 8), (99, 8)] {
-        fs::write(
-            &file,
-            json!({
-                "language": "unsupported", "paths": {"larpExe": old.join("larp.exe")},
-                "launch": {"subrenderWorkers": workers, "rt": "off", "gameLanguage": "unknown",
-                           "dsPreferNative": true, "console": "series-x"}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let loaded = Config::load(root).unwrap();
-        assert_eq!(loaded.paths.larp_exe, old.join("vodka.exe"));
-        assert_eq!(loaded.language, "auto");
-        assert_eq!(loaded.launch.game_language, "auto");
-        assert_eq!(loaded.launch.rt, "hardware");
-        assert_eq!(loaded.launch.console, "series-x");
-        assert_eq!(loaded.launch.ds_input, config::PlayStationInput::Native);
-        assert_eq!(loaded.launch.subrender_workers, clamped);
-        loaded.validate().unwrap();
-        let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        assert_eq!(saved, to_value(loaded).unwrap());
-    }
+fn legacy_core_is_not_migrated_and_safe_paths_allow_settings_repairs() {
+    isolated_rebirth(|_, _| {}, |root| {
+        let file = root.join("launcher-config.json");
+        let old = root.join("old");
+        fs::create_dir(&old).unwrap();
+        let stamp = format!("MZ\0VODKA-BUILD-ID:{};", env!("VODKA_BUILD_ID"));
+        fs::write(old.join("vodka.exe"), &stamp).unwrap();
+        fs::write(root.join("vodka.exe"), &stamp).unwrap();
+        let mut paths = Paths {
+            larp_exe: old.join("LARP.EXE"),
+            ..Paths::default()
+        };
+        let original = paths.clone();
+        assert!(!config::migrate_core_exe(&mut paths, Some(root)));
+        assert_eq!(paths, original);
+        paths.larp_exe = old.join("missing.exe");
+        let original = paths.clone();
+        assert!(!config::migrate_core_exe(&mut paths, Some(root)));
+        assert_eq!(paths, original);
+        assert_eq!(fs::read(old.join("vodka.exe")).unwrap(), stamp.as_bytes());
+        assert_eq!(fs::read(root.join("vodka.exe")).unwrap(), stamp.as_bytes());
+        let invalid = json!({"paths":{"larpExe":old.join("vodka.exe"), "dataDir":root.join("data"), "cacheDir":root.join("cache")}}).to_string();
+        fs::write(&file, &invalid).unwrap();
+        assert!(Config::load(root).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), invalid);
+        for (workers, clamped) in [(0, 0), (1, 5), (5, 5), (6, 6), (7, 7), (8, 8), (99, 8)] {
+            fs::write(
+                &file,
+                json!({
+                    "language": "unsupported", "paths": {"dataDir":root.join("data"),"cacheDir":root.join("cache")},
+                    "launch": {"subrenderWorkers": workers, "rt": "off", "gameLanguage": "unknown",
+                               "dsPreferNative": true, "console": "series-x"}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let loaded = Config::load(root).unwrap();
+            assert!(loaded.paths.larp_exe.as_os_str().is_empty());
+            assert_eq!(loaded.language, "auto");
+            assert_eq!(loaded.launch.game_language, "auto");
+            assert_eq!(loaded.launch.rt, "hardware");
+            assert_eq!(loaded.launch.console, "series-x");
+            assert_eq!(loaded.launch.ds_input, config::PlayStationInput::Native);
+            assert_eq!(loaded.launch.subrender_workers, clamped);
+            loaded.validate().unwrap();
+            let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(saved, to_value(loaded).unwrap());
+        }
+    });
 }
 
 #[test]
 fn launcher_palettes_and_legacy_colors_round_trip() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = Config::default();
+    let mut config = Config::initial(dir.path());
     for preset in [
         "ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk",
     ] {
@@ -283,7 +220,10 @@ fn launcher_palettes_and_legacy_colors_round_trip() {
 fn retired_mission_choices_never_hide_saved_preferences() {
     let temp = tempfile::tempdir().unwrap();
     for choice in ["catering", "scriptRead", "unknown"] {
-        let saved = json!({"missionGuard": choice, "language": "de", "launch": {"steadierSound": true}});
+        let mut saved = to_value(Config::initial(temp.path())).unwrap();
+        saved["missionGuard"] = json!(choice);
+        saved["language"] = json!("de");
+        saved["launch"]["steadierSound"] = json!(true);
         fs::write(temp.path().join("launcher-config.json"), saved.to_string()).unwrap();
         let config = Config::read_saved(temp.path()).unwrap().unwrap();
         assert_eq!(config.language, "de");
@@ -297,13 +237,12 @@ fn unknown_json_survives_a_clean_read_but_is_dropped_on_rewrite() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let file = root.join("launcher-config.json");
-    let exe = root.join("custom.exe");
-    fs::write(&exe, "").unwrap();
-    let mut input = json!({
-        "rainFixDefaultV090": true,
-        "future": {"value": 1}, "launch": {"future": 2},
-        "paths": {"larpExe": exe, "future": 3}, "theme": {"future": 4}
-    });
+    let mut input = to_value(Config::initial(root)).unwrap();
+    input["rainFixDefaultV090"] = json!(true);
+    input["future"] = json!({"value": 1});
+    input["launch"]["future"] = json!(2);
+    input["paths"]["future"] = json!(3);
+    input["theme"]["future"] = json!(4);
     let original = input.to_string();
     fs::write(&file, &original).unwrap();
     let config = Config::load(root).unwrap();
@@ -333,91 +272,70 @@ fn malformed_json_bootstraps_with_a_notice_without_rewriting_the_file() {
 }
 
 #[test]
+#[cfg(windows)]
 fn path_picker_contract_validates_type_extension_and_writable_ancestors() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    for name in [
-        GAME_EXE,
-        "custom.EXE",
-        "larp-launcher.exe",
-        "vodka-launcher.exe",
-        "file.INI",
-        "file.DLL",
-    ] {
-        fs::write(root.join(name), "").unwrap();
-    }
-    for (key, optional, valid, invalid) in [
-        ("gameDir", false, root.to_owned(), root.join("missing")),
-        (
-            "larpExe",
-            false,
-            root.join("custom.EXE"),
-            root.join(GAME_EXE),
-        ),
-        (
-            "cacheDir",
-            false,
-            root.join("new/cache"),
-            root.join("file.INI"),
-        ),
-        (
-            "dataDir",
-            false,
-            root.join("new/data"),
-            root.join("file.DLL/child"),
-        ),
-        (
-            "bindings",
-            true,
-            root.join("file.INI"),
-            root.join("file.DLL"),
-        ),
-        (
-            "mfgUnlocker",
-            true,
-            root.join("file.DLL"),
-            root.join("file.INI"),
-        ),
-        ("modsDir", true, root.to_owned(), root.join("missing")),
-        (
-            "shaderReplace",
-            true,
-            root.to_owned(),
-            root.join("file.INI"),
-        ),
-    ] {
-        assert_eq!(
-            check_path(key.into(), PathBuf::new()).is_ok(),
-            optional,
-            "{key}"
-        );
-        assert!(check_path(key.into(), "relative".into()).is_err(), "{key}");
-        // Linux can only use the runtime verified beside this launcher.
-        #[cfg(target_os = "linux")]
-        if key == "larpExe" {
-            assert!(check_path(key.into(), valid).is_err());
-            assert!(check_path(key.into(), invalid).is_err());
-            continue;
+    isolated_rebirth(|_, _| {}, |root| {
+        let install = root.join("install");
+        fs::create_dir_all(&install).unwrap();
+        fs::write(install.join("vodka.exe"), "").unwrap();
+        fs::create_dir(install.join("mods")).unwrap();
+        fs::create_dir(install.join("shader-replace")).unwrap();
+        for name in [GAME_EXE, "custom.EXE", "larp-launcher.exe", "vodka-launcher.exe", "file.INI", "file.DLL"] {
+            fs::write(root.join(name), "").unwrap();
         }
-        assert!(check_path(key.into(), valid).is_ok(), "{key}");
-        assert!(check_path(key.into(), invalid).is_err(), "{key}");
-    }
-    for name in [
-        "larp-launcher.exe",
-        "vodka-launcher.exe",
-        "file.INI",
-        "missing.exe",
-    ] {
-        assert!(validate_path("larpExe", &root.join(name)).is_err());
-    }
-    assert!(validate_path("unknown", root).is_err());
-    assert!(!root.join("new").exists());
-    fs::write(root.join("7952987A"), "").unwrap();
-    assert!(validate_path("dataDir", root).is_err());
-    fs::write(root.join(".larp-root"), "").unwrap();
-    for key in ["cacheDir", "dataDir"] {
-        assert!(validate_path(key, &root.join("new")).is_err());
-    }
+        // Absent state paths can be selected without creating them.
+        for (key, path) in [("dataDir", root.join("data")), ("cacheDir", root.join("cache"))] {
+            assert!(check_path(key.into(), path.clone()).is_ok(), "{key}");
+            assert!(!path.exists());
+        }
+        fs::create_dir(root.join("data")).unwrap();
+        fs::write(root.join("data/bindings.ini"), "").unwrap();
+        for (key, optional, valid, invalid) in [
+            ("gameDir", false, root.to_owned(), root.join("missing")),
+            ("larpExe", false, install.join("vodka.exe"), root.join("custom.EXE")),
+            ("cacheDir", false, root.join("cache"), root.join("file.INI")),
+            ("dataDir", false, root.join("data"), root.join("file.DLL/child")),
+            ("bindings", true, root.join("data/bindings.ini"), root.join("file.INI")),
+            ("modsDir", true, install.join("mods"), root.to_owned()),
+            ("shaderReplace", true, install.join("shader-replace"), root.to_owned()),
+        ] {
+            assert_eq!(check_path(key.into(), PathBuf::new()).is_ok(), optional, "{key}");
+            assert!(check_path(key.into(), "relative".into()).is_err(), "{key}");
+            assert!(check_path(key.into(), valid).is_ok(), "{key}");
+            assert!(check_path(key.into(), invalid).is_err(), "{key}");
+        }
+        assert!(check_path("mfgUnlocker".into(), PathBuf::new()).is_ok());
+        assert!(check_path("mfgUnlocker".into(), root.join("file.DLL")).is_err());
+        for name in ["larp-launcher.exe", "vodka-launcher.exe", "file.INI", "missing.exe", GAME_EXE] {
+            assert!(validate_path("larpExe", &root.join(name)).is_err());
+        }
+        assert!(validate_path("unknown", root).is_err());
+        fs::write(root.join("7952987A"), "").unwrap();
+        assert!(validate_path("dataDir", root).is_err());
+        fs::write(root.join(".larp-root"), "").unwrap();
+        for key in ["cacheDir", "dataDir"] {
+            assert!(validate_path(key, &root.join("new")).is_err());
+        }
+        // Positive layout is accepted by both picker and save. External objects
+        // and even a local but unreviewed MFG DLL must fail at both boundaries.
+        let mut valid = Config::initial(root);
+        valid.paths.bindings = root.join("data/bindings.ini");
+        valid.paths.mods_dir = install.join("mods");
+        valid.paths.shader_replace = install.join("shader-replace");
+        valid.save(root).unwrap();
+        for (key, path) in [("bindings", root.join("file.INI")), ("modsDir", root.to_owned()), ("shaderReplace", root.to_owned()), ("mfgUnlocker", root.join("file.DLL"))] {
+            let mut invalid = valid.clone();
+            match key {
+                "bindings" => invalid.paths.bindings = path.clone(),
+                "modsDir" => invalid.paths.mods_dir = path.clone(),
+                "shaderReplace" => invalid.paths.shader_replace = path.clone(),
+                _ => invalid.launch.mfg_unlocker = path.clone(),
+            }
+            assert!(invalid.save(root).is_err(), "{key}");
+            assert!(check_path(key.into(), path).is_err(), "{key}");
+            assert_eq!(Config::load(root).unwrap(), valid);
+        }
+    });
 }
 
 #[test]

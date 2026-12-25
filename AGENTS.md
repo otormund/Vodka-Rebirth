@@ -1,9 +1,10 @@
-# Working on VODKA
+# Working on Vodka Rebirth
 
 Make the problem reproducible and keep the change easy to review. For a local checkout, read `AGENTS.local.md` if present. Keep its contents private. Claude reads this same guide through CLAUDE.md.
 
 ## Start with the goal
 
+- For Vodka Rebirth work, start with the vision and development status in [README.md](README.md) and the current [changelog](CHANGELOG.md). Prioritize performance, fidelity, modern rendering, stability, hardware scalability and verifiable changes. Read a maintainer-provided local development prompt if one is available; it is optional, is not part of the public source tree and does not authorize work beyond the approved scope or restart completed work.
 - Confirm the checkout, branch, local edits and requested outcome. Preserve existing changes and human authorship. Stop work on a paused goal. A status question alone does not change the goal.
 - Read [CONTRIBUTING.md](CONTRIBUTING.md) before proposing a PR. Follow the [architecture map](docs/development/architecture.md) to the producer and every affected consumer. Prefer the smallest fix that covers the actual failure.
 - Delegate independent implementation and verification in parallel when useful and allowed. Give each worker a distinct scope, checkout, constraints and concrete acceptance checks. The coordinator owns integration, decisions and final proof. Keep one owner for hardware, deployment and timing measurements.
@@ -20,6 +21,8 @@ Make the problem reproducible and keep the change easy to review. For a local ch
 - Use "the game" or "the title" in public prose. Do not expose local paths, private reports or unpublished build details.
 
 ## Command map
+
+For the current Rebirth checkpoint use the local build and inspection commands in [README.md](README.md). Inherited upstream release and playtest commands below are for future authorized release validation, not a supported public installer, game launch or shader-preparation workflow. Do not bypass the Rebirth gates.
 
 ```text
 python -I -B scripts/virage/compare-virage-runs.py A B --review review.json --json-out comparison.json

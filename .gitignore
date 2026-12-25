@@ -52,3 +52,23 @@ node_modules/
 /warm-manifest-v2-*.bin
 /blobs/
 /blobs-*/
+
+# Private Rebirth documentation (keep on the development branch only).
+/docs/rebirth/
+/REBIRTH.md
+
+# Local AI skills.
+/.agents/skills/banner-design/
+/.agents/skills/brand/
+/.agents/skills/design/
+/.agents/skills/design-system/
+/.agents/skills/slides/
+/.agents/skills/ui-styling/
+/.agents/skills/ui-ux-pro-max/
+
+# Local secrets and private signing material.
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12

@@ -8,6 +8,7 @@ mod cpu;
 mod diagnostics;
 mod displays;
 mod first_run;
+mod foundation;
 mod hardware;
 mod instance;
 mod memory;
@@ -16,6 +17,8 @@ mod pcsetup;
 mod platform;
 mod playtime;
 mod process;
+#[path = "../../../crates/larp-core/src/rebirth.rs"]
+mod rebirth;
 mod profiles;
 mod quick_play;
 mod runtimes;
@@ -338,37 +341,43 @@ fn updater_success_rejects_late_operations_and_cannot_be_thawed_by_a_retry() {
 
 #[test]
 fn automatic_runtime_install_only_reserves_the_installation() {
-    let temp = tempfile::tempdir().unwrap();
-    let state = Launcher::new(temp.path().to_owned());
-    let exe = state.base.join("vodka.exe");
-    fs::write(&exe, b"fixture").unwrap();
-    runtime_operation(&state, &exe, true, |root| {
-        assert!(begin_operation(&state, "busy").is_ok());
-        assert!(instance::lock_install(root).is_err());
-        Ok(())
-    }).unwrap();
-    freeze_for_update(&state, || Ok(())).unwrap();
-    assert!(runtime_operation(&state, &exe, true, |_| panic!("frozen")).is_err());
+    crate::tests_contract::isolated_rebirth(|_, _| {}, |base| {
+        let state = Launcher::new(base.to_owned());
+        let install = base.join("install");
+        fs::create_dir(&install).unwrap();
+        let exe = install.join("vodka.exe");
+        fs::write(&exe, b"fixture").unwrap();
+        runtime_operation(&state, &exe, true, |root| {
+            assert!(begin_operation(&state, "busy").is_ok());
+            assert!(instance::lock_install(root).is_err());
+            Ok(())
+        }).unwrap();
+        freeze_for_update(&state, || Ok(())).unwrap();
+        assert!(runtime_operation(&state, &exe, true, |_| panic!("frozen")).is_err());
+    });
 }
 
 #[test]
 fn updater_runtime_install_keeps_operations_exclusive_and_settings_available() {
-    let temp = tempfile::tempdir().unwrap();
-    let state = Launcher::new(temp.path().to_owned());
-    let exe = state.base.join("vodka.exe");
-    fs::write(&exe, b"fixture").unwrap();
-    runtime_operation(&state, &exe, false, |_| {
-        assert!(!*state.settings_io.try_lock().unwrap());
-        assert!(state.operations.try_lock().is_err());
-        let update = freeze_for_update(&state, || -> Result<()> { panic!("overlapped install") });
-        assert_eq!(
-            update.unwrap_err().to_string(),
-            "Another installation or update is already in progress"
-        );
-        Ok(())
-    })
-    .unwrap();
-    freeze_for_update(&state, || Ok(())).unwrap();
+    crate::tests_contract::isolated_rebirth(|_, _| {}, |base| {
+        let state = Launcher::new(base.to_owned());
+        let install = base.join("install");
+        fs::create_dir(&install).unwrap();
+        let exe = install.join("vodka.exe");
+        fs::write(&exe, b"fixture").unwrap();
+        runtime_operation(&state, &exe, false, |_| {
+            assert!(!*state.settings_io.try_lock().unwrap());
+            assert!(state.operations.try_lock().is_err());
+            let update = freeze_for_update(&state, || -> Result<()> { panic!("overlapped install") });
+            assert_eq!(
+                update.unwrap_err().to_string(),
+                "Another installation or update is already in progress"
+            );
+            Ok(())
+        })
+        .unwrap();
+        freeze_for_update(&state, || Ok(())).unwrap();
+    });
 }
 
 #[tauri::command]
@@ -402,7 +411,7 @@ fn edit_profile(
 #[tauri::command]
 fn export_profile(state: State<'_, Launcher>, config: Config, path: PathBuf) -> Reply<()> {
     let _settings = settings_write(&state.settings_io)?;
-    reply(profiles::export(config, &path))
+    reply(profiles::export_checked(&state.base, config, &path))
 }
 
 #[tauri::command]
@@ -497,9 +506,13 @@ fn launch_process(
     kind: process::Kind,
     changes: Values,
 ) -> Reply<()> {
-    let quick_play = config.is_none();
+    let _ = (app, kind, changes);
     guarded_start(state, config, |config| {
-        reply(state.runner.start(app, &state.base, config, kind, changes, quick_play))
+        reply(config.rebirth_layout(&state.base))?;
+        if config.paths.larp_exe.as_os_str().is_empty() {
+            return Err("Rebirth core is missing from its isolated install directory. No download was attempted.".into());
+        }
+        Err("Play and shader preparation are locked pending a validated offline Rebirth build.".into())
     })
 }
 
@@ -543,7 +556,7 @@ async fn runtime_status(larp_exe: PathBuf) -> Reply<RuntimeStatus> {
         let root = platform::validate_runtime(&larp_exe).and_then(|_| process::runtime_dir(&larp_exe)).ok();
         RuntimeStatus {
             packages: runtimes::list(root.as_deref()),
-            mismatch: pcsetup::core_mismatch(&larp_exe),
+            mismatch: None, // No discovery of a second installation.
         }
     })
     .await
@@ -761,7 +774,6 @@ async fn install_update(
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("sdk-license", "https://learn.microsoft.com/legal/windows-sdk/license"),
-    ("releases", "https://git.gtahub.st/skuza/vodka/releases"),
     ("report-issue", diagnostics::ISSUE_URL),
     ("website", "https://vodka.build/"),
     ("fluxer", "https://fluxer.gg/KWtkSeP9"),
@@ -853,23 +865,9 @@ async fn pc_setup_apply(
     .map_err(|error| error.to_string())?
 }
 
-// Looks through several folders, so on a thread that may block.
+// Kept for older startup views; discovery and cross-install import are off.
 #[tauri::command]
-async fn find_saves(
-    app: AppHandle,
-    state: State<'_, Launcher>,
-    data_dir: PathBuf,
-    extra: Option<PathBuf>,
-    previous: Option<Vec<PathBuf>>,
-) -> Reply<Vec<pcsetup::SaveSource>> {
-    let configs: Vec<PathBuf> = std::iter::once(state.base.clone()).chain(app.path().app_config_dir()).collect();
-    let launcher = shortcut::launcher_path(&app).ok();
-    async_runtime::spawn_blocking(move || {
-        pcsetup::find_saves(&data_dir, extra.as_deref(), previous, &configs, launcher.as_deref().and_then(Path::parent))
-    })
-    .await
-    .map_err(|error| error.to_string())
-}
+fn find_saves() -> Vec<pcsetup::SaveSource> { Vec::new() }
 
 #[tauri::command]
 fn open_link(name: String) -> Reply<()> {
@@ -949,9 +947,29 @@ fn open_directory(path: &Path) -> Result<()> {
     platform::open(path.as_os_str())
 }
 
+// Keep folder validation separate from opening Explorer.
+fn logs_directory(base: &Path) -> Result<PathBuf> {
+    let path = base.join("logs");
+    rebirth::check(&path)?;
+    ensure!(!path.exists() || path.is_dir(), "The logs path is not a directory.");
+    Ok(path)
+}
+
+#[test]
+fn logs_directory_is_local_absolute_and_read_only_to_resolve() {
+    let temp = tempfile::tempdir().unwrap();
+    assert!(logs_directory(Path::new(".")).is_err());
+    let path = logs_directory(temp.path()).unwrap();
+    assert_eq!(path, temp.path().join("logs"));
+    assert!(!path.exists());
+    fs::write(&path, b"sentinel").unwrap();
+    assert!(logs_directory(temp.path()).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"sentinel");
+}
+
 #[tauri::command]
 fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
-    let logs = state.base.join("logs");
+    let logs = reply(logs_directory(&state.base))?;
     if !logs.is_dir() {
         let _settings = settings_write(&state.settings_io)?;
         reply(fs::create_dir_all(&logs).context("Creating the logs folder"))?;
@@ -1002,10 +1020,11 @@ fn finish_close(
 }
 
 fn setup_launcher(app: &AppHandle) -> Result<()> {
-    let base = platform::base_dir(&shortcut::launcher_path(app)?, || Ok(app.path().app_config_dir()?))?;
+    let base = rebirth::root()?;
+    rebirth::check(&base.join("launcher-config.json"))?;
     app.manage(Launcher::new(base));
     instance::enter(app)?;
-    if platform::UPDATES { updater::cleanup_old_launcher(); }
+    // No legacy updater cleanup: never remove files beside this executable.
     let play = std::env::args_os().nth(1).is_some_and(|arg| arg == quick_play::ARG);
     quick_play::start(app, play)
 }
@@ -1014,12 +1033,14 @@ fn main() {
     // Before any DLL load: never pick up game mod proxies beside the launcher.
     #[cfg(windows)]
     platform::dll_search::restrict();
+    // The inherited Linux shell runs provisioning scripts. Its Rebirth port is not yet audited.
+    if cfg!(target_os = "linux") { eprintln!("Vodka Rebirth foundation: Linux launcher is not enabled."); return; }
     // The narrow elevated helper of PC Setup, before any window or
     // single-instance forwarding.
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(platform::review::HELPER_ARG.as_ref()) {
-        let args: Vec<_> = std::env::args_os().skip(2).collect();
-        std::process::exit(platform::review::helper_main(&args));
+        eprintln!("System modifications are disabled in this Vodka Rebirth foundation.");
+        std::process::exit(2);
     }
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some("--playtest-plan".as_ref()) {
@@ -1066,12 +1087,11 @@ fn main() {
             }
             window_state::event(window, event);
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler({
+            let dispatch: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
             bootstrap,
             finish_close,
             platform::check_setup,
-            platform::install_compiler_ipc,
-            platform::import_launcher_settings,
             hardware_info,
             displays::game_displays,
             check_path,
@@ -1079,8 +1099,6 @@ fn main() {
             check_bundled_shaders,
             first_run::inspect_game_dir,
             save_config,
-            shortcut::create_desktop_shortcut,
-            shortcut::remove_desktop_shortcut,
             edit_profile,
             export_profile,
             load_settings,
@@ -1096,48 +1114,35 @@ fn main() {
             benchmark_history,
             open_benchmark_run,
             delete_benchmark_run,
-            start_benchmark,
             stop_benchmark,
             save_benchmark_report,
             diagnostics::build_diagnostics,
             runtime_status,
             runtimes::open_runtime_folder,
             first_run::resolve_game_path,
-            begin_runtime_batch,
             cancel_runtime_batch,
-            install_runtimes,
-            import_runtime,
-            check_update,
-            previous_releases,
-            install_update,
+            find_saves,
             open_logs,
             open_cache,
             list_mods,
             list_mod_profiles,
-            edit_mod_profile,
             check_mods_dir,
-            toggle_mod,
             open_mods_folder,
-            toggle_vise,
-            toggle_vise_item,
-            mods::updates::link_mod,
-            mods::updates::check_mod_update,
             open_link,
-            pc_checks,
-            pc_fix,
-            pc_setup_preview,
-            pc_setup_apply,
-            find_saves,
-            save_import::commands::import_saves,
             save_import::commands::current_saves,
             save_import::commands::list_save_backups,
             save_import::commands::backup_saves,
             save_import::commands::restore_saves,
-            save_import::commands::preview_save_import,
-            save_import::commands::check_save_folder,
-            save_import::commands::import_save_slots,
             save_import::commands::open_saves_folder,
-        ])
+            ];
+            move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+                let result = match invoke.message.payload() {
+                    tauri::ipc::InvokeBody::Json(payload) => foundation::request(invoke.message.command(), payload),
+                    _ => Err("Unsupported Rebirth command payload".to_owned()),
+                };
+                if let Err(message) = result { invoke.resolver.reject(message); true } else { dispatch(invoke) }
+            }
+        })
         .run(tauri::generate_context!())
         .expect("VODKA Launcher failed to start");
 }

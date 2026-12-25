@@ -207,7 +207,7 @@ impl Default for LaunchOptions {
             legacy_perf_overlay: None,
             hide_pipeline_banner: false,
             auto_minimize: true,
-            auto_runtimes: true,
+            auto_runtimes: false,
             game_language: "auto".into(),
             ultrawide: false,
             disable_native_mods: false,
@@ -226,7 +226,7 @@ impl Default for LaunchOptions {
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
             dstorage_cache_gb: None,
-            use_mfg_unlocker: true,
+            use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
             game_display: crate::displays::LAST.into(),
             game_display_name: String::new(),
@@ -429,10 +429,11 @@ impl Config {
     /// Read saved settings without migrating anything. Updates use this while they
     /// own settings, and window restoration uses it before bootstrap takes the lock.
     pub fn read_saved(base: &Path) -> Result<Option<Self>> {
+        crate::rebirth::check(&base.join("launcher-config.json"))?;
         let path = base.join("launcher-config.json");
         match fs::read(&path) {
             Ok(bytes) => Self::parse_saved(&bytes)
-                .map(Some)
+                .and_then(|config| { config.rebirth_layout(base)?; Ok(Some(config)) })
                 .with_context(|| format!("Reading {}", path.display())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).with_context(|| format!("Opening {}", path.display())),
@@ -600,10 +601,7 @@ impl Config {
             Some(mut config) => {
                 #[cfg(target_os = "linux")]
                 crate::platform::Environment::capture().populate(&mut config)?;
-                let beside = env::current_exe()
-                    .ok()
-                    .and_then(|exe| exe.parent().map(Path::to_owned));
-                let mut dirty = crate::platform::migrate_core(&mut config.paths, beside.as_deref());
+                let mut dirty = false; // Never migrate/discover an upstream core.
                 if !SUPPORTED_LANGUAGES.contains(&config.language.as_str()) {
                     let fallback = default_language();
                     eprintln!(
@@ -656,6 +654,8 @@ impl Config {
     }
 
     pub fn save(&self, base: &Path) -> Result<()> {
+        self.rebirth_layout(base)?;
+        crate::rebirth::check(&base.join("launcher-config.json"))?;
         self.validate()?;
         #[cfg(target_os = "linux")]
         let saved = &crate::platform::for_storage(self);
@@ -666,6 +666,23 @@ impl Config {
         write_config(&base.join("launcher-config.json"), &bytes, backup_unreadable)
     }
 
+    pub(crate) fn rebirth_layout(&self, base: &Path) -> Result<()> {
+        let p = &self.paths;
+        for (key, path) in [
+            ("dataDir", &p.data_dir),
+            ("cacheDir", &p.cache_dir),
+            ("larpExe", &p.larp_exe),
+            ("bindings", &p.bindings),
+            ("modsDir", &p.mods_dir),
+            ("shaderReplace", &p.shader_replace),
+            ("mfgUnlocker", &self.launch.mfg_unlocker),
+        ] {
+            check_rebirth_path(base, key, path)?;
+        }
+        ensure!(!self.launch.use_mfg_unlocker, "External frame-generation plugins are not enabled");
+        ensure!(!self.launch.auto_runtimes, "Runtime downloads are disabled in Vodka Rebirth");
+        Ok(())
+    }
     pub fn validate(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
         self.linux.overrides()?;
@@ -880,6 +897,7 @@ pub fn data_dir(path: &Path) -> Result<PathBuf> {
         "Choose the data directory in Settings → Launcher → Folders first."
     );
     let dir = writable_dir(path)?;
+    crate::rebirth::check(&dir.join("7952987A"))?;
     writable_dir(&dir.join("7952987A"))?;
     Ok(dir)
 }
@@ -915,7 +933,35 @@ fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+// Use one path policy for saved settings and the picker. A blank optional
+// setting is allowed; a supplied path may never redirect state or sidecars.
+fn check_rebirth_path(base: &Path, key: &str, path: &Path) -> Result<()> {
+    match key {
+        "dataDir" => { crate::rebirth::state_path(base, "data", Some(path))?; }
+        "cacheDir" => { crate::rebirth::state_path(base, "cache", Some(path))?; }
+        "larpExe" if !path.as_os_str().is_empty() => {
+            ensure!(crate::rebirth::runner(base)?.as_deref() == Some(path),
+                "Select only install/vodka.exe in the Vodka Rebirth directory");
+        }
+        "bindings" | "modsDir" | "shaderReplace" if !path.as_os_str().is_empty() => {
+            let expected = match key {
+                "bindings" => base.join("data/bindings.ini"),
+                "modsDir" => base.join("install/mods"),
+                _ => base.join("install/shader-replace"),
+            };
+            ensure!(path == expected, "External bindings, mods or shader paths are not enabled");
+            crate::rebirth::check(path)?;
+        }
+        "mfgUnlocker" => ensure!(path.as_os_str().is_empty(), "External frame-generation plugins are not enabled"),
+        _ => (),
+    }
+    Ok(())
+}
+
 pub fn validate_path(key: &str, path: &Path) -> Result<()> {
+    if matches!(key, "dataDir" | "cacheDir" | "larpExe" | "bindings" | "modsDir" | "shaderReplace" | "mfgUnlocker") {
+        check_rebirth_path(&crate::rebirth::root()?, key, path)?;
+    }
     match key {
         "gameDir" => {
             ensure!(
@@ -1007,6 +1053,35 @@ fn migrate_core_for_build(paths: &mut Paths, beside: Option<&Path>, build: &str)
 }
 
 #[cfg(test)]
+pub(crate) mod fixture {
+    use super::{Config, Path, Paths};
+    use serde_json::{Value, json};
+
+    /// Saved-state tests have a local, disposable Rebirth data/cache pair.
+    /// Config::default() represents the uninitialized wire shape, not an installation.
+    pub(crate) fn at(base: &Path) -> Config {
+        Config {
+            paths: Paths {
+                data_dir: base.join("data"),
+                cache_dir: base.join("cache"),
+                ..Paths::default()
+            },
+            ..Config::default()
+        }
+    }
+
+    /// Add only absent path fields; never mask an explicit invalid path.
+    pub(crate) fn saved_json(base: &Path, text: &str) -> String {
+        let mut value: Value = serde_json::from_str(text).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        let paths = obj.entry("paths").or_insert_with(|| json!({})).as_object_mut().unwrap();
+        paths.entry("dataDir").or_insert_with(|| json!(base.join("data")));
+        paths.entry("cacheDir").or_insert_with(|| json!(base.join("cache")));
+        value.to_string()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1015,7 +1090,7 @@ mod tests {
         for json in [r#"{"launch":{"rainFix":false}}"#, r#"{"launch":{}}"#] {
             let dir = tempfile::tempdir().unwrap();
             let base = dir.path();
-            fs::write(base.join("launcher-config.json"), json).unwrap();
+            fs::write(base.join("launcher-config.json"), fixture::saved_json(base, json)).unwrap();
 
             let mut config = Config::load(base).unwrap();
             assert!(config.launch.rain_fix);
@@ -1040,7 +1115,7 @@ mod tests {
                 "rainFixDefaultV090": true,
                 "launch": { "rainFix": enabled }
             });
-            fs::write(dir.path().join("launcher-config.json"), json.to_string()).unwrap();
+            fs::write(dir.path().join("launcher-config.json"), fixture::saved_json(dir.path(), &json.to_string())).unwrap();
             let loaded = Config::load(dir.path()).unwrap();
             assert!(loaded.rain_fix_default_v090);
             assert_eq!(loaded.launch.rain_fix, enabled);
@@ -1048,10 +1123,9 @@ mod tests {
     }
 
     #[test]
-    fn auto_runtimes_defaults_on_and_round_trips_without_forking_default() {
-        let mut config: Config = serde_json::from_str(r#"{"launch":{"autoMinimize":false}}"#).unwrap();
-        assert!(config.launch.auto_runtimes);
-        config.launch.auto_runtimes = false;
+    fn auto_runtimes_defaults_off_and_round_trips_without_forking_default() {
+        let config: Config = serde_json::from_str(r#"{"launch":{"autoMinimize":false}}"#).unwrap();
+        assert!(!config.launch.auto_runtimes);
         let saved = serde_json::to_value(&config).unwrap();
         assert_eq!(saved["launch"]["autoRuntimes"], false);
         let mut restored: Config = serde_json::from_value(saved).unwrap();
@@ -1065,7 +1139,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("launcher-config.json");
         let load = |launch: serde_json::Value| {
-            fs::write(&file, serde_json::json!({ "launch": launch }).to_string()).unwrap();
+            fs::write(&file, fixture::saved_json(dir.path(), &serde_json::json!({ "launch": launch }).to_string())).unwrap();
             Config::load(dir.path()).unwrap()
         };
         for value in [ID, "primary", "last"] {
@@ -1154,7 +1228,7 @@ mod tests {
         let path = settings::path(&data);
         settings::atomic_write(&path, b"[picture]\nupscaler = dlss\n").unwrap();
         let legacy = serde_json::json!({ "paths": { "dataDir": data }, "launch": { "vsync": true } });
-        fs::write(dir.path().join("launcher-config.json"), legacy.to_string()).unwrap();
+        fs::write(dir.path().join("launcher-config.json"), fixture::saved_json(dir.path(), &legacy.to_string())).unwrap();
 
         let loaded = Config::load(dir.path()).unwrap();
         assert_eq!(loaded.active_profile, "Profile 1");
@@ -1165,18 +1239,18 @@ mod tests {
     }
 
     #[test]
-    fn migrates_launch_or_ini_customizations_independently_and_skips_local_paths() {
+    fn migrates_launch_or_ini_customizations_independently_and_skips_local_preferences() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
         let file = base.join("launcher-config.json");
         let data = base.join("data");
         for (launch, ini, expected) in [
-            (serde_json::json!({"mfgUnlocker":"local.dll"}), "", "Default"),
+            (serde_json::json!({"autoMinimize":false}), "", "Default"),
             (serde_json::json!({"mipBias":-0.5}), "", "Profile 1"),
             (serde_json::json!({}), "frame_warp = on\n", "Profile 1"),
         ] {
             settings::atomic_write(&settings::path(&data), ini.as_bytes()).unwrap();
-            fs::write(&file, serde_json::json!({"paths":{"dataDir":data},"launch":launch}).to_string()).unwrap();
+            fs::write(&file, fixture::saved_json(base, &serde_json::json!({"launch":launch}).to_string())).unwrap();
             let loaded = Config::load(base).unwrap();
             assert_eq!(loaded.active_profile, expected);
             assert_eq!(Config::load(base).unwrap(), loaded);
@@ -1219,7 +1293,7 @@ mod tests {
             (r#"{"language":"vi"}"#, "vi"),
             (r#"{"language":"unknown"}"#, "auto"),
         ] {
-            fs::write(&path, json).unwrap();
+            fs::write(&path, fixture::saved_json(dir.path(), json)).unwrap();
             let config = Config::load(dir.path()).unwrap();
             assert_eq!(config.language, expected);
             assert_eq!(config.launch.game_language, "auto");
@@ -1257,14 +1331,14 @@ mod tests {
     fn loads_a_config_saved_with_a_utf8_bom() {
         // Windows PowerShell and older Notepad write UTF-8 with a byte order mark.
         let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("custom data");
+        let data = dir.path().join("data");
         let json = serde_json::json!({
             "paths": { "dataDir": data },
             "language": "de",
             "launch": { "console": "series-x" }
         });
         for prefix in ["\u{feff}", "\u{feff}\u{feff}"] {
-            fs::write(dir.path().join("launcher-config.json"), format!("{prefix}{json}")).unwrap();
+            fs::write(dir.path().join("launcher-config.json"), format!("{prefix}{}", fixture::saved_json(dir.path(), &json.to_string()))).unwrap();
             let loaded = Config::load(dir.path()).unwrap();
             assert_eq!(loaded.paths.data_dir, data);
             assert_eq!(loaded.language, "de");
@@ -1277,7 +1351,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("launcher-config.json"),
-            r#"{"launch": {"rt": "off"}}"#,
+            fixture::saved_json(dir.path(), r#"{"launch": {"rt": "off"}}"#),
         )
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();
@@ -1285,7 +1359,7 @@ mod tests {
     }
 
     #[test]
-    fn release_migration_never_persists_an_unverified_replacement() {
+    fn release_migration_refuses_external_replacement_even_with_matching_stamp() {
         let dir = tempfile::tempdir().unwrap();
         let bundled = dir.path().join("vodka.exe");
         let current = "926b76cb0a93-20261215054955";
@@ -1298,8 +1372,8 @@ mod tests {
                 assert_eq!(paths.larp_exe, original);
             }
             fs::write(&bundled, format!("MZ\0VODKA-BUILD-ID:{current};")).unwrap();
-            assert!(migrate_core_for_build(&mut paths, Some(dir.path()), current));
-            assert_eq!(paths.larp_exe, bundled);
+            assert!(!migrate_core_for_build(&mut paths, Some(dir.path()), current));
+            assert_eq!(paths.larp_exe, original);
         }
     }
 
@@ -1309,7 +1383,7 @@ mod tests {
         let path = dir.path().join("launcher-config.json");
         fs::write(
             &path,
-            r##"{"language":"obsolete","launch":{"console":"series-z","resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":1e39,"streamBudget":511,"cardBudget":18446744073709551615,"dstorageCacheGb":18446744073709551615},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}}}"##,
+            fixture::saved_json(dir.path(), r##"{"language":"obsolete","launch":{"console":"series-z","resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":1e39,"streamBudget":511,"cardBudget":18446744073709551615,"dstorageCacheGb":18446744073709551615},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}}}"##),
         )
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();
@@ -1351,7 +1425,7 @@ mod tests {
         let path = dir.path().join("launcher-config.json");
         fs::write(
             &path,
-            r##"{"launch":{"resolution":"9999x9999"},"profiles":{"Old":{"launch":{"resolution":"8888x8888","dlssPreset":"Q","streamBudget":18446744073709551615,"cardBudget":511,"dstorageCacheGb":18446744073709551615,"dsTriggerStrength":"max","dsLightbar":"strobe","keptMipsMb":0},"settings":{}}}}"##,
+            fixture::saved_json(dir.path(), r##"{"launch":{"resolution":"9999x9999"},"profiles":{"Old":{"launch":{"resolution":"8888x8888","dlssPreset":"Q","streamBudget":18446744073709551615,"cardBudget":511,"dstorageCacheGb":18446744073709551615,"dsTriggerStrength":"max","dsLightbar":"strobe","keptMipsMb":0},"settings":{}}}}"##),
         )
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();
@@ -1381,18 +1455,18 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_larp_exe_to_vodka_exe() {
+    fn never_discovers_a_runner_beside_a_legacy_executable() {
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("larp.exe");
         let vodka = dir.path().join("vodka.exe");
         fs::write(&legacy, b"old").unwrap();
         fs::write(&vodka, format!("MZ\0VODKA-BUILD-ID:{};", env!("VODKA_BUILD_ID"))).unwrap();
         let mut paths = Paths {
-            larp_exe: legacy,
+            larp_exe: legacy.clone(),
             ..Paths::default()
         };
-        assert!(migrate_core_exe(&mut paths, None));
-        assert_eq!(paths.larp_exe, vodka);
+        assert!(!migrate_core_exe(&mut paths, None));
+        assert_eq!(paths.larp_exe, legacy);
     }
 
     #[test]
@@ -1430,7 +1504,7 @@ mod tests {
         fs::write(&path, corrupt).unwrap();
         assert!(Config::read_saved(dir.path()).is_err());
 
-        let mut config = Config::default();
+        let mut config = fixture::at(dir.path());
         config.save(dir.path()).unwrap();
         assert_eq!(fs::read(&backup).unwrap(), corrupt);
         assert_eq!(Config::read_saved(dir.path()).unwrap(), Some(config.clone()));
@@ -1457,7 +1531,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bytes = [0xff, 0xfe, b'{', 0x80, b'}'];
         fs::write(dir.path().join("launcher-config.json"), bytes).unwrap();
-        Config::default().save(dir.path()).unwrap();
+        fixture::at(dir.path()).save(dir.path()).unwrap();
         assert_eq!(
             fs::read(dir.path().join("launcher-config.json.bak")).unwrap(),
             bytes
@@ -1469,7 +1543,7 @@ mod tests {
     fn save_creates_no_backup_for_a_missing_or_parseable_config() {
         let dir = tempfile::tempdir().unwrap();
         let backup = dir.path().join("launcher-config.json.bak");
-        Config::default().save(dir.path()).unwrap();
+        fixture::at(dir.path()).save(dir.path()).unwrap();
         assert!(!backup.exists());
 
         // Parseable JSON with an invalid value is repaired on load, not
@@ -1479,7 +1553,7 @@ mod tests {
             concat!("\u{feff}\u{feff}", r#"{"launch":{"console":"bogus"}}"#),
         )
         .unwrap();
-        Config::default().save(dir.path()).unwrap();
+        fixture::at(dir.path()).save(dir.path()).unwrap();
         assert!(!backup.exists());
     }
 
@@ -1561,7 +1635,7 @@ mod tests {
         // resets to None (Default) on load so the user auto-recovers.
         fs::write(
             dir.path().join("launcher-config.json"),
-            r#"{"launch": {"cardBudget": 8, "streamBudget": 16}}"#,
+            fixture::saved_json(dir.path(), r#"{"launch": {"cardBudget": 8, "streamBudget": 16}}"#),
         )
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();

@@ -20,11 +20,11 @@
 mod cache_hardware;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::Entry;
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -99,6 +99,8 @@ impl<T> Published<T> {
 struct CompileState {
     bits: AtomicU8,
     translation: Published<Translated>,
+    // Only the permanent shared catalog participates in batch DXIL shedding.
+    shed_owner: Weak<Shader>,
 }
 
 impl<T> Default for Published<T> {
@@ -188,26 +190,102 @@ pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled() {
         return;
     }
-    let snapshot: Vec<Arc<Shader>> = {
-        let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
-    };
-    let mut count = 0u64;
-    let mut freed = 0u64;
-    for s in &snapshot {
-        for quad in [false, true] {
-            if let Some(bytes) = s.shed_dxil_if_safe(quad) {
-                count += 1;
-                freed += bytes;
-            }
-        }
-        if let Some(bytes) = s.shed_unreplaced_if_safe() {
-            count += 1;
-            freed += bytes;
-        }
-    }
+    let (count, freed, _) = SHED_CANDIDATES.sweep(&crate::shader_cache::cached_dxil);
     if count > 0 {
         tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum ShedSlot {
+    Normal,
+    Quad,
+    Unreplaced,
+}
+
+impl ShedSlot {
+    fn cell(self, shader: &Shader) -> &OnceLock<Option<Translated>> {
+        match self {
+            Self::Normal => &shader.translated,
+            Self::Quad => &shader.quad,
+            Self::Unreplaced => &shader.unreplaced,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ShedCandidate {
+    shader: Arc<Shader>,
+    slot: ShedSlot,
+}
+
+/// At most one entry per shared shader's successful, non-replaced
+/// OnceLock initialization. Reloads do not re-pin or enqueue.
+struct ShedCandidates {
+    pending: Mutex<Vec<ShedCandidate>>,
+}
+
+static SHED_CANDIDATES: ShedCandidates = ShedCandidates::new();
+
+impl ShedCandidates {
+    const fn new() -> Self {
+        Self { pending: Mutex::new(Vec::new()) }
+    }
+
+    /// Called only by the initializer, immediately before publishing its result.
+    /// A concurrent sweep may see an uninitialized cell; it must leave this
+    /// candidate queued rather than wait for translation or retire it.
+    fn track(&self, shader: &Shader, slot: ShedSlot, translated: Option<&Translated>) {
+        if shader.container.is_empty() || !translated.is_some_and(|t| !t.replaced) {
+            return;
+        }
+        if let Some(shader) = shader.compile_started.shed_owner.upgrade() {
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(ShedCandidate { shader, slot });
+        }
+    }
+
+    /// Retain unresolved entries and retry them on subsequent sweeps. Keep the
+    /// original list while probing disk, so overlapping sweeps and a panicking
+    /// probe cannot lose pending work. Neither catalog nor candidate locks are
+    /// held during disk reads.
+    fn sweep(&self, probe: &dyn Fn(&[u8], bool) -> Option<Vec<u8>>) -> (u64, u64, usize) {
+        let snapshot = self.pending.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut retired = HashSet::new();
+        let mut count = 0u64;
+        let mut freed = 0u64;
+        let mut visited = 0;
+        // Keep the original normal, quad, unreplaced order within each shader.
+        for slot in [ShedSlot::Normal, ShedSlot::Quad, ShedSlot::Unreplaced] {
+            for candidate in snapshot.iter().filter(|c| c.slot == slot) {
+                let s = &candidate.shader;
+                visited += 1;
+                let bytes = match slot {
+                    ShedSlot::Normal => s.shed_dxil_if_safe_with(false, true, probe),
+                    ShedSlot::Quad => s.shed_dxil_if_safe_with(true, true, probe),
+                    ShedSlot::Unreplaced => s.shed_unreplaced_if_safe_with(true, probe),
+                };
+                if let Some(bytes) = bytes {
+                    count += 1;
+                    freed += bytes;
+                }
+                // Once published, a slot never gains held bytes again. Missing
+                // or mismatched cache entries keep their bytes and their ticket.
+                // A concurrent successful sweep may already have taken them.
+                let terminal = bytes.is_some() || slot.cell(s).get().is_some_and(|result| {
+                    result.as_ref().is_none_or(|t| t.replaced || t.dxil.lock().unwrap_or_else(|e| e.into_inner()).is_none())
+                });
+                if terminal {
+                    retired.insert((Arc::as_ptr(s), slot));
+                }
+            }
+        }
+        if !retired.is_empty() {
+            // The snapshot owns every retired Arc, so pointer identities cannot
+            // be reused during pruning; new variants of those shaders survive.
+            self.pending.lock().unwrap_or_else(|e| e.into_inner())
+                .retain(|c| !retired.contains(&(Arc::as_ptr(&c.shader), c.slot)));
+        }
+        (count, freed, visited)
     }
 }
 /// The shared container for `bytes`.
@@ -224,7 +302,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
         Entry::Vacant(entry) => {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let shader = Arc::new(Shader {
+            let shader = Arc::new_cyclic(|owner| Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
@@ -233,6 +311,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 translated: OnceLock::new(),
                 compile_started: CompileState {
                     translation: Published::new(hot_flags_cache()),
+                    shed_owner: owner.clone(),
                     ..Default::default()
                 },
                 unreplaced: OnceLock::new(),
@@ -1742,6 +1821,7 @@ impl Shader {
         reload(&self.container, quad)
     }
     /// Sheds held DXIL when safely reloadable; returns bytes freed. Never sheds `container`.
+    #[cfg(test)]
     pub(crate) fn shed_dxil_if_safe(&self, quad: bool) -> Option<u64> {
         self.shed_dxil_if_safe_with(quad, shed_dxil_enabled(), &crate::shader_cache::cached_dxil)
     }
@@ -1757,9 +1837,6 @@ impl Shader {
         let slot = if quad { &self.quad } else { &self.translated };
         shed_slot(slot, &self.container, quad, probe)
     }
-    pub(crate) fn shed_unreplaced_if_safe(&self) -> Option<u64> {
-        self.shed_unreplaced_if_safe_with(shed_dxil_enabled(), &crate::shader_cache::cached_dxil)
-    }
     fn shed_unreplaced_if_safe_with(
         &self,
         enabled: bool,
@@ -1770,6 +1847,26 @@ impl Shader {
         }
         shed_slot(&self.unreplaced, &self.container, false, probe)
     }
+    fn timed_sheddable(&self, slot: ShedSlot, init: impl FnOnce() -> Option<Translated>) -> &Option<Translated> {
+        self.timed_sheddable_with(slot, &SHED_CANDIDATES, shed_dxil_enabled(), init)
+    }
+
+    fn timed_sheddable_with(
+        &self,
+        slot: ShedSlot,
+        candidates: &ShedCandidates,
+        enabled: bool,
+        init: impl FnOnce() -> Option<Translated>,
+    ) -> &Option<Translated> {
+        timed_result(slot.cell(self), || {
+            let result = init();
+            if enabled {
+                candidates.track(self, slot, result.as_ref());
+            }
+            result
+        })
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     #[inline(always)]
@@ -1787,8 +1884,8 @@ impl Shader {
     #[cold]
     #[inline(never)]
     fn translated_slow(&self) -> &Option<Translated> {
-        timed_result(
-            &self.translated,
+        self.timed_sheddable(
+            ShedSlot::Normal,
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
@@ -1918,7 +2015,7 @@ impl Shader {
     #[cold]
     #[inline(never)]
     fn unreplaced_translated_slow(&self) -> Option<&Translated> {
-        timed(&self.unreplaced, || {
+        self.timed_sheddable(ShedSlot::Unreplaced, || {
             if self.container.is_empty() {
                 return None;
             }
@@ -1938,7 +2035,7 @@ impl Shader {
                     None
                 }
             }
-        })
+        }).as_ref()
     }
 
     /// The translation with no binding promoted out of its tables
@@ -2017,8 +2114,8 @@ impl Shader {
     #[cold]
     #[inline(never)]
     fn quad_translated_slow(&self) -> Option<&Translated> {
-        timed(
-            &self.quad,
+        self.timed_sheddable(
+            ShedSlot::Quad,
             || {
                 if self.stage != "pixel" || self.translated().is_none() {
                     return None;
@@ -2050,7 +2147,7 @@ impl Shader {
                     }
                 }
             },
-        )
+        ).as_ref()
     }
 }
 
@@ -3187,6 +3284,207 @@ mod shed_tests {
             KEPT[3].fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    fn candidate_shader(container: &[u8]) -> Arc<Shader> {
+        Arc::new_cyclic(|owner| Shader {
+            stage: "pixel",
+            hash: "fixture".to_owned(),
+            cull: false,
+            container: container.to_vec(),
+            builder_spilled: OnceLock::new(),
+            compile_started: CompileState { shed_owner: owner.clone(), ..Default::default() },
+            translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
+        })
+    }
+
+    #[test]
+    fn bytecode_shedding_visits_only_new_or_still_pending_slots() {
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let candidates = ShedCandidates::new();
+        let mut catalog: Vec<_> = (0..4096u32).map(|i| candidate_shader(&i.to_le_bytes())).collect();
+        // Some of the old catalog was translated and shed earlier, most was
+        // never translated. Neither group gets visited on the next sweep.
+        for old in catalog.iter().take(64) {
+            old.timed_sheddable_with(ShedSlot::Normal, &candidates, true, || Some(translated(vec![1], false)));
+        }
+        assert_eq!(candidates.sweep(&|_, _| Some(vec![1])), (64, 64, 64));
+        for old in catalog.iter().take(64) {
+            old.timed_sheddable_with(ShedSlot::Normal, &candidates, true, || panic!("translation is already published"));
+        }
+        let fresh = candidate_shader(b"fresh");
+        fresh.timed_sheddable_with(ShedSlot::Normal, &candidates, true, || Some(translated(vec![7, 8], false)));
+        catalog.push(Arc::clone(&fresh));
+        let probe = |container: &[u8], quad: bool| {
+            assert_eq!(container, b"fresh");
+            assert!(!quad);
+            Some(vec![7, 8])
+        };
+        assert_eq!(candidates.sweep(&probe), (1, 2, 1));
+        assert_eq!(candidates.sweep(&probe), (0, 0, 0));
+        assert_eq!(catalog.len(), 4097);
+    }
+    #[test]
+    fn shed_candidates_retry_misses_and_mismatches_per_variant() {
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let candidates = ShedCandidates::new();
+        let s = candidate_shader(b"variants");
+        // Use the same non-quad bytes for the regular and unreplaced slots:
+        // neither pointer identity nor the shared cache key merges the slots.
+        for (slot, bytes) in [
+            (ShedSlot::Normal, vec![1, 2]),
+            (ShedSlot::Quad, vec![3]),
+            (ShedSlot::Unreplaced, vec![1, 2]),
+        ] {
+            s.timed_sheddable_with(slot, &candidates, true, || Some(translated(bytes, false)));
+        }
+        let in_flight = s.dxil_bytes(false, false).unwrap();
+        assert_eq!(candidates.sweep(&|_, _| None), (0, 0, 3));
+        assert_eq!(candidates.sweep(&|_, _| Some(vec![9])), (0, 0, 3));
+        assert_eq!(candidates.sweep(&|_, quad| (!quad).then_some(vec![1, 2])), (2, 4, 3));
+        assert_eq!(in_flight.as_ref(), &[1, 2]);
+        assert!(s.translated().unwrap().dxil.lock().unwrap().is_none());
+        assert!(s.unreplaced_translated().unwrap().dxil.lock().unwrap().is_none());
+        assert_eq!(s.dxil_bytes_with(false, false, &|_, _| Some(Arc::from([1, 2]))).unwrap().as_ref(), &[1, 2]);
+        assert_eq!(candidates.sweep(&|_, quad| {
+            assert!(quad);
+            Some(vec![3])
+        }), (1, 1, 1));
+        assert_eq!(candidates.sweep(&|_, _| panic!("nothing left to probe")), (0, 0, 0));
+    }
+
+    #[test]
+    fn only_successful_shared_nonreplaced_initialization_enqueues_once() {
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let candidates = ShedCandidates::new();
+        let s = candidate_shader(b"dedup");
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            s.timed_sheddable_with(ShedSlot::Normal, &candidates, true, || panic!("aborted before publication"));
+        })).is_err());
+        assert_eq!(candidates.sweep(&|_, _| panic!("aborted")), (0, 0, 0));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    assert!(s.timed_sheddable_with(ShedSlot::Normal, &candidates, true, || Some(translated(vec![7], false))).is_some());
+                });
+            }
+        });
+        let replaced = s.timed_sheddable_with(ShedSlot::Quad, &candidates, true, || Some(translated(vec![8], true)));
+        assert!(s.timed_sheddable_with(ShedSlot::Unreplaced, &candidates, true, || None).is_none());
+        assert!(s.timed_sheddable_with(ShedSlot::Unreplaced, &candidates, true, || panic!("failed slot is terminal")).is_none());
+        let disabled = candidate_shader(b"disabled");
+        let kept = disabled.timed_sheddable_with(ShedSlot::Normal, &candidates, false, || Some(translated(vec![9], false)));
+        // A synthetic/local Shader uses the default compile state and has no
+        // permanent catalog owner, even if it has a container in a test.
+        let mut local = shader("pixel", b"local", None, None);
+        local.translated = OnceLock::new();
+        let local = local.timed_sheddable_with(ShedSlot::Normal, &candidates, true, || Some(translated(vec![10], false)));
+        let unpromoted = OnceLock::new();
+        let lean = timed(&unpromoted, || Some(translated(vec![11], false))).unwrap();
+        assert_eq!(candidates.sweep(&|container, quad| {
+            assert_eq!(container, b"dedup");
+            assert!(!quad);
+            Some(vec![7])
+        }), (1, 1, 1));
+        assert_eq!(candidates.sweep(&|_, _| panic!("terminal")), (0, 0, 0));
+        for retained in [replaced.as_ref().unwrap(), kept.as_ref().unwrap(), local.as_ref().unwrap(), lean] {
+            assert!(retained.dxil.lock().unwrap().is_some());
+            rebalance(retained);
+        }
+    }
+
+    #[test]
+    fn pending_publication_and_new_variant_survive_an_overlapping_sweep() {
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let candidates = ShedCandidates::new();
+        let s = candidate_shader(b"publication");
+        // Force the precise gap between track() and OnceLock publication.
+        // sweep() must not wait on the initializer or remove its ticket.
+        std::thread::scope(|scope| {
+            let (tracked, observed) = sync_channel(0);
+            let (publish, wait) = sync_channel(0);
+            let s = &s;
+            let candidates = &candidates;
+            let initializer = scope.spawn(move || {
+                s.translated.get_or_init(|| {
+                    let result = translated(vec![1, 2], false);
+                    candidates.track(s, ShedSlot::Normal, Some(&result));
+                    tracked.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Some(result)
+                });
+            });
+            observed.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(candidates.sweep(&|_, _| panic!("not yet published")), (0, 0, 1));
+            publish.send(()).unwrap();
+            initializer.join().unwrap();
+        });
+        // The first probe is in flight. Publishing a different slot on the
+        // same shader must neither block on disk IO nor be pruned with Normal.
+        std::thread::scope(|scope| {
+            let (entered, observed) = sync_channel(0);
+            let (resume, wait) = sync_channel(0);
+            let candidates = &candidates;
+            let worker = scope.spawn(move || {
+                candidates.sweep(&|_, quad| {
+                    assert!(!quad);
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Some(vec![1, 2])
+                })
+            });
+            observed.recv_timeout(Duration::from_secs(5)).unwrap();
+            s.timed_sheddable_with(ShedSlot::Quad, candidates, true, || Some(translated(vec![3], false)));
+            resume.send(()).unwrap();
+            assert_eq!(worker.join().unwrap(), (1, 2, 1));
+        });
+        assert_eq!(candidates.sweep(&|_, quad| { assert!(quad); Some(vec![3]) }), (1, 1, 1));
+        assert_eq!(candidates.sweep(&|_, _| panic!("nothing pending")), (0, 0, 0));
+    }
+
+    #[test]
+    fn overlapping_sweeps_and_aborted_probes_do_not_lose_candidates_or_double_count() {
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let candidates = ShedCandidates::new();
+        let s = candidate_shader(b"overlap");
+        s.timed_sheddable_with(ShedSlot::Normal, &candidates, true, || Some(translated(vec![1], false)));
+        std::thread::scope(|scope| {
+            let (entered, observed) = sync_channel(2);
+            let mut workers = Vec::new();
+            let mut resumes = Vec::new();
+            for _ in 0..2 {
+                let (resume, wait) = sync_channel(0);
+                let entered = entered.clone();
+                let candidates = &candidates;
+                resumes.push(resume);
+                workers.push(scope.spawn(move || candidates.sweep(&|_, _| {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Some(vec![1])
+                })));
+            }
+            for _ in 0..2 { observed.recv_timeout(Duration::from_secs(5)).unwrap(); }
+            for resume in resumes { resume.send(()).unwrap(); }
+            let stats: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            assert_eq!(stats.iter().map(|s| s.0).sum::<u64>(), 1);
+            assert_eq!(stats.iter().map(|s| s.1).sum::<u64>(), 1);
+        });
+        assert_eq!(candidates.sweep(&|_, _| panic!("retired")), (0, 0, 0));
+        // Panic after one successful take, but before pruning the snapshot.
+        // Its terminal entry can be pruned on retry; the other stays live.
+        s.timed_sheddable_with(ShedSlot::Quad, &candidates, true, || Some(translated(vec![2], false)));
+        s.timed_sheddable_with(ShedSlot::Unreplaced, &candidates, true, || Some(translated(vec![3], false)));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| candidates.sweep(&|_, quad| {
+            if quad { Some(vec![2]) } else { panic!("probe aborted") }
+        }))).is_err());
+        assert_eq!(candidates.sweep(&|_, quad| { assert!(!quad); Some(vec![3]) }), (1, 1, 2));
+        assert_eq!(candidates.sweep(&|_, _| panic!("retired")), (0, 0, 0));
+    }
+
     #[test]
     fn shared_translation_keeps_one_identity_across_readers_and_shedding() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());

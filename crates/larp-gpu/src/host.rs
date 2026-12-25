@@ -4297,7 +4297,7 @@ fn checked_device(
             }
             #[cfg(feature = "aftermath")]
             crate::aftermath::enable();
-            crate::nvprofile::apply();
+            // Do not change the user-wide NVIDIA driver profile.
         });
     }
     // SAFETY: a hardware adapter and feature buffers of the indicated sizes.
@@ -17175,10 +17175,17 @@ impl Host {
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
-    fn execute_own(&self, list: &HostList) -> u64 {
+    fn execute_own(&self, list: &HostList, over_picture: bool) -> u64 {
         late_threads();
         let _releases = ReleaseScope::enter();
-        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None) else {
+        let submitted = over_picture.then(|| {
+            // A direct colour pass replaces run_own_over_picture. Keep its
+            // cross-queue order even when raw shader reads aren't named.
+            let guard = SubmissionGuard::lock(&self.submitted);
+            self.graphics_send(crate::queues::SEND_LAYER_PASSES, |_| false);
+            guard
+        });
+        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, submitted) else {
             return 0;
         };
         let number = sent.number;
@@ -17225,6 +17232,12 @@ impl Host {
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
+        if over_picture {
+            // submit may have signalled earlier sends before the list. Mark
+            // this draw too, under the same lock, so the next compute send
+            // goes behind it rather than reusing the title's picture early.
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
         drop(submitted);
         number
     }
@@ -23029,6 +23042,8 @@ impl Host {
             return None;
         }
         if presenter.is_none() {
+            #[cfg(feature = "rebirth-present")]
+            crate::rebirth_present::mark_epoch();
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -23051,6 +23066,8 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            #[cfg(feature = "rebirth-present")]
+            crate::rebirth_present::mark_epoch();
             gate = None;
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
@@ -23100,21 +23117,43 @@ impl Host {
         // Select one scene for generation, both warp paths, readbacks and direct
         // presentation. The title keeps its unmodified image and temporal history.
         let enhanced = crate::dlss::nr::present(self, shown, size, format);
-        let corrected = p.filter.present(self, enhanced.as_deref().unwrap_or(shown), size, format);
+        let photo = crate::capture::photo::claim_pending();
+        let diagnostic_capture = crate::capture::wanted(frame);
+        let read_now = diagnostic_capture || crate::capture::listed(frame) || photo.is_some();
+        let xefg = crate::xefg::presents();
+        // A live setting change is observed by the next frame: a direct draw
+        // must not let a newly-enabled generator or warp consume raw colour.
+        let target = crate::dlssfg::wanted();
+        let warp = crate::framewarp::active();
+        let percent = crate::color_filter::reduction_percent();
+        let direct = crate::color_filter::direct_view(
+            &desc, size, format, percent, crate::hdr::hdr_active(),
+            crate::color_filter::PresentNeeds {
+                generation: xefg || crate::xefg::on() || target.1 != 0
+                    || crate::dlssfg::asked() != 0 || crate::dlssfg::running().is_some()
+                    || crate::dlssfg::generated_each() != 0,
+                warp,
+                enhancement: enhanced.is_some() || crate::dlss::nr::asked(),
+                readback: read_now,
+                diagnostics: cfg!(feature = "diagnostics"),
+            },
+        );
+        let corrected = if direct.is_some() {
+            p.filter.retire();
+            None
+        } else {
+            p.filter.present(self, enhanced.as_deref().unwrap_or(shown), size, format, percent)
+        };
         let selected = corrected.or(enhanced);
         let shown = selected.as_deref().unwrap_or(shown);
         let texture = &shown.texture;
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let photo = crate::capture::photo::claim_pending();
-        let diagnostic_capture = crate::capture::wanted(frame);
-        let read_now = diagnostic_capture || crate::capture::listed(frame) || photo.is_some();
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        let xefg = crate::xefg::presents();
         crate::sharpen::trim_disabled();
         crate::framewarp::trim_disabled();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, target);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             crate::frame::hold_to_vblanks(None);
@@ -23171,12 +23210,14 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
-            to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+            if direct.is_none() {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+            }
             // Experimental native Frame Warp: runs strictly on the HUDless 3D
             // scene before `planes::record` and `overlay::record` composite the
             // HUD/UI unwarped on top.
             let sl_warped = crate::dlssfg::take_streamline_warped();
-            let direct_warped = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
+            let direct_warped = if sl_warped.is_none() && !xefg && warp && crate::framewarp::active() {
                 let inputs = crate::dlssfg::take_for_framewarp();
                 crate::framewarp::direct_inputs(drawn, inputs).and_then(|fw_in| {
                     let mut work = crate::framewarp::WarpWork::default();
@@ -23198,14 +23239,31 @@ impl Host {
                 None
             };
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            // The plain SDR path draws precisely the correction the private
+            // intermediate used to hold, but onto the final render target.
+            // No corrected-scene consumer is active in this frame.
+            let direct_drawn = direct.is_some_and(|view| {
+                debug_assert!(sl_warped.is_none() && direct_warped.is_none() && !xefg);
+                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                crate::color_filter::record_direct(self, copy, &back, shown, size, format, view, percent)
+            });
+            if !direct_drawn && state != D3D12_RESOURCE_STATE_COPY_DEST {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+            }
+            let (mut read, mut unread) = if direct_drawn {
+                (Vec::new(), Vec::new())
+            } else {
+                crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE)
+            };
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
                 read.extend(there);
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.CopyResource(&back, copy_src);
+            if !direct_drawn {
+                list.CopyResource(&back, copy_src);
+            }
             if let Some(ref w) = sl_warped {
                 copy.hold(Box::new(w.clone()));
             }
@@ -23215,7 +23273,9 @@ impl Host {
                 }
             }
             if drawn {
-                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                }
                 for plane in &over {
                     crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, crate::planes::Layer::Overlay);
                 }
@@ -23255,7 +23315,9 @@ impl Host {
             copy.close();
             let flown = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    // Even an attempted direct draw can have recorded scene
+                    // layout changes before declining to the unmodified copy.
+                    let flown = self.execute_own(copy, direct.is_some());
                     p.ahead[i].1 = flown;
                     flown
                 }
@@ -23297,6 +23359,8 @@ impl Host {
                 let reflex_frame = crate::reflex::presenting_frame();
                 let present_t0 = std::time::Instant::now();
                 crate::reflex::present_call_begin(reflex_frame);
+                #[cfg(feature = "rebirth-present")]
+                let cadence_asked = crate::rebirth_present::active().then(crate::dlssfg::asked);
                 let hr = {
                     let _guard = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
                     entry = std::time::Instant::now();
@@ -23304,6 +23368,10 @@ impl Host {
                 };
                 crate::reflex::present_call_end(reflex_frame);
                 presented(hr);
+                #[cfg(feature = "rebirth-present")]
+                if let Some(asked) = cadence_asked {
+                    crate::rebirth_present::record(frame, entry, hr.0, xefg, asked.max(crate::dlssfg::asked()));
+                }
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if let Some(arrival) = arrival {
                     arrival.finish(entry, hr.0 == 0, &mut p.meter.gate);

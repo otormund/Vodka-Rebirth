@@ -258,66 +258,67 @@ fn safe_issue_form_is_allowlisted_and_contains_no_report_data() {
 
 #[test]
 fn report_uses_validated_settings_and_verified_release_stamp_without_running_it() {
-    let temp = tempfile::tempdir().unwrap();
-    let base = temp.path();
-    let mut config = Config::default();
-    let paths = &mut config.paths;
-    paths.data_dir = base.join("data");
-    paths.cache_dir = base.join("cache");
-    paths.game_dir = base.join("game");
-    paths.larp_exe = base.join("vodka.exe");
-    config.launch.mfg_unlocker = base.join("private-dll-name.dll");
-    config.launch.game_display = r"\\?\DISPLAY#private#uid1".into();
-    config.launch.game_display_name = "private monitor".into();
-    let settings = settings::path(&paths.data_dir);
-    fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    fs::write(
-        &settings,
-        "upscaler_mode = native\nnickname = private-data\n",
-    )
-    .unwrap();
-    let exe = b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;";
-    fs::write(&paths.larp_exe, exe).unwrap();
-    let mut history = History::default();
-    for (source, kind, path) in [
-        ("launcher", Kind::Play, &paths.game_dir),
-        ("stderr", Kind::Play, &paths.data_dir),
-        ("stdout", Kind::Shaders, &paths.cache_dir),
-    ] {
-        let line = Line {
-            source,
-            text: format!("dir={}", path.display()),
-        };
-        history.record(0, &[LogEvent::new(&line, kind, false)], None);
-    }
-    let text = report(&config, base, &history, 1, &hardware_fixture());
-    for required in [
-        "Launcher ",
-        "Runtime ",
-        "123456789abc-20261212000000",
-        "Test OS",
-        "Test GPU",
-        "UMD 32.0.15.7216",
-        "8192",
-        "series-s",
-        "upscaler_mode",
-        "native",
-        "\"gameDisplay\":\"specific\"",
-        "missing",
-        "<GAME>",
-        "<DATA>",
-        "<CACHE>",
-    ] {
-        assert!(text.contains(required), "missing {required} in {text}");
-    }
-    assert!(!text.contains("private"));
-    assert!(!text.contains(&base.file_name().unwrap().to_string_lossy().to_string()));
-    assert_eq!(fs::read(&config.paths.larp_exe).unwrap(), exe);
-    assert!(!config.paths.cache_dir.exists());
-    assert!(!config.paths.game_dir.exists());
-    assert_eq!(runtime_version(Some("id"), "id", "1.2.3"), "1.2.3");
-    assert_eq!(runtime_version(Some("id"), "other", "1.2.3"), UNKNOWN);
-    assert_eq!(runtime_version(Some("dev"), "dev", "1.2.3"), UNKNOWN);
+    crate::tests_contract::isolated_rebirth(|_, _| {}, |base| {
+        let mut config = Config::default();
+        let paths = &mut config.paths;
+        paths.data_dir = base.join("data");
+        paths.cache_dir = base.join("cache");
+        paths.game_dir = base.join("game");
+        fs::create_dir(base.join("install")).unwrap();
+        paths.larp_exe = base.join("install/vodka.exe");
+        config.launch.mfg_unlocker = base.join("private-dll-name.dll");
+        config.launch.game_display = r"\\?\DISPLAY#private#uid1".into();
+        config.launch.game_display_name = "private monitor".into();
+        let settings = settings::path(&paths.data_dir);
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(
+            &settings,
+            "upscaler_mode = native\nnickname = private-data\n",
+        )
+        .unwrap();
+        let exe = b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;";
+        fs::write(&paths.larp_exe, exe).unwrap();
+        let mut history = History::default();
+        for (source, kind, path) in [
+            ("launcher", Kind::Play, &paths.game_dir),
+            ("stderr", Kind::Play, &paths.data_dir),
+            ("stdout", Kind::Shaders, &paths.cache_dir),
+        ] {
+            let line = Line {
+                source,
+                text: format!("dir={}", path.display()),
+            };
+            history.record(0, &[LogEvent::new(&line, kind, false)], None);
+        }
+        let text = report(&config, base, &history, 1, &hardware_fixture());
+        for required in [
+            "Vodka Rebirth diagnostics\nLauncher ",
+            "Runtime ",
+            "123456789abc-20261212000000",
+            "Test OS",
+            "Test GPU",
+            "UMD 32.0.15.7216",
+            "8192",
+            "series-s",
+            "upscaler_mode",
+            "native",
+            "\"gameDisplay\":\"specific\"",
+            "missing",
+            "<GAME>",
+            "<DATA>",
+            "<CACHE>",
+        ] {
+            assert!(text.contains(required), "missing {required} in {text}");
+        }
+        assert!(!text.contains("private"));
+        assert!(!text.contains(&base.file_name().unwrap().to_string_lossy().to_string()));
+        assert_eq!(fs::read(&config.paths.larp_exe).unwrap(), exe);
+        assert!(!config.paths.cache_dir.exists());
+        assert!(!config.paths.game_dir.exists());
+        assert_eq!(runtime_version(Some("id"), "id", "1.2.3"), "1.2.3");
+        assert_eq!(runtime_version(Some("id"), "other", "1.2.3"), UNKNOWN);
+        assert_eq!(runtime_version(Some("dev"), "dev", "1.2.3"), UNKNOWN);
+    });
 }
 
 #[test]

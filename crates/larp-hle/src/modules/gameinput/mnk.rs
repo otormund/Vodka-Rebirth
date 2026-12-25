@@ -1692,16 +1692,13 @@ fn resolve_bindings_path(
     (PathBuf::from("bindings.ini"), false)
 }
 
-fn fallback_base() -> Option<PathBuf> {
-    std::env::var_os("LARP_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-}
-
 fn configured_path() -> (PathBuf, bool) {
-    let env_path = std::env::var_os("LARP_MNK_BINDINGS").map(PathBuf::from);
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
-    resolve_bindings_path(env_path, exe_dir.as_deref(), fallback_base().as_deref())
+    // The entrypoint validates this root before any title services start. On failure return
+    // an empty path, which cannot create a bindings file in the game or executable folder.
+    let path = larp_core::Config::load().ok().map(|c| c.data_dir.join("bindings.ini"))
+        .filter(|p| larp_core::rebirth::check(p).is_ok()).unwrap_or_default();
+    let exists = path.is_file();
+    (path, exists)
 }
 
 fn controller_prompts(b: &Bindings) -> PromptMode {
@@ -1749,26 +1746,10 @@ fn store() -> Option<&'static LiveStore> {
                 tracing::info!("mouse and keyboard: off (LARP_MNK=0)");
                 return None;
             }
-            let (mut path, mut exists) = configured_path();
-            if !exists
-                && !create_default_bindings(&path)
-                && let Some(base) = fallback_base()
-            {
-                // An explicit override bypasses the normal search. Only seed a missing
-                // fallback. An existing profile must go through the usual read and parse.
-                let fallback = base.join("larp").join("bindings.ini");
-                match std::fs::metadata(&fallback) {
-                    Ok(meta) if meta.is_dir() => {} // Neither path is usable. Keep defaults in memory.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        if create_default_bindings(&fallback) {
-                            path = fallback;
-                        }
-                    }
-                    _ => {
-                        path = fallback;
-                        exists = true;
-                    }
-                }
+            let (path, exists) = configured_path();
+            if !exists && (path.as_os_str().is_empty() || !create_default_bindings(&path)) {
+                tracing::warn!("Rebirth key bindings unavailable; leaving other installations untouched");
+                return None;
             }
             let raw_text = if exists {
                 match std::fs::read_to_string(&path) {
@@ -4211,15 +4192,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn startup_keeps_existing_fallback_bindings() {
+    fn startup_leaves_existing_fallback_bindings_untouched() {
         const CHILD: &str = "VODKA_TEST_FALLBACK_BINDINGS";
         if let Some(base) = std::env::var_os(CHILD) {
             let base = PathBuf::from(base);
             assert_eq!(base.parent(), Some(std::env::temp_dir().as_path()));
-            let path = base.join("larp").join("bindings.ini");
-            assert_eq!(bindings_path(), Some(path));
-            assert_eq!(format_binding("MoveUp"), "Z");
-            assert_eq!(load_bindings().unwrap().axes[5], vec![b'Z']);
+            assert!(bindings_path().is_none(), "Do not adopt a legacy fallback when configuration is rejected");
             return;
         }
 
@@ -4234,7 +4212,7 @@ pub(crate) mod tests {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "modules::gameinput::mnk::tests::startup_keeps_existing_fallback_bindings",
+                "modules::gameinput::mnk::tests::startup_leaves_existing_fallback_bindings_untouched",
             ])
             .env(CHILD, &root)
             .env("LARP_MNK", "1")
@@ -4259,23 +4237,29 @@ pub(crate) mod tests {
     #[test]
     fn watch_external_saves() {
         if std::env::var_os("VODKA_TEST_BINDINGS_CHILD").is_none() {
-            let path = std::env::temp_dir().join(format!("vodka-bindings-{}.ini", std::process::id()));
+            let os = std::env::temp_dir().join(format!("rebirth-bindings-{}", std::process::id()));
+            std::fs::create_dir(&os).unwrap();
+            let data = os.join(larp_core::rebirth::ID).join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            let path = data.join("bindings.ini");
             // Older versions turned keyboard and mouse off over the second line.
             save_atomic(&path, "MoveUp = W\nA = F13\n").unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "modules::gameinput::mnk::tests::watch_external_saves"])
+                .env("LOCALAPPDATA", &os).env("XDG_DATA_HOME", &os)
+                .env_remove("LARP_DATA_DIR").env_remove("LARP_CACHE_DIR").env_remove("LARP_LOG_FILE").env_remove("LARP_MFG_UNLOCKER")
                 .env("VODKA_TEST_BINDINGS_CHILD", &path)
                 .env("LARP_MNK", "1")
                 .env("LARP_MNK_BINDINGS", &path)
                 .status()
                 .unwrap();
-            std::fs::remove_file(path).unwrap();
+            std::fs::remove_dir_all(os).unwrap();
             assert!(status.success());
             return;
         }
         let path = PathBuf::from(std::env::var_os("VODKA_TEST_BINDINGS_CHILD").unwrap());
         assert_eq!(path, PathBuf::from(std::env::var_os("LARP_MNK_BINDINGS").unwrap()));
-        assert_eq!(path.parent(), Some(std::env::temp_dir().as_path()));
+        assert_eq!(path.parent(), Some(larp_core::Config::load().unwrap().data_dir.as_path()));
         let forward = || load_bindings().unwrap().axes[5].clone();
         assert_eq!(forward(), vec![b'W']);
         std::fs::write(&path, "MoveUp = bogus\n").unwrap();
@@ -4453,7 +4437,7 @@ pub(crate) mod tests {
         if let Some(dir) = std::env::var_os(HOTKEY_TEST_CHILD) {
             let dir = PathBuf::from(dir);
             assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
-            let ini = dir.join("bindings.ini");
+            let ini = dir.join(larp_core::rebirth::ID).join("data/bindings.ini");
             assert_eq!(
                 std::env::var_os("LARP_MNK_BINDINGS").as_deref(),
                 Some(ini.as_os_str())
@@ -4471,13 +4455,12 @@ pub(crate) mod tests {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture"])
             .env("LARP_MNK", "1")
-            .env("LARP_MNK_BINDINGS", dir.join("bindings.ini"))
-            .env("LARP_DATA_DIR", &dir)
+            .env("LARP_MNK_BINDINGS", dir.join(larp_core::rebirth::ID).join("data/bindings.ini"))
+            .env("LOCALAPPDATA",&dir).env("XDG_DATA_HOME",&dir).env_remove("LARP_DATA_DIR").env_remove("LARP_CACHE_DIR").env_remove("LARP_LOG_FILE").env_remove("LARP_MFG_UNLOCKER")
             .env(HOTKEY_TEST_CHILD, &dir)
             .output()
             .unwrap();
-        std::fs::remove_file(dir.join("bindings.ini")).unwrap();
-        std::fs::remove_dir(dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains("1 passed;"),

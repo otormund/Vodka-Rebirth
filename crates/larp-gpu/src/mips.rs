@@ -185,7 +185,7 @@
 //! detiled from a snapshot on a worker or inline on the placing thread.
 //! A view or object made before the worker queues the upload marks the job
 //! [`needed`]. Before taking the copies, the drain shares one [`LAND_WAIT`]
-//! budget across starting jobs inline and waiting for workers. A failed
+//! budget across starting claimable jobs inline first, then waiting for workers. A failed
 //! detile removes the entry. The handle never changes its level set (the
 //! mip handles' calls refuse it, counted). Its texture rests in the shader-read and copy-source states
 //! (`crate::texevents::Hosted::for_loaded`): a view and a copy out of it
@@ -3682,7 +3682,7 @@ pub(crate) fn land_needed() {
         return;
     }
     let deadline = Instant::now() + LAND_WAIT;
-    let jobs = {
+    let mut jobs = {
         let mut jobs = NEEDED.lock().unwrap_or_else(|e| e.into_inner());
         // Views made during this drain belong to the next one, even if
         // this drain times out before a worker can publish.
@@ -3692,14 +3692,26 @@ pub(crate) fn land_needed() {
         NEEDED_ANY.store(false, Release);
         std::mem::take(&mut *jobs)
     };
+    help_ready_loaded(&mut jobs, || Instant::now() < deadline);
     for job in jobs {
-        // Leave unclaimed jobs on the worker queue once the budget is spent.
-        if Instant::now() < deadline && let Some(detile) = job.claim() {
-            run_loaded_detile(job.handle, detile);
-        } else if !job.landing.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
+        if !job.landing.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
             LAND_TIMEOUTS.fetch_add(1, Relaxed);
         }
     }
+}
+
+// Work on visible jobs while the workers finish theirs, instead of sleeping
+// on the first worker and starving jobs later in the same batch. The deadline
+// is checked before each claim; it cannot preempt an in-progress detile.
+fn help_ready_loaded(jobs: &mut Vec<Arc<LoadedJob>>, mut may_start: impl FnMut() -> bool) {
+    jobs.retain(|job| {
+        if may_start() && let Some(detile) = job.claim() {
+            run_loaded_detile(job.handle, detile);
+            false
+        } else {
+            true
+        }
+    });
 }
 
 fn send_loaded_detile(job: Arc<LoadedJob>) -> Result<(), Arc<LoadedJob>> {
@@ -5035,15 +5047,35 @@ mod loaded_tests {
         // on the test thread, which may itself have been descheduled.
         assert!(first.landing.waited.load(Relaxed));
         assert!(!second.landing.waited.load(Relaxed));
-        assert_eq!(LAND_TIMEOUTS.load(Relaxed), before + 3);
-        assert!(queued.cell.lock().unwrap().is_some());
+        assert_eq!(LAND_TIMEOUTS.load(Relaxed), before + 2);
+        // A claimed worker did not starve the third, still claimable, visible job.
+        // It publishes in this drain, in copy-before-show order, exactly once.
+        assert_uploaded(queued.handle, &c);
+        queued.run();
         assert!(take().is_empty());
+        assert!(a.unlanded() && b.unlanded());
         run_loaded_detile(first.handle, first_detile);
         assert_uploaded(first.handle, &a);
         run_loaded_detile(second.handle, second_detile);
         assert_uploaded(second.handle, &b);
-        queued.run();
-        assert_uploaded(queued.handle, &c);
+    }
+
+    #[test]
+    fn exhausted_drain_budget_leaves_other_snapshots_for_workers() {
+        let _guard = SERIAL.lock().unwrap();
+        let (first, a) = pending(upload);
+        let (second, b) = pending(upload);
+        let mut remaining = vec![first.clone(), second.clone()];
+        // Model the budget running out during the first inline detile.
+        let mut budget = [true, false].into_iter();
+        help_ready_loaded(&mut remaining, || budget.next().unwrap());
+        assert!(budget.next().is_none());
+        assert_eq!(remaining.len(), 1);
+        assert!(Arc::ptr_eq(&remaining[0], &second));
+        assert_uploaded(first.handle, &a);
+        assert!(b.unlanded() && second.cell.lock().unwrap().is_some());
+        second.run();
+        assert_uploaded(second.handle, &b);
     }
 
     #[test]

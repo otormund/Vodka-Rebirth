@@ -108,6 +108,15 @@ pub fn run(
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    #[cfg(feature = "rebirth-playtest")]
+    if env!("CARGO_BIN_NAME") == "vodka-playtest" {
+        // Validate the same bytes we will later map, not an earlier hash of a path.
+        let digest = blake3::hash(&original).to_hex();
+        anyhow::ensure!(
+            larp_game::identify(digest.as_str()).is_some(),
+            "Unknown title build refused by internal playtest"
+        );
+    }
     let mut prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     let known = larp_game::identify(&hash);

@@ -386,7 +386,7 @@ pub(crate) fn asked() -> u32 {
 /// For XeSS, 0 (FSR's, which turns the layer's generation off): that is
 /// Intel's swap chain (`crate::xefg`), taken at startup, and the layer's
 /// own generators never stand in for it.
-fn wanted() -> (Generator, u32) {
+pub(crate) fn wanted() -> (Generator, u32) {
     if ASKED_GENERATOR.load(Relaxed) == 3 {
         return (Generator::Fsr, 0);
     }
@@ -2076,6 +2076,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    target: (Generator, u32),
 ) -> bool {
     let arrival = Instant::now();
     crate::framewarp::finish_direct(host);
@@ -2083,7 +2084,8 @@ pub(crate) fn present(
     if crate::xefg::presents() {
         return false;
     }
-    let target = wanted();
+    // The presenter chose its colour path with this same request. Do not
+    // re-read live settings here and unexpectedly generate from raw colour.
     let next = selected(target);
     // Resolve the old owner before starting another. Both inactive sides
     // keep draining even on the selected generator's zero-count route.

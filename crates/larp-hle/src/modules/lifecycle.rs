@@ -273,9 +273,24 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
 /// of the process it replaces.
 const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 
+/// Internal playtests allow a single title session, never an automatic relaunch.
+fn relaunch_permitted(playtest: bool) -> bool {
+    !playtest
+}
+#[cfg(test)]
+#[test]
+fn internal_playtest_never_permits_relaunch() {
+    assert!(!relaunch_permitted(true));
+    assert!(relaunch_permitted(false));
+}
+
 /// Starts `larp` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
+    if !relaunch_permitted(super::files::playtest_guard_active()) {
+        tracing::warn!("internal playtest: automatic title relaunch refused");
+        return;
+    }
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.

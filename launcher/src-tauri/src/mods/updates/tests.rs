@@ -20,10 +20,14 @@ fn distinguishes_newer_same_older_and_unknown_versions() {
 fn links_and_unlinks_without_writing_mod_files() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path();
-    let mut config = Config::default();
-    config.paths.mods_dir = base.join("mods");
-    fs::create_dir(&config.paths.mods_dir).unwrap();
-    let path = config.paths.mods_dir.join("Example.asi");
+    let mut config = Config::initial(base);
+    let install = base.join("install");
+    fs::create_dir(&install).unwrap();
+    config.paths.larp_exe = install.join("vodka.exe");
+    fs::write(&config.paths.larp_exe, b"fixture").unwrap();
+    let mods_dir = install.join("mods");
+    fs::create_dir(&mods_dir).unwrap();
+    let path = mods_dir.join("Example.asi");
     fs::write(&path, b"user file").unwrap();
 
     link(
@@ -53,17 +57,21 @@ fn links_and_unlinks_without_writing_mod_files() {
     link(base, &config, &parked, None, "").unwrap();
     assert_eq!(list_with_sources(base, &config).updates[&parked], None);
     assert_eq!(fs::read(&parked).unwrap(), b"user file");
-    assert_eq!(fs::read_dir(&config.paths.mods_dir).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&mods_dir).unwrap().count(), 1);
 }
 
 #[test]
 fn bad_links_and_failed_checks_keep_the_original_record_and_file() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let base = temp.path();
-    let mut config = Config::default();
-    config.paths.mods_dir = base.join("mods");
-    fs::create_dir(&config.paths.mods_dir)?;
-    let path = config.paths.mods_dir.join("one.asi");
+    let mut config = Config::initial(base);
+    let install = base.join("install");
+    fs::create_dir(&install).unwrap();
+    config.paths.larp_exe = install.join("vodka.exe");
+    fs::write(&config.paths.larp_exe, b"fixture").unwrap();
+    let mods_dir = install.join("mods");
+    fs::create_dir(&mods_dir)?;
+    let path = mods_dir.join("one.asi");
     fs::write(&path, b"original")?;
     let repo = "https://git.vodka.build/a/b";
     link(base, &config, &path, Some(repo.into()), "v1")?;

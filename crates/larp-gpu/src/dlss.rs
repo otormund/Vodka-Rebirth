@@ -566,7 +566,7 @@ pub(crate) type CreateFeature =
 pub(crate) type EvaluateFeature =
     unsafe extern "C" fn(list: *mut c_void, handle: *const c_void, params: *const Params, progress: *const c_void) -> u32;
 pub(crate) type ReleaseFeature = unsafe extern "C" fn(handle: *mut c_void) -> u32;
-type LogCallback = unsafe extern "C" fn(message: *const u8, level: u32, feature: i32);
+type LogCallback = unsafe extern "system" fn(message: *const u8, level: u32, feature: i32);
 
 /// `NVSDK_NGX_FeatureCommonInfo`.
 #[repr(C)]
@@ -830,13 +830,38 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 }
 
 /// NGX's own log lines (`LARP_DLSS_LOG=1`).
-unsafe extern "C" fn ngx_log(message: *const u8, _level: u32, _feature: i32) {
+unsafe extern "system" fn ngx_log(message: *const u8, _level: u32, _feature: i32) {
     if message.is_null() {
         return;
     }
     // SAFETY: NGX passes a terminated string, valid for the call.
     let text = unsafe { std::ffi::CStr::from_ptr(message.cast()) };
     tracing::debug!("NGX: the library says: {}", text.to_string_lossy().trim_end());
+}
+
+/// A permanent, allocation-free NGX sink: logging was not requested, and
+/// even a null message must not be read.
+unsafe extern "system" fn ngx_discard_log(_message: *const u8, _level: u32, _feature: i32) {}
+
+fn common_info(paths: &'static [*const u16], log: bool, streamline_attempted: bool) -> CommonInfo {
+    // Streamline can register a callback in the process's NGX core. Even on
+    // a failed startup it may have done so before its plugins are torn down.
+    // OFF alone need not replace that registration. Supply our own static
+    // callback at ON level for the subsequent direct NGX init; if logging
+    // was not requested, discard messages and disable other sinks.
+    let (log, log_level, other_sinks_off): (Option<LogCallback>, u32, bool) = match (log, streamline_attempted) {
+        (true, _) => (Some(ngx_log), 1, false),
+        (false, true) => (Some(ngx_discard_log), 1, true),
+        (false, false) => (None, 0, false),
+    };
+    CommonInfo {
+        paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
+        path_count: paths.len() as u32,
+        internal: std::ptr::null_mut(),
+        log,
+        log_level,
+        other_sinks_off,
+    }
 }
 
 /// Which layout the core's parameter maps have: an integer and a float set
@@ -999,14 +1024,7 @@ pub fn prepare() -> Result<String, String> {
             .into_boxed_slice(),
     );
     let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
-    let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
-        paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
-        path_count: paths.len() as u32,
-        internal: std::ptr::null_mut(),
-        log: log.then_some(ngx_log as LogCallback),
-        log_level: u32::from(log),
-        other_sinks_off: false,
-    }));
+    let info: &'static CommonInfo = Box::leak(Box::new(common_info(paths, log, crate::streamline::bootstrap_attempted())));
     // NGX writes its own files (logs) under this folder.
     let data = wide(&std::env::temp_dir().to_string_lossy());
     // A project identifier of ours (GUID form), engine "custom".
@@ -3189,6 +3207,47 @@ pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ngx_logging_preserves_the_explicit_opt_in() {
+        use super::{LogCallback, common_info, ngx_log};
+        for attempted in [false, true] {
+            let info = common_info(&[], true, attempted);
+            assert!(std::ptr::fn_addr_eq(info.log.unwrap(), ngx_log as LogCallback));
+            assert_eq!(info.log_level, 1);
+            assert!(!info.other_sinks_off);
+        }
+    }
+
+    #[test]
+    fn ngx_logging_off_without_streamline_remains_off() {
+        let info = super::common_info(&[], false, false);
+        assert!(info.log.is_none());
+        assert_eq!(info.log_level, 0);
+        assert!(!info.other_sinks_off);
+    }
+
+    #[test]
+    fn ngx_logging_off_after_streamline_replaces_the_callback_without_logging() {
+        use super::{LogCallback, common_info, ngx_log};
+        let info = common_info(&[], false, true);
+        let callback = info.log.expect("NGX must receive a process-lifetime callback after a Streamline attempt");
+        assert!(!std::ptr::fn_addr_eq(callback, ngx_log as LogCallback));
+        assert_eq!(info.log_level, 1);
+        assert!(info.other_sinks_off);
+        // A discard callback accepts a null message with no logging or reading it.
+        unsafe { callback(std::ptr::null(), 1, 0) };
+    }
+
+    #[test]
+    fn ngx_common_info_matches_the_win64_sdk_layout() {
+        use std::mem::{offset_of, size_of};
+        use super::CommonInfo;
+        assert_eq!(size_of::<CommonInfo>(), 40);
+        assert_eq!(offset_of!(CommonInfo, log), 24);
+        assert_eq!(offset_of!(CommonInfo, log_level), 32);
+        assert_eq!(offset_of!(CommonInfo, other_sinks_off), 36);
+    }
+
     #[test]
     fn jitter_overrides_apply_only_to_the_selected_backend() {
         let j = [0.25, -0.5];

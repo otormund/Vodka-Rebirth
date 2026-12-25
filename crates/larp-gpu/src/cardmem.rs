@@ -365,7 +365,7 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
 /// with refusals the elastic budget cannot absorb or below the card's
 /// [pressure floor](CardPressure::floor). Down one after a calm of
-/// [`LOWER_FRAMES`] frames without uncovered refusals above the card's
+/// [`LOWER_CALM`] of sampled calm without uncovered refusals above the card's
 /// floor. Emergency levels need confirmed room below the usual margin.
 /// Using only the FG reserve allows recovery to level 2, even with a
 /// busy pool. The calm doubles when a lowering is undone within its
@@ -376,9 +376,11 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pressure {
     pub(crate) level: u32,
-    /// Frames in a row under pressure, and calm.
+    /// Frames in a row under pressure, and sampled monotonic time spent calm.
     hot: u32,
-    calm: u32,
+    calm: Duration,
+    /// Last successfully sampled title frame, for recovery only.
+    last_sample: Option<(u64, Instant)>,
     /// Lowerings undone soon after, which lengthen the calm asked for.
     bounces: u32,
     /// Frames since the last lowering (saturating); `u32::MAX` once it was
@@ -388,7 +390,7 @@ pub(crate) struct Pressure {
     lowered_emergency: bool,
 }
 
-/// One frame's figures for [`Pressure::step`].
+/// One frame's figures for [`Pressure::step_at`].
 /// (LarpCity PR #5691.)
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Sample {
@@ -429,6 +431,14 @@ const CARD_OVER: u32 = 2;
 const EMERGENCY: u32 = 3;
 const SUSTAINED_FRAMES: u64 = 300;
 const RAISE_FRAMES: u32 = 8;
+/// The old 150-frame calm at 60 FPS, independent of the title's frame rate.
+const LOWER_CALM: Duration = Duration::from_millis(2500);
+/// A slow frame can credit at most one 30 FPS interval, requiring repeated
+/// observations of calm even at very low rates.
+const MAX_CALM_CREDIT: Duration = Duration::from_nanos(33_333_334);
+/// A long gap is not evidence of continuous calm (e.g. a paused title).
+const MAX_SAMPLE_GAP: Duration = Duration::from_millis(250);
+#[cfg(test)]
 const LOWER_FRAMES: u32 = 150;
 const BOUNCE_FRAMES: u32 = 300;
 // Leaving level 3 resets the margin streak. Returning on sustained
@@ -445,11 +455,20 @@ impl Default for Pressure {
 impl Pressure {
     /// At level 0, with no lowering behind it.
     const NEW: Pressure = Pressure {
-        level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX, lowered_emergency: false,
+        level: 0, hot: 0, calm: Duration::ZERO, last_sample: None, bounces: 0, since_lower: u32::MAX, lowered_emergency: false,
     };
 
-    /// Steps by one frame's figures; the new level if it changed.
-    pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
+    /// Steps by one frame's figures; the new level if it changed. An absent,
+    /// repeated, skipped or non-monotonic sample cannot extend recovery.
+    fn step_at(&mut self, s: Sample, frame: u64, now: Instant) -> Option<u32> {
+        let elapsed = self.last_sample.replace((frame, now)).and_then(|(last_frame, last_at)| {
+            if last_frame.checked_add(1) != Some(frame) {
+                return None;
+            }
+            now.checked_duration_since(last_at)
+        }).filter(|d| !d.is_zero() && *d <= MAX_SAMPLE_GAP);
+        // Raising and bounce windows deliberately remain in title frames.
+        // In particular, emergency bounces cover the sustained pressure streak.
         self.since_lower = self.since_lower.saturating_add(1);
         // The first raise undoes the last lowering. Use the same window for
         // both decisions so an expired lowering cannot count on a later raise.
@@ -465,7 +484,7 @@ impl Pressure {
             _ => MOST_PRESSURE,
         };
         if self.level < floor {
-            self.calm = 0;
+            self.calm = Duration::ZERO;
             self.hot += 1;
             if self.hot >= RAISE_FRAMES {
                 self.hot = 0;
@@ -485,12 +504,16 @@ impl Pressure {
         let needs_room = self.level >= EMERGENCY || s.pool_milli >= 900;
         let has_room = matches!(s.card, CardPressure::Clear | CardPressure::FgReserve);
         if self.level == floor || (needs_room && !has_room) {
-            self.calm = 0;
+            self.calm = Duration::ZERO;
             return None;
         }
-        self.calm += 1;
-        if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
-            self.calm = 0;
+        let Some(elapsed) = elapsed else {
+            self.calm = Duration::ZERO;
+            return None;
+        };
+        self.calm += elapsed.min(MAX_CALM_CREDIT);
+        if self.level > 0 && self.calm >= LOWER_CALM * (1 << self.bounces) {
+            self.calm = Duration::ZERO;
             self.lowered_emergency = self.level >= EMERGENCY;
             self.level -= 1;
             self.since_lower = 0;
@@ -589,7 +612,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     let pressure = sample.pressure();
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
-    let changed = p.step(Sample { refused: shortage, ram_held, pool_milli, card: pressure });
+    let changed = p.step_at(Sample { refused: shortage, ram_held, pool_milli, card: pressure }, frame, Instant::now());
     let level = p.level;
     if changed.is_some() {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
@@ -1398,6 +1421,15 @@ mod tests {
         look.pressure()
     }
 
+    // Existing frame-count regressions use the old 60 FPS reference cadence.
+    // Drive the same timestamped path as the real pressure tick, without sleeps.
+    impl Pressure {
+        fn step(&mut self, s: Sample) -> Option<u32> {
+            let (frame, at) = *self.last_sample.get_or_insert_with(|| (0, Instant::now()));
+            self.step_at(s, frame + 1, at + Duration::from_nanos(16_666_667))
+        }
+    }
+
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
     }
@@ -1511,7 +1543,105 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_pool_recovers_every_150_calm_frames_at_or_below_target() {
+    fn recovery_uses_calm_time_not_fps() {
+        for (fps, nanos, samples) in [(30, 33_333_334, 75), (60, 16_666_667, 150), (120, 8_333_334, 300)] {
+            let mut p = Pressure::default();
+            let mut now = Instant::now();
+            let mut frame = 0;
+            let mut step = |p: &mut Pressure, s| {
+                frame += 1;
+                now += Duration::from_nanos(nanos);
+                p.step_at(s, frame, now)
+            };
+            for _ in 0..32 {
+                step(&mut p, PRESSED);
+            }
+            assert_eq!(p.level, 4);
+            for level in (0..4).rev() {
+                for _ in 0..samples - 1 {
+                    assert_eq!(step(&mut p, CALM), None, "{fps} FPS");
+                }
+                assert_eq!(step(&mut p, CALM), Some(level), "{fps} FPS");
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_caps_credit_from_slow_frames() {
+        let mut p = Pressure { level: 4, ..Pressure::default() };
+        let mut now = Instant::now();
+        assert_eq!(p.step_at(CALM, 1, now), None);
+        // 57 pairs give 6.27s wall clock, but less than 2.5s of credited calm.
+        for pair in 0..58 {
+            now += Duration::from_millis(10);
+            assert_eq!(p.step_at(CALM, 2 + 2 * pair, now), None);
+            now += Duration::from_millis(100);
+            assert_eq!(p.step_at(CALM, 3 + 2 * pair, now), (pair == 57).then_some(3));
+        }
+    }
+
+    #[test]
+    fn recovery_restarts_after_missing_or_invalid_timing() {
+        // A pause, skipped or repeated frame, repeated or backwards time.
+        for (advance, offset_ms) in [(1, 10_000), (2, 33), (0, 33), (1, 0), (1, -1)] {
+            let mut p = Pressure { level: 4, ..Pressure::default() };
+            let mut now = Instant::now();
+            let mut frame = 1;
+            assert_eq!(p.step_at(CALM, frame, now), None);
+            for _ in 0..74 {
+                now += Duration::from_nanos(33_333_334);
+                frame += 1;
+                assert_eq!(p.step_at(CALM, frame, now), None);
+            }
+            now = if offset_ms < 0 {
+                now - Duration::from_millis(1)
+            } else {
+                now + Duration::from_millis(offset_ms as u64)
+            };
+            frame += advance;
+            assert_eq!(p.step_at(CALM, frame, now), None);
+            for i in 0..75 {
+                now += Duration::from_nanos(33_333_334);
+                frame += 1;
+                assert_eq!(p.step_at(CALM, frame, now), (i == 74).then_some(3));
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_restarts_when_room_is_no_longer_confirmed() {
+        for (level, sample) in [
+            (4, Sample { card: CardPressure::OverBudget, ..CALM }),
+            (4, Sample { card: CardPressure::Sustained, ..CALM }),
+            (4, Sample { card: CardPressure::Margin, ..CALM }),
+            (4, Sample { card: CardPressure::Unknown, ..CALM }),
+            (4, PRESSED),
+            (2, Sample { card: CardPressure::FgReserve, ..CALM }),
+            (2, Sample { card: CardPressure::Unknown, pool_milli: 950, ..CALM }),
+        ] {
+            let mut p = Pressure { level, ..Pressure::default() };
+            let mut now = Instant::now();
+            let mut frame = 0;
+            let mut step = |s| {
+                frame += 1;
+                now += Duration::from_nanos(33_333_334);
+                p.step_at(s, frame, now)
+            };
+            assert_eq!(step(CALM), None);
+            for _ in 0..74 {
+                assert_eq!(step(CALM), None);
+            }
+            for _ in 0..300 {
+                assert_eq!(step(sample), None);
+            }
+            for i in 0..75 {
+                assert_eq!(step(CALM), (i == 74).then_some(level - 1));
+            }
+        }
+    }
+
+    #[test]
+    fn a_busy_pool_recovers_every_150_calm_frames_at_60_fps_at_or_below_target() {
         let card = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         let sample = |used| Sample {
             pool_milli: 920,

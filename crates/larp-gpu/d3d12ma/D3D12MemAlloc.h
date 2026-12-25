@@ -1374,6 +1374,15 @@ public:
         const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
         Allocation** ppAllocation);
 
+    // larp: a relocation's exact request, in a different, more occupied
+    // heap of the source's fixed-size custom pool. Never creates a heap.
+    // pSourceAllocation must stay live for the call.
+    HRESULT LarpAllocateMemoryFromFullerHeap(
+        const ALLOCATION_DESC* pAllocDesc,
+        const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
+        Allocation* pSourceAllocation,
+        Allocation** ppAllocation);
+
     /** \brief Creates a new resource in place of an existing allocation. This is useful for memory aliasing.
 
     \param pAllocation Existing allocation indicating the memory where the new resource should be created.

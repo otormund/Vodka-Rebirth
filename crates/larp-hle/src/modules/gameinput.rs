@@ -614,11 +614,18 @@ impl Packets {
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes) and what is down (in [`Packets::down`]'s layout).
     fn read(&mut self, slot: usize, packet: u32, down: u32) {
+        if !tracing::level_enabled!(tracing::Level::DEBUG) { return; }
+        // The packet summary and individual edges are different tracing
+        // targets. Filtering either must not turn the other off.
+        let count = stats::enabled();
+        if !count && !tracing::event_enabled!(tracing::Level::DEBUG, message) { return; }
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
-            HOST_PACKETS[slot].fetch_add(1, Ordering::Relaxed);
-            HOST_PACKET_STEPS[slot].fetch_add(u64::from(steps), Ordering::Relaxed);
+            if count {
+                HOST_PACKETS[slot].fetch_add(1, Ordering::Relaxed);
+                HOST_PACKET_STEPS[slot].fetch_add(u64::from(steps), Ordering::Relaxed);
+            }
         }
         // A line per press and release, with the log's own time: beside
         // the kernel's time for the same event (`evtest` on the pad) it
@@ -2990,6 +2997,9 @@ impl Hub {
         larp_gpu::queue::on_present(stats::presented);
         let mut auto = AutoHid::default();
         let mut reports = Vec::new();
+        // The reading clock starts before the first host poll regardless
+        // of whether poll diagnostics take a timestamp of their own.
+        let _ = LazyLock::force(&START);
         hub.poll(&mut auto, &mut reports);
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
@@ -3057,21 +3067,24 @@ impl Hub {
         reports: &mut Vec<(u64, PadState)>,
         gameplay: impl FnOnce() -> bool,
     ) {
-        stats::poll_begins();
+        let detailed = stats::enabled();
+        if detailed { stats::poll_begins(); }
         let mode = playstation::mode();
         let (mut pads, host_ids, ps_slots, keys, focused, scripted, script_b) = {
-            let asked = Instant::now();
+            let asked = detailed.then(Instant::now);
             let mut source = lock(&self.source);
-            let wait = asked.elapsed();
+            let wait = asked.map(|asked| asked.elapsed());
             let samples: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let pads = samples.map(|sample| sample.map(|(pad, _)| pad));
             let host_ids = samples.map(|sample| sample.map_or(0, |(_, id)| id));
             let ps_slots: [bool; PADS] = std::array::from_fn(|slot| source.pad_is_playstation(slot));
             let mut scripted = pads[0];
             let script_b = source.apply_script(&mut scripted);
-            let typed = Instant::now();
+            let typed = detailed.then(Instant::now);
             let keys = source.keys();
-            stats::poll_host(wait, typed.elapsed());
+            if let (Some(wait), Some(typed)) = (wait, typed) {
+                stats::poll_host(wait, typed.elapsed());
+            }
             (pads, host_ids, ps_slots, keys, source.focused(), scripted, script_b)
         };
         HOST_PLAYSTATION.store(ps_slots.contains(&true), Ordering::Relaxed);
@@ -3111,7 +3124,7 @@ impl Hub {
         // Only the pad in hand vibrates, from this poll on.
         follow_pad_in_use(&mut targets, last_input(), &connected, &ps_slots, reports.first().map(|&(id, _)| id));
         *lock(&self.motor_targets) = targets;
-        stats::host_pads(&pads, now());
+        if detailed { stats::host_pads(&pads, now()); }
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let host_pad = joined_input(mode, &pads, hid_ps_pad);
@@ -3170,7 +3183,7 @@ impl Hub {
             // The look has now released or reclaimed the mouse, even if it hasn't moved.
             mnk::refresh_cursor();
         }
-        stats::polled();
+        if detailed { stats::polled(); }
         self.deliver(events);
     }
 
@@ -3451,7 +3464,8 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    stats::call(stats::Call::Current, hub.index(device));
+    let detailed = stats::enabled();
+    if detailed { stats::call(stats::Call::Current, hub.index(device)); }
     let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
@@ -3477,7 +3491,7 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "input: current reading"
     );
-    counted(&state, hub.index(device), found, true);
+    if detailed { counted(&state, hub.index(device), found, true); }
     let seen = found.and_then(|reading| match reading.value {
         Value::Pad(pad) => Some(pad),
         Value::Keys(_) => None,
@@ -3543,12 +3557,11 @@ fn relative(
     let hub = hub(this);
     // SAFETY: a reading we handed out and the title still holds.
     let reference = unsafe { &*reference };
-    let call = if forward {
-        stats::Call::Next
-    } else {
-        stats::Call::Previous
-    };
-    stats::call(call, hub.index(reference.device));
+    let detailed = stats::enabled();
+    if detailed {
+        let call = if forward { stats::Call::Next } else { stats::Call::Previous };
+        stats::call(call, hub.index(reference.device));
+    }
     // shortcut: with no device given only the reference's device is walked,
     // not every device's readings in time order; the title walks
     // only keyboard readings (one device) and the current pad's previous one.
@@ -3564,7 +3577,7 @@ fn relative(
         .front()
         .is_none_or(|oldest| reference.sequence < oldest.sequence)
     {
-        stats::failed(Some(index), true);
+        if detailed { stats::failed(Some(index), true); }
         return fail(out, REFERENCE_TOO_OLD);
     }
     let wanted = |r: &&Ref| r.kind() & kind != 0;
@@ -3580,7 +3593,7 @@ fn relative(
             .filter(|r| r.sequence < reference.sequence)
             .find(wanted)
     };
-    counted(&state, Some(index), found, false);
+    if detailed { counted(&state, Some(index), found, false); }
     hand(out, found)
 }
 extern "system" fn next_reading(
@@ -3609,14 +3622,15 @@ extern "system" fn temporal_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    stats::call(stats::Call::Temporal, hub.index(device));
+    let detailed = stats::enabled();
+    if detailed { stats::call(stats::Call::Temporal, hub.index(device)); }
     let Some(index) = hub.index(device) else {
         return fail(out, E_INVALIDARG);
     };
     let state = hub.state();
     let history = &state.slots[index].history;
     let found = history.iter().rev().find(|r| r.timestamp <= time);
-    counted(&state, Some(index), found, false);
+    if detailed { counted(&state, Some(index), found, false); }
     hand(out, found)
 }
 
@@ -3853,10 +3867,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update; the host's call can block, and under the
     // source's lock it held up the readings as well.
-    let asked = Instant::now();
+    let asked = stats::timer();
     let wanted = feedback.motors(speed(low), speed(high));
     device.hub().rumble.store(wanted.0, Ordering::Relaxed);
-    stats::rumble(asked.elapsed());
+    if let Some(asked) = asked { stats::rumble(asked.elapsed()); }
 }
 
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
@@ -4001,7 +4015,7 @@ pub(crate) fn module() -> HleModule {
 
 /// Host input: XInput pads, the keyboard while our process has focus.
 mod host {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -4037,10 +4051,10 @@ mod host {
                 continue;
             }
             let mut state = XINPUT_STATE::default();
-            let asked = Instant::now();
+            let asked = stats::timer();
             // SAFETY: room for the state.
             let found = unsafe { XInputGetState(slot as u32, &mut state) } == 0;
-            stats::get_state(asked.elapsed(), false);
+            if let Some(asked) = asked { stats::get_state(asked.elapsed(), false); }
             connected.store(found, Ordering::Relaxed);
         }
     }
@@ -4108,10 +4122,10 @@ mod host {
                 return None;
             }
             let mut state = XINPUT_STATE::default();
-            let asked = Instant::now();
+            let asked = stats::timer();
             // SAFETY: room for the state.
             let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
-            stats::get_state(asked.elapsed(), !failed);
+            if let Some(asked) = asked { stats::get_state(asked.elapsed(), !failed); }
             if failed {
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
@@ -4144,10 +4158,10 @@ mod host {
                     wLeftMotorSpeed: low,
                     wRightMotorSpeed: high,
                 };
-                let asked = Instant::now();
+                let asked = stats::timer();
                 // SAFETY: a valid vibration; an empty slot just fails.
                 unsafe { XInputSetState(slot as u32, &speeds) };
-                stats::set_state(asked.elapsed());
+                if let Some(asked) = asked { stats::set_state(asked.elapsed()); }
             })
         }
     }

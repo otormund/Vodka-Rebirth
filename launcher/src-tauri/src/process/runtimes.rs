@@ -14,7 +14,8 @@ pub(super) fn resolve_runtime_dir(
     subdir: &str,
     marker: &str,
 ) -> Option<PathBuf> {
-    [root.join(subdir), game_dir.join("bin").join(subdir)]
+    let _ = game_dir; // A title dump is not a Rebirth runtime source.
+    [root.join(subdir)]
         .into_iter()
         .find(|dir| dir.join(marker).is_file())
 }
@@ -124,19 +125,9 @@ pub(super) fn resolve_mfg_unlocker(
     launch: &config::LaunchOptions,
     runtime: DlssFg,
 ) -> Result<Option<PathBuf>> {
-    if runtime != DlssFg::Unlocker {
-        return Ok(None);
-    }
-    if !launch.mfg_unlocker.as_os_str().is_empty() {
-        config::validate_path("mfgUnlocker", &launch.mfg_unlocker)?;
-        return Ok(Some(launch.mfg_unlocker.clone()));
-    }
-    Ok([
-        root.join("mfg").join("MFGUnlocker.dll"),
-        game_dir.join("bin").join("mfg").join("MFGUnlocker.dll"),
-    ]
-    .into_iter()
-    .find(|file| file.is_file()))
+    let _ = (root, game_dir, launch);
+    if runtime == DlssFg::Unlocker { anyhow::bail!("Third-party MFG unlockers are disabled until independently reviewed for Rebirth"); }
+    Ok(None)
 }
 
 /// The MFG Unlocker's overlay settings, beside the working directory.

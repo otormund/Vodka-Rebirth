@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.0.1 - Initial Vodka Rebirth development baseline (unreleased)
+
+Vodka Rebirth is an independent continuation of VODKA 0.9.2, focused on performance, graphical fidelity, modern rendering technology, memory management, stability and hardware compatibility. This is the first Rebirth version, not an upstream VODKA release. The changes below describe the source and internal playtest builds; a distributable release has not yet been validated.
+
+### Rendering and presentation
+
+- Made the existing DLSS and XeSS Super Resolution integrations available to the internal Windows playtest by explicitly staging and verifying compatible, locally supplied runtime libraries.
+- Added opt-in staging of the official DLSS and XeSS Frame Generation runtime dependencies. Availability still depends on the installed SDK, driver and supported hardware; no unsupported multipliers are unlocked. Ray Reconstruction is not included in this staging path.
+- Added an explicit native output resolution option for internal playtests, including 1280x720, 1664x936, 1920x1080, 2560x1440 and 3840x2160, so a requested size reaches title startup instead of relying only on saved display settings.
+- Fixed the lifetime of the NVIDIA NGX logging callback after Streamline bootstrap, including failed initialization, so NGX cannot retain a stale callback from the bootstrap path.
+- Supplied the validated Windows system-drive variable to the playtest process so NGX can resolve Windows known folders and its own model/cache location. Rebirth's private state remains separate; NVIDIA's official runtime can still use its global system cache. The staging checks also allow the expected empty NVIDIA driver log directory.
+- Removed a redundant full-screen intermediate and copy for eligible simple SDR 8-bit color correction at presentation. HDR, frame generation, frame warping, enhancement, readback and diagnostic paths that need the intermediate retain it. Unsupported cases use the existing path; a refused or failed direct draw falls back to an uncorrected copy, preserving the original filter-failure behavior.
+
+### Texture streaming, memory and DirectStorage
+
+- Prioritized ready, visible texture detile work before waiting on busy workers, using a shared wait deadline while preserving upload and publication ordering.
+- Cached the DirectStorage pending-queue pressure snapshot at queue mutations, eliminating repeated scans on completed reads while preserving pending counts, oldest-request age, urgency and scheduling behavior.
+- Eliminated an extra copy of decompressed zlib data when an eligible private output buffer can be transferred to the persistent cache writer. The buffer must pass validation and satisfy existing size and queue limits; other requests keep the original scratch-buffer path. The disk cache is not enabled by this change.
+- Changed texture-detail recovery after memory pressure to require 2.5 seconds of credited, consecutive monotonic stability time rather than a fixed frame count. Slow-frame credit is bounded; gaps and invalid samples do not grant recovery credit. Existing pressure escalation and emergency limits are retained.
+- Replaced repeated texture maintenance candidate-rank searches with an index that preserves the original order, including duplicate entries.
+- Improved texture relocation during heap compaction: search for a genuinely fitting hole in a fuller heap of the source allocation's class, using the actual size and alignment under the allocator lock. The relocation does not grow heaps, change ordinary allocation semantics or add speculative global free-space credit to eviction decisions.
+- Coalesced eligible concurrent cache misses for the same verified zlib output. In-flight coordination uses a 2 ms wait budget before falling back to independent decompression; unrelated keys remain independent and failed work is not negatively cached.
+
+### Shader and pipeline management
+
+- Tracked published DXIL shedding candidates incrementally instead of scanning the complete shader catalog repeatedly. Byte-for-byte verification of the cached code is still required before releasing its in-memory copy, and unresolved candidates can be retried.
+- Reused bounded first-pass shader discovery reads through stable Windows archive handles, avoiding redundant file reads when the full required range is available. Unstable or unsupported handles and incomplete ranges retain the original reread path; discovery ordering and fingerprints are unchanged.
+- Fed shader-key fields and container bytes directly into BLAKE3 instead of constructing concatenated temporary buffers. Field ordering, bytes, domain separation, versions and verification rules remain unchanged.
+- Preserved compatibility of ordinary verified-output shader keys and driver PSO key construction. The incremental DXIL change naturally updates source fingerprints for two opt-in inline specializations; incremental hashing changes the source-fallback stamp, so affected entries can miss and be regenerated. A rebuilt executable can also refresh the startup manifest. No blanket cache deletion, forced migration or guarantee of zero recompilation is introduced. Treat translation keys, driver pipeline blobs and startup manifests as separate layers; see the [shader cache principles](docs/development/shader-cache.md) for the general model.
+
+### Input
+
+- Skipped GameInput diagnostic statistics, mutex acquisition and diagnostic-only timing when the corresponding DEBUG reports are disabled. Functional input timestamps, state, packet edges and enabled diagnostics are preserved.
+- Separated SDL device discovery (16 ms while a pad is active) from the existing fast input update and connection checks (1 ms nominal). Disconnection requests an immediate rescan for a replacement controller; active input and rumble continue at their previous cadence.
+
+### Project foundation and internal tooling
+
+- Established the separate Rebirth application identity and versioning, with isolated installation, settings, profiles, saves and cache paths. The development launcher does not automatically adopt or overwrite an existing VODKA/LMB installation.
+- Removed the legacy update feed from the enabled runtime path. Rebirth has no configured public update source or automatic provisioning channel yet; inherited update code is not a new updater.
+- Added the guarded, opt-in Windows playtest build and runner, explicit title-path selection, candidate integrity checks, private session state, runtime validation and bounded staging/update tools. Candidate executable updates preserve the private session and compatible caches. The normal launcher gameplay and legacy provisioning actions remain gated at this development checkpoint.
+- Removed the mandatory host-offline requirement for ordinary internal playtests; the separate host-offline inspection smoke remains available. The runner is not an operating-system sandbox, and the official graphics runtimes retain normal system access.
+- Added an explicit, copy-only shader cache seed tool for a fresh Rebirth cache, with optional pipeline-layer copying, disk-headroom checks and verification. Existing caches are not merged, cleared or moved. Copying files does not prove runtime cache hits.
+- Added pinned offline build and smoke-test tooling, launcher contract fixtures, and a Windows launcher dispatcher build fix. Launcher path selection and contracts use the isolated Rebirth paths. Removed inherited CI workflows from the active workflow directory pending review.
+- Added a bounded performance audit toolkit for matched-run frame-time CSV comparisons, log observations, optional adapter-wide GPU metrics, and manual texture/LOD observations. Native/rendered and generated frame rates are distinct; a direct Present-entry cadence sample is not proof of rendered or displayed frames.
+- Added opt-in per-run detailed hitch and slow command-submission diagnostics. These flags do not persist, and diagnostic runs must be kept separate from scored performance comparisons.
+- Added a separate opt-in A/B test for the existing deferred-list translation worker cap on 16-logical-thread CPUs (normally 8 to 6 workers when the topology matches). The normal default is unchanged; this is a comparison switch, not a proven optimization.
+- Established the Rebirth development vision and validation approach while preserving upstream attribution, source history and documentation. See the [project overview](README.md), [credits](CREDITS.md) and [historical VODKA 0.9.2 README](docs/upstream/README-0.9.2.md).
+
+### Validation and limitations
+
+- Added scoped automated regression fixtures for queue/streaming behavior, memory recovery, allocator relocation, cache and shader discovery/identity, input and presentation, including synthetic Windows WARP allocator and rendering checks. These tests verify the exercised behavior, not actual gameplay performance or hardware coverage.
+- Isolated launcher and core CLI smoke checks were completed during development. One internal warm restart recorded zero shader misses, 85,227 manifest skips, zero pending writes and zero driver blob refusals. This is a local cache-reuse observation, not a guarantee of universal compatibility or startup performance.
+- Full release/package validation, final matched gameplay comparisons, investigation of the normal-window Alt+F4 shutdown timeout, physical SDL controller testing and broader GPU/driver compatibility validation are still required. These changes do not establish a universal FPS, VRAM or frame-time improvement.
+
+# Historical VODKA release notes
+
+The entries below are preserved from the imported VODKA 0.9.2 source snapshot for attribution and historical reference. They describe upstream VODKA releases, not Rebirth releases, and their installation, update and rollback instructions are not current Rebirth instructions.
+
 ## 0.9.2 - Flat frame pacing, DualSense support, mod profiles and Vietnamese
 
 ⚠️ AMD Radeon support is experimental (RDNA 2 or newer). Even high-end GPUs may crash, show missing textures or fail to start. Start with FSR and frame generation off.

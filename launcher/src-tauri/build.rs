@@ -64,7 +64,7 @@ fn emit_shipped_shaders() {
 fn limit_imports_to_system32() {
     let target = |key: &str| env::var(key).unwrap_or_default();
     if target("CARGO_CFG_TARGET_OS") == "windows" && target("CARGO_CFG_TARGET_ENV") == "msvc" {
-        println!("cargo:rustc-link-arg-bin=larp-launcher=/DEPENDENTLOADFLAG:0x800");
+        println!("cargo:rustc-link-arg-bin=vodka-rebirth-launcher=/DEPENDENTLOADFLAG:0x800");
     }
 }
 

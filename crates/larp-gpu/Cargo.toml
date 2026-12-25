@@ -41,6 +41,8 @@ windows = { workspace = true, features = [
 cc = "1"
 
 [features]
+# Opt-in capture enabled solely by the verified internal-playtest runner.
+rebirth-present = []
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
 # Opt-in recording and standalone execution of supported compute workloads.

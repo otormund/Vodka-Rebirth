@@ -510,17 +510,16 @@ fn output_key(
     rules: &[u8; 32],
     container: &[u8],
 ) -> CacheKey {
-    let input = [
-        b"vodka out\0".as_slice(),
+    let input: [&[u8]; 7] = [
+        b"vodka out\0",
         &FORMAT.to_le_bytes(),
         signature,
         &digest.to_be_bytes(),
         &[u8::from(wave32), u8::from(diagnostics)],
         rules,
         container,
-    ]
-    .concat();
-    CacheKey::for_version(id, 3, &input)
+    ];
+    CacheKey::for_version_parts(id, 3, &input)
 }
 
 fn translation_key(state: &BuildState, container: &[u8], variant: Variant, strips: Strips) -> Lookup {
@@ -751,16 +750,15 @@ fn cache_key(
     container: &[u8],
 ) -> CacheKey {
     let _zone = larp_tracy::zone!("cache: look up");
-    let input = [
-        &build[..],
+    let input: [&[u8]; 5] = [
+        build,
         &[u8::from(wave32)],
         &[u8::from(diagnostics)],
-        &rules[..],
+        rules,
         container,
-    ]
-    .concat();
+    ];
     // Version 2 distinguishes translations made for 32-lane hosts.
-    CacheKey::for_version(id, 2, &input)
+    CacheKey::for_version_parts(id, 2, &input)
 }
 
 struct Opened {
@@ -1410,6 +1408,185 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Independent contiguous-byte oracle: the converter id and version frame
+    // the input; none of the adjacent fields has another delimiter or length.
+    fn legacy_source_input(build: &[u8; 32], wave32: bool, diagnostics: bool, rules: &[u8; 32], container: &[u8]) -> Vec<u8> {
+        let mut bytes = build.to_vec();
+        bytes.push(u8::from(wave32));
+        bytes.push(u8::from(diagnostics));
+        bytes.extend_from_slice(rules);
+        bytes.extend_from_slice(container);
+        bytes
+    }
+
+    fn legacy_output_input(signature: &[u8; 16], digest: u64, wave32: bool, diagnostics: bool, rules: &[u8; 32], container: &[u8]) -> Vec<u8> {
+        // Pin the exact current body domain and little-endian FORMAT=5.
+        let mut bytes = b"vodka out\0\x05\0\0\0".to_vec();
+        bytes.extend_from_slice(signature);
+        bytes.extend_from_slice(&digest.to_be_bytes());
+        bytes.push(u8::from(wave32));
+        bytes.push(u8::from(diagnostics));
+        bytes.extend_from_slice(rules);
+        bytes.extend_from_slice(container);
+        bytes
+    }
+
+    fn legacy_hash(id: &str, version: u32, input: &[u8]) -> blake3::Hash {
+        let mut stream = id.as_bytes().to_vec();
+        stream.push(0);
+        stream.extend_from_slice(&version.to_le_bytes());
+        stream.extend_from_slice(input);
+        blake3::hash(&stream)
+    }
+
+    #[test]
+    fn segmented_shader_keys_match_the_original_contiguous_stream() {
+        let build = std::array::from_fn(|i| (i * 7 + 3) as u8);
+        let signature = std::array::from_fn(|i| (i * 11 + 1) as u8);
+        let rules = std::array::from_fn(|i| (i * 17 + 5) as u8);
+        let digest = 0x0123_4567_89ab_cdef;
+        let variants = [
+            (Variant::Base, "shader.dxil"),
+            (Variant::Quad, "shader-quad-mask.dxil"),
+            (Variant::BaseUnpromoted, "shader-replace-base.dxil"),
+            (Variant::QuadUnpromoted, "shader-quad-mask-lean.dxil"),
+        ];
+        for size in [0, 1, 63, 64, 65, 1023, 1024, 1025, 4096, 65_537] {
+            let container: Vec<_> = (0..size).map(|i| (i * 13 + 7) as u8).collect();
+            for (variant, id) in variants {
+                assert_eq!(variant_id(variant), id);
+                for wave32 in [false, true] {
+                    for diagnostics in [false, true] {
+                        let source = legacy_source_input(&build, wave32, diagnostics, &rules, &container);
+                        let output = legacy_output_input(&signature, digest, wave32, diagnostics, &rules, &container);
+                        assert_eq!(
+                            cache_key(id, &build, wave32, diagnostics, &rules, &container).as_bytes(),
+                            legacy_hash(id, 2, &source).as_bytes(),
+                            "source size={size}, id={id}, wave32={wave32}, diagnostics={diagnostics}"
+                        );
+                        assert_eq!(
+                            output_key(id, &signature, digest, wave32, diagnostics, &rules, &container).as_bytes(),
+                            legacy_hash(id, 3, &output).as_bytes(),
+                            "output size={size}, id={id}, wave32={wave32}, diagnostics={diagnostics}"
+                        );
+                    }
+                }
+            }
+        }
+        // Recorded against the contiguous implementation before this change.
+        // The source stamp is fixed here; real source keys still incorporate
+        // any change to shader_cache.rs.
+        assert_eq!(
+            cache_key("shader.dxil", &build, true, false, &rules, b"container").to_hex(),
+            "6c6567f7751057748d1311bef25ac0ff98cb5567f965fd8be57b9fa039a9c25c"
+        );
+        assert_eq!(
+            output_key("shader.dxil", &signature, digest, true, false, &rules, b"container").to_hex(),
+            "fa0015dd9a88c7e4b2852bb0aa7fc3b297568c35609b9d810c790d6669f8b334"
+        );
+    }
+
+    #[test]
+    fn original_output_cache_entry_is_reusable_and_remains_key_bound() {
+        let f = Fixture::new("segmented-output");
+        let expected = shader();
+        let lookup = verified(&f, body_digest(&expected));
+        let old_input = legacy_output_input(&[5; 16], body_digest(&expected), true, false, &[7; 32], b"container");
+        let old = CacheKey::for_version("shader.dxil", 3, &old_input);
+        assert_eq!(old.as_bytes(), legacy_hash("shader.dxil", 3, &old_input).as_bytes());
+        assert_eq!(old, lookup.key);
+        let disk = &f.cache.disk.get().unwrap().cache;
+        let bytes = encode(&old, &expected);
+        disk.store(&old, &bytes).unwrap();
+        assert_eq!(f.cache.cached_dxil(|| lookup.clone()), Some(expected.dxil.clone()));
+        assert_eq!(std::fs::read(disk.path_for(&old)).unwrap(), bytes);
+
+        let wrong = output_key("shader.dxil", &[5; 16], body_digest(&expected), true, true, &[7; 32], b"container");
+        assert!(decode(&wrong, &bytes).is_none());
+        let mut damaged = bytes;
+        damaged[MAGIC.len() + 8] ^= 1;
+        disk.store(&old, &damaged).unwrap();
+        assert!(f.cache.cached_dxil(|| lookup.clone()).is_none());
+    }
+
+    // Count allocations only on the thread performing the hot key call.
+    // Other tests, fixtures, warm-up and assertions do not enter this counter.
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    thread_local! {
+        static KEY_ALLOCATIONS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
+    struct KeyCountingAllocator;
+    #[global_allocator]
+    static KEY_ALLOCATOR: KeyCountingAllocator = KeyCountingAllocator;
+
+    fn record_key_allocation(bytes: usize) {
+        let _ = KEY_ALLOCATIONS.try_with(|counter| {
+            if let Some((calls, total)) = counter.get() {
+                counter.set(Some((calls.saturating_add(1), total.saturating_add(bytes))));
+            }
+        });
+    }
+
+    // SAFETY: every allocation operation forwards its original pointer and
+    // layout to System; the const-initialized TLS counter does not allocate.
+    unsafe impl GlobalAlloc for KeyCountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record_key_allocation(layout.size());
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            record_key_allocation(layout.size());
+            unsafe { System.alloc_zeroed(layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            record_key_allocation(size);
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    fn measured_key(f: impl FnOnce() -> CacheKey) -> (CacheKey, (usize, usize)) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                KEY_ALLOCATIONS.set(None);
+            }
+        }
+        assert!(KEY_ALLOCATIONS.replace(Some((0, 0))).is_none());
+        let _reset = Reset;
+        let result = std::hint::black_box(f());
+        let allocation = KEY_ALLOCATIONS.replace(None).unwrap();
+        (result, allocation)
+    }
+
+    #[test]
+    fn shader_key_hot_path_needs_no_heap_concatenation() {
+        let container = vec![0x83; 1 << 20];
+        let build = [3; 32];
+        let signature = [5; 16];
+        let rules = [7; 32];
+        let digest = 0x0123_4567_89ab_cdef;
+        let source = || cache_key("shader.dxil", &build, true, false, &rules, std::hint::black_box(&container));
+        let output = || output_key("shader.dxil", &signature, digest, true, false, &rules, std::hint::black_box(&container));
+        // Warm hashing and the tracing zone with the same inputs.
+        let expected_source = source();
+        let expected_output = output();
+        let (actual_source, source_allocations) = measured_key(source);
+        let (actual_output, output_allocations) = measured_key(output);
+        // Verify the counter observes a real heap allocation in the old path.
+        let (legacy, legacy_allocations) = measured_key(|| CacheKey::for_version("shader.dxil", 2,
+            &legacy_source_input(&build, true, false, &rules, &container)));
+        assert_eq!(legacy, expected_source);
+        assert!(legacy_allocations.0 > 0 && legacy_allocations.1 >= container.len());
+        println!("1 MiB key input: source {source_allocations:?}, output {output_allocations:?}, legacy {legacy_allocations:?} (calls, requested bytes)");
+        assert_eq!(actual_source, expected_source);
+        assert_eq!(actual_output, expected_output);
+        assert_eq!((source_allocations, output_allocations), ((0, 0), (0, 0)));
+    }
 
     fn source_lookup(key: CacheKey) -> Lookup {
         Lookup {

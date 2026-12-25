@@ -99,6 +99,18 @@ impl Scratch {
         Ok(Self { bytes, len, slot, _local: std::marker::PhantomData })
     }
 
+    /// Hand the verified bytes to an owner charged for exactly their length.
+    /// Oversized pooled buffers and padded decodes stay with the worker.
+    pub(super) fn into_exact(mut self) -> Result<Vec<u8>, Self> {
+        if self.bytes.capacity() != self.len {
+            return Err(self);
+        }
+        let data = std::mem::take(&mut self.bytes);
+        debug_assert_eq!(data.len(), self.len);
+        self.len = 0;
+        Ok(data)
+    }
+
     pub(super) fn truncate(&mut self, len: usize) {
         self.len = self.len.min(len);
     }

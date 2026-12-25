@@ -249,7 +249,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             if crate::platform::WRAPPED {
                 "Missing shader-replace folder. Extract the complete Linux archive or select a shader folder."
             } else {
-                "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder."
+                "Missing shader-replace folder in the Rebirth installation. This offline launcher does not download shader files."
             },
         );
     };
@@ -289,7 +289,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             if crate::platform::WRAPPED {
                 "The shader-replace folder has no VODKA shader files. Restore shader-replace from the matching Linux archive."
             } else {
-                "The shader-replace folder has no VODKA shader files. Extract shader-replace again from the complete release archive."
+                "The Rebirth shader-replace folder has no recognized shader files. This offline check does not install or repair the pack."
             },
         );
     }
@@ -305,8 +305,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             title,
             Status::Warn,
             format!(
-                "Incomplete bundled shader pack ({missing} missing) in {}. This is the shader-replace folder next to the selected vodka.exe: \
-                 restore it from the matching VODKA release, or select the vodka.exe of the new release in Settings → Launcher → Folders → VODKA core. Missing files: {names}",
+                "Incomplete bundled shader pack ({missing} missing) in {}. No files were restored: this Rebirth check only reports the contents of the pack. Missing files: {names}.",
                 dir.display()
             ),
         );
@@ -521,7 +520,8 @@ mod tests {
         assert!(missing.iter().any(|name| name.starts_with(stem)));
         let listed = format!("Missing files: {}.", missing.join(", "));
         assert!(check.detail.contains(&listed), "{}", check.detail);
-        assert!(check.detail.contains("were not restored"), "{}", check.detail);
+        assert!(check.detail.contains("No files were restored"), "{}", check.detail);
+        assert!(!check.detail.contains("matching VODKA release"), "{}", check.detail);
     }
 
     #[test]

@@ -783,12 +783,15 @@ mod tests {
     use super::*;
     #[test]
     fn legacy_v1_fingerprint() {
+        // Incremental DXIL shedding changes the parent source identity.
+        // Regeneration of opt-in inline entries is intentional; keep hashing
+        // the actual source, including LF/CRLF distinctions.
         assert_eq!(
             legacy_pass().to_hex().as_str(),
             if include_str!("../pipeline.rs").contains("\r\n") {
-                "132debd2d2b73f6eed995268295d82ad271b02f9d297ac87bd41eb5322460754"
+                "2a46f0625122fded9ff780d83bd32afea8140b590f343adc5266e402424d8243"
             } else {
-                "2ebcfeb20d3a289478bd2821699bcedeba3cfb8d6bbb940eb7219c3ad381c42b"
+                "9e89e1462957d3938527d5be1b51aa14e41b237926f8c7d77646e4aedfe9ffbc"
             }
         );
     }

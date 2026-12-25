@@ -4,7 +4,7 @@
 //! behind the newest), the poll thread's interval and its host calls, the
 //! title's rumble calls, and the time from a change of pad state, as the
 //! poll thread reads it, to the title's first read of it and to the
-//! presents after.
+//! presents after. Collect only while this module's DEBUG reports are enabled.
 //!
 //! The title reads each pad device's
 //! current reading once per input update and walks no pad history, so a
@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{DEVICES, PADS, PadState, now};
 
@@ -194,7 +194,24 @@ static STATS: LazyLock<Mutex<Stats>> = LazyLock::new(Mutex::default);
 /// When the poll thread last finished reading the host, by `now`.
 static POLLED: AtomicU64 = AtomicU64::new(0);
 
+/// Match both report events' target, level and message field. Use the
+/// tracing callsite's interest rather than the build feature or an env var:
+/// diagnostics builds can filter this target out, and a plain release's
+/// logger caps it at INFO. Do not cache the result before logging starts.
+#[inline]
+pub(super) fn enabled() -> bool {
+    tracing::event_enabled!(tracing::Level::DEBUG, message)
+}
+
+/// Start a diagnostic-only wall clock lazily, before the call being timed.
+#[inline]
+pub(super) fn timer() -> Option<Instant> {
+    enabled().then(Instant::now)
+}
+
 fn stats() -> MutexGuard<'static, Stats> {
+    #[cfg(test)]
+    tests::LOCKS.set(tests::LOCKS.get() + 1);
     STATS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -204,12 +221,14 @@ fn frame() -> u64 {
 
 /// A reading call of the title's on `device` (`None`: none named).
 pub(super) fn call(call: Call, device: Option<usize>) {
+    if !enabled() { return; }
     let frame = frame();
     stats().calls[device.unwrap_or(DEVICES).min(DEVICES)].count(call, frame);
 }
 
 /// What a reading call answered instead of a reading.
 pub(super) fn failed(device: Option<usize>, too_old: bool) {
+    if !enabled() { return; }
     let mut s = stats();
     let c = &mut s.calls[device.unwrap_or(DEVICES).min(DEVICES)];
     if too_old {
@@ -220,12 +239,14 @@ pub(super) fn failed(device: Option<usize>, too_old: bool) {
 }
 
 pub(super) fn timestamp() {
+    if !enabled() { return; }
     stats().timestamps += 1;
 }
 
 /// A gamepad reading handed out: its device, sequence and timestamp, the
 /// device's newest sequence, and whether it was the current reading.
 pub(super) fn pad_reading(device: usize, sequence: u64, timestamp: u64, newest: u64, current: bool) {
+    if !enabled() { return; }
     let at = now();
     let frame = frame();
     let me = std::thread::current().id();
@@ -251,6 +272,7 @@ pub(super) fn pad_reading(device: usize, sequence: u64, timestamp: u64, newest: 
 
 /// The poll thread begins a poll.
 pub(super) fn poll_begins() {
+    if !enabled() { return; }
     let at = now();
     let mut s = stats();
     if s.last_poll_start != 0 {
@@ -263,6 +285,7 @@ pub(super) fn poll_begins() {
 /// The poll thread waited `wait` for the host lock and the keyboard's query
 /// took `keys`.
 pub(super) fn poll_host(wait: Duration, keys: Duration) {
+    if !enabled() { return; }
     let mut s = stats();
     s.poll_wait.add_duration(wait);
     s.keys.add_duration(keys);
@@ -270,11 +293,13 @@ pub(super) fn poll_host(wait: Duration, keys: Duration) {
 
 /// The poll thread has read the host and recorded what changed.
 pub(super) fn polled() {
+    if !enabled() { return; }
     POLLED.store(now(), Ordering::Relaxed);
 }
 
 /// One XInputGetState: how long, and whether the slot had a pad.
 pub(super) fn get_state(took: Duration, connected: bool) {
+    if !enabled() { return; }
     let mut s = stats();
     if connected {
         s.get_state.add_duration(took);
@@ -285,11 +310,13 @@ pub(super) fn get_state(took: Duration, connected: bool) {
 
 /// One XInputSetState.
 pub(super) fn set_state(took: Duration) {
+    if !enabled() { return; }
     stats().set_state.add_duration(took);
 }
 
 /// The title's rumble call took `wait` (it leaves the levels for the rumble thread).
 pub(super) fn rumble(wait: Duration) {
+    if !enabled() { return; }
     let mut s = stats();
     s.rumbles += 1;
     s.rumble_wait.add_duration(wait);
@@ -312,6 +339,7 @@ fn same(a: &PadState, b: &PadState) -> bool {
 /// The poll thread read the host's pads: a slot's state that changed and
 /// is active is matched against the other slots' recent ones (`trails`).
 pub(super) fn host_pads(pads: &[Option<PadState>; PADS], at: u64) {
+    if !enabled() { return; }
     let mut s = stats();
     let s = &mut *s;
     for (slot, pad) in pads.iter().enumerate() {
@@ -342,7 +370,7 @@ pub(super) fn host_pads(pads: &[Option<PadState>; PADS], at: u64) {
 
 /// The poll thread made a gamepad reading: the pad's state changed.
 pub(super) fn changed(device: usize, sequence: u64, at: u64) {
-    if device >= PAD_DEVICES {
+    if device >= PAD_DEVICES || !enabled() {
         return;
     }
     let frame = frame();
@@ -367,6 +395,7 @@ pub(super) fn changed(device: usize, sequence: u64, at: u64) {
 
 /// After each present (`larp_gpu::queue::on_present`).
 pub(super) fn presented() {
+    if !enabled() { return; }
     let at = now();
     let frame = frame();
     let mut s = stats();
@@ -393,6 +422,7 @@ pub(super) fn presented() {
 
 /// The report's line (`larp_gpu::on_every_report`).
 pub(super) fn report() {
+    if !enabled() { return; }
     let packets: Vec<u64> =
         super::HOST_PACKETS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
     let steps: Vec<u64> =
@@ -494,4 +524,178 @@ pub(super) fn report() {
         s.pickup_to_first.ms(),
         s.pickup_to_second.ms(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::Arc;
+
+    thread_local! {
+        pub(super) static LOCKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    // The production logger filters DEBUG by target, independently of the
+    // feature flag. Exercise the actual tracing gates, including a second
+    // subscriber after the first, without installing a process-wide logger.
+    #[derive(Clone, Default)]
+    struct Log {
+        stats: bool,
+        edges: bool,
+        lines: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl tracing::Subscriber for Log {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            if !meta.is_event() || meta.fields().field("message").is_none() || *meta.level() != tracing::Level::DEBUG {
+                return false;
+            }
+            match meta.target() {
+                "larp_hle::modules::gameinput::stats" => self.stats,
+                "larp_hle::modules::gameinput" => self.edges,
+                _ => false,
+            }
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id { tracing::span::Id::from_u64(1) }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = String::new();
+            event.record(&mut |_: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                line.push_str(&format!("{value:?}"));
+            });
+            self.lines.lock().unwrap().push(line);
+        }
+    }
+
+    // Input statistics are process-wide. Other input tests must not affect
+    // the exact counts on either side of this test's filter changes.
+    fn alone() -> bool {
+        const CHILD: &str = "LARP_TEST_INPUT_STATS_FILTER";
+        if std::env::var_os(CHILD).is_some() { return true; }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        false
+    }
+
+    fn sample_all() {
+        use super::super::PAD;
+        call(Call::Current, Some(PAD));
+        call(Call::Next, Some(PAD));
+        failed(None, false);
+        failed(Some(PAD), true);
+        timestamp();
+        poll_begins();
+        poll_begins();
+        let duration = Duration::from_micros(1234);
+        poll_host(duration, duration);
+        get_state(duration, true);
+        get_state(duration, false);
+        set_state(duration);
+        rumble(duration);
+        let mut pads = [None; PADS];
+        pads[0] = Some(PadState { buttons: 1, ..Default::default() });
+        host_pads(&pads, 100);
+        pads[1] = pads[0];
+        host_pads(&pads, 200);
+        changed(PAD, 1, 200);
+        polled();
+        pad_reading(PAD, 1, 200, 2, true);
+        presented();
+        presented();
+    }
+
+    #[test]
+    fn hidden_statistics_skip_all_locks_but_debug_still_reports_real_samples() {
+        if !alone() { return; }
+        let off = Log::default();
+        let debug = Log { stats: true, ..Log::default() };
+        tracing::subscriber::with_default(off.clone(), || {
+            assert!(timer().is_none());
+            // Count work, not elapsed time: 1,000 synthetic batches must not
+            // enter the statistics mutex once when the report is hidden.
+            for _ in 0..1_000 {
+                sample_all();
+                report();
+            }
+            assert_eq!(LOCKS.get(), 0, "invisible input telemetry acquired stats mutexes");
+            assert!(off.lines.lock().unwrap().is_empty());
+            assert_eq!(POLLED.load(Ordering::Relaxed), 0);
+        });
+        tracing::subscriber::with_default(debug.clone(), || {
+            assert!(timer().is_some());
+            sample_all();
+            assert_eq!(LOCKS.get(), 18);
+            {
+                let s = STATS.lock().unwrap();
+                assert_eq!(s.calls[0].total, [1, 1, 0, 0]);
+                assert_eq!(s.calls[0].too_old, 1);
+                assert_eq!(s.calls[DEVICES].not_found, 1);
+                assert_eq!((s.get_state.count, s.get_state.worst), (1, 1234));
+                assert_eq!(s.get_state_empty.count, 1);
+                assert_eq!(s.rumbles, 1);
+                assert_eq!((s.behind.count, s.behind.worst), (1, 1));
+                assert_eq!((s.trails[1][0].count, s.trails[1][0].worst), (1, 100));
+                assert_eq!(s.to_pickup.count, 1);
+                assert_eq!(s.pickup_to_second.count, 1);
+                assert!(s.followed.is_empty());
+            }
+            report();
+            assert_eq!(LOCKS.get(), 19);
+            let lines = debug.lines.lock().unwrap();
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines[0].contains("host pads since the last line"));
+            assert!(lines[1].contains("input over") && lines[1].contains("reference too old 1"));
+            assert!(lines[1].contains("1.2/1.2") && lines[1].contains("host slot 1 after host slot 0"), "{lines:?}");
+        });
+        tracing::subscriber::with_default(off, || {
+            assert!(timer().is_none());
+            sample_all();
+            report();
+            assert_eq!(LOCKS.get(), 19);
+        });
+    }
+
+    #[test]
+    fn packet_reports_and_edge_logging_follow_their_own_targets() {
+        if !alone() { return; }
+        use super::super::{HOST_PACKETS, HOST_PACKET_STEPS, Packets};
+        let counts = || (HOST_PACKETS[0].load(Ordering::Relaxed), HOST_PACKET_STEPS[0].load(Ordering::Relaxed));
+        let mut packets = Packets::default();
+        tracing::subscriber::with_default(Log::default(), || {
+            packets.read(0, 1, 1);
+            assert_eq!(counts(), (0, 0), "disabled packet report counted a packet");
+            assert_eq!(packets.packet[0], None);
+        });
+        let edge = Log { edges: true, ..Log::default() };
+        tracing::subscriber::with_default(edge.clone(), || {
+            packets.read(0, 10, 1);
+            packets.read(0, 12, 0);
+            packets.gone(0);
+            assert_eq!(counts(), (0, 0));
+            let lines = edge.lines.lock().unwrap();
+            assert_eq!(lines.len(), 2);
+            assert!(lines[1].contains("packet number up 2"), "{lines:?}");
+        });
+        let stats = Log { stats: true, ..Log::default() };
+        tracing::subscriber::with_default(stats.clone(), || {
+            packets.read(0, 20, 1);
+            packets.read(0, 23, 0);
+            assert_eq!(counts(), (2, 3));
+            assert!(stats.lines.lock().unwrap().is_empty());
+            report();
+            assert_eq!(counts(), (0, 0));
+            let lines = stats.lines.lock().unwrap();
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines[0].contains("[2, 0") && lines[0].contains("[3, 0"), "{lines:?}");
+        });
+    }
 }

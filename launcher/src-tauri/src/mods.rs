@@ -297,7 +297,12 @@ fn resolve_extra(config: &Config, inherited: Option<PathBuf>) -> Result<Option<P
 }
 
 pub fn extra_dir(config: &Config) -> Result<Option<PathBuf>> {
-    resolve_extra(config, env::var_os("LARP_MODS_DIR").map(PathBuf::from))
+    let path = &config.paths.mods_dir;
+    if path.as_os_str().is_empty() { return Ok(None); }
+    let expected = crate::rebirth::root()?.join("install/mods");
+    ensure!(path == &expected, "External mod directories are disabled in Rebirth");
+    crate::rebirth::check(path)?;
+    resolve_extra(config, None)
 }
 
 fn loaded_name(name: &str) -> (&str, bool) {
@@ -870,12 +875,12 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
-            let root = temp.path().join("runner");
-            let mut config = Config::default();
+            let root = temp.path().join("install");
+            let mut config = Config::initial(temp.path());
             config.paths.larp_exe = root.join("vodka.exe");
-            config.paths.mods_dir = temp.path().join("user mods");
+            config.paths.mods_dir.clear();
             config.paths.game_dir = temp.path().join("game");
-            for dir in [&root, &config.paths.mods_dir, &config.paths.game_dir] {
+            for dir in [&root, &config.paths.game_dir] {
                 fs::create_dir(dir).unwrap();
             }
             fs::write(&config.paths.larp_exe, []).unwrap();
@@ -908,7 +913,7 @@ mod tests {
             fs::create_dir(f.root.join(folder))?;
         }
         let default_file = f.root.join("mods/test.dll");
-        let extra_file = f.config.paths.mods_dir.join("test.dll");
+        let extra_file = f.root.join("mods/second.dll");
         fs::write(&default_file, b"default")?;
         fs::write(&extra_file, b"extra")?;
         fs::write(f.root.join("plugins/game.asi"), b"plugin")?;
@@ -961,7 +966,7 @@ mod tests {
         use profiles::{Action, edit, summary};
         let f = Fixture::new();
         let base = f._temp.path();
-        let path = f.config.paths.mods_dir.join("one.dll");
+        let path = open_target(&f.config, "default")?.join("one.dll");
         fs::write(&path, b"live")?;
         let mut config = edit(base, f.config, Action::Create("Custom".into()))?;
         for (active, next) in [("Custom", "Default"), ("Default", "Custom")] {
@@ -995,7 +1000,7 @@ mod tests {
         use profiles::{Action, edit};
         let f = Fixture::new();
         let base = f._temp.path();
-        let path = f.config.paths.mods_dir.join("a.dll");
+        let path = open_target(&f.config, "default")?.join("a.dll");
         fs::write(&path, b"live")?;
         let config = edit(base, f.config, Action::Create("Free".into()))?;
         set_enabled(&config, &path.with_extension("dll.disabled"), true)?;
@@ -1029,7 +1034,8 @@ mod tests {
     fn search_order_shadows_only_active_files_and_routes_asi_to_local_host() -> Result<()> {
         let f = Fixture::new();
         let c = &f.config;
-        let extra = open_target(c, "extra")?;
+        let extra = f._temp.path().join("external-mods");
+        fs::create_dir(&extra)?;
         let default = open_target(c, "default")?;
         for file in [
             "first.ASI",
@@ -1042,22 +1048,29 @@ mod tests {
         for file in ["FIRST.asi", "other.dll", "vicehook.DLL", "second.asi"] {
             fs::write(default.join(file), [])?;
         }
-        let state = list(c);
-        assert!(state.warnings.is_empty(), "{:?}", state.warnings);
-        assert_eq!(state.folders[0].path, extra);
-        assert_eq!(state.folders[1].path, default);
-        assert_eq!(state.mods.len(), 7);
-        let get = |name| state.mods.iter().find(|m| m.name == name).unwrap();
+        let mut warnings = Vec::new();
+        let folders = native_folders(c, Ok(Some(extra.clone())), &mut warnings);
+        let mods = native_mods(&folders, &mut warnings);
+        assert!(warnings.is_empty(), "{:?}", warnings);
+        assert_eq!(folders[0].path, extra);
+        assert_eq!(folders[1].path, default);
+        assert_eq!(mods.len(), 7);
+        let get = |name| mods.iter().find(|m| m.name == name).unwrap();
         assert!(get("first.ASI").via_vice_hook);
         assert!(get("FIRST.asi").shadowed);
         assert!(get("vicehook.DLL").shadowed);
         assert!(!get("second.asi").via_vice_hook);
         assert!(
-            !state
-                .mods
+            !mods
                 .iter()
                 .any(|m| m.name == "other.dll" && m.shadowed)
         );
+        let mut forbidden = c.clone();
+        forbidden.paths.mods_dir = extra.clone();
+        let state = list(&forbidden);
+        assert!(open_target(&forbidden, "extra").is_err());
+        assert!(state.folders.iter().all(|f| f.path != extra));
+        assert!(!state.warnings.is_empty());
         let json = serde_json::to_value(state)?;
         assert!(json["noMods"].is_boolean() && json["folders"][0]["fromEnv"].is_boolean());
         assert!(json["mods"][0]["viaViceHook"].is_boolean());
@@ -1067,6 +1080,8 @@ mod tests {
     #[test]
     fn environment_fallback_selection_precedence_and_default_deduplication() -> Result<()> {
         let mut f = Fixture::new();
+        f.config.paths.mods_dir = f._temp.path().join("user-mods");
+        fs::create_dir(&f.config.paths.mods_dir)?;
         let c = &mut f.config;
         let default = open_target(c, "default")?;
         assert_eq!(
@@ -1085,11 +1100,14 @@ mod tests {
     #[test]
     fn extra_folder_revalidated_on_launch_and_toggle() -> Result<()> {
         let mut f = Fixture::new();
+        f.config.paths.mods_dir = f._temp.path().join("user-mods");
+        fs::create_dir(&f.config.paths.mods_dir)?;
         let c = &mut f.config;
         let extra = c.paths.mods_dir.clone();
         let file = extra.join("user.dll");
         fs::write(&file, b"keep")?;
-        assert_eq!(extra_dir(c)?, Some(extra.clone()));
+        assert_eq!(validate_extra_dir(c, &extra)?, extra);
+        assert!(extra_dir(c).is_err(), "a dedicated external folder is still forbidden");
         for marker in [
             "another.exe",
             "SDL3.dll",
@@ -1137,7 +1155,8 @@ mod tests {
         let f = Fixture::new();
         let c = &f.config;
         let default = f.root.join("mods");
-        assert!(!list(c).folders[1].exists && !default.exists());
+        assert_eq!(list(c).folders.len(), 1);
+        assert!(!list(c).folders[0].exists && !default.exists());
         assert_eq!(open_target(c, "default")?, default);
         let live = default.join("Example.ASI");
         let parked = default.join("Example.ASI.disabled");
@@ -1279,10 +1298,11 @@ mod tests {
         let f = Fixture::new();
         f.install_vise();
         let c = &f.config;
-        let parked = c.paths.mods_dir.join("local.dll.OFF");
+        let dir = open_target(c, "default")?;
+        let parked = dir.join("local.dll.OFF");
         fs::write(&parked, b"local")?;
         let live = set_enabled(c, &parked, true)?;
-        assert_eq!(live, c.paths.mods_dir.join("local.dll"));
+        assert_eq!(live, dir.join("local.dll"));
         assert_eq!(fs::read(live)?, b"local");
         let scripts = open_target(c, "scripts")?;
         fs::write(scripts.join("startup.luau.disabled"), b"script")?;
@@ -1338,8 +1358,10 @@ mod tests {
         symlink(outside, f.root.join("mods"))?;
         assert!(open_target(c, "default").is_err());
         assert!(set_enabled(c, &f.root.join("mods/foreign.asi"), false).is_err());
-        symlink(&file, c.paths.mods_dir.join("alias.asi"))?;
-        assert!(extra_dir(c).is_err());
+        let extra = f._temp.path().join("extra");
+        fs::create_dir(&extra)?;
+        symlink(&file, extra.join("alias.asi"))?;
+        assert!(validate_extra_dir(c, &extra).is_err());
         let plugins = open_target(c, "plugins")?;
         symlink(outside, plugins.join(".disabled"))?;
         assert!(set_vise_item_enabled(c, "plugin", "foreign.asi", true).is_err());

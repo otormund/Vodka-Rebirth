@@ -42,6 +42,7 @@ fn open_with(mut open: impl FnMut(bool) -> io::Result<File>) -> io::Result<File>
 
 fn acquire(path: &Path) -> Result<Held> {
     let file = open_with(|write| {
+        crate::rebirth::check(path)?;
         let mut options = OpenOptions::new();
         platform::configure(&mut options);
         options

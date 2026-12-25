@@ -67,7 +67,6 @@ import {
   app,
   applyTokenColorChange,
   changeLanguage,
-  checkForUpdates,
   drawPaletteDrawer,
   drawUpdateUi,
   getTopbarSubtitle,
@@ -88,7 +87,6 @@ import {
 } from './shell'
 import { editProfile, profileEditBlocked, showProfileEditor } from './profiles'
 import { state } from './state'
-import { createRuntimeAuto } from './runtime-auto'
 import {
   type Bootstrap,
   type Hardware,
@@ -644,21 +642,15 @@ async function main(): Promise<void> {
   deliverStartupStatus(state.boot.startupStatus)
 
   void refreshReady()
-  const settings = refreshSettings()
+  void refreshSettings()
   void refreshBindings()
-  const runtimes = state.config.paths.larpExe ? refreshRuntimes(false) : undefined
+  if (state.config.paths.larpExe) void refreshRuntimes(false)
   drawUpdateUi()
-  if (state.boot.platform?.updateMode !== 'manual') window.setTimeout(() => {
-    void checkForUpdates(false)
-  }, 1200)
 
   // Keep the Play checklist visible while recommendations load in the background.
-  void refreshSetup()
+  // Legacy PC setup changed global driver profiles; no automatic probe in Rebirth.
 
-  const hardware = detectHardware().catch(error => setNotice(error, true))
-  // runtime_status includes the build comparison. Publish the choice before
-  // auto-install can target the old installation (including on a Play request).
-  state.runtimeAuto?.start(Promise.all([settings, runtimes, hardware]))
+  void detectHardware().catch(error => setNotice(error, true))
 }
 
 async function detectHardware(): Promise<void> {
@@ -679,7 +671,6 @@ async function detectHardware(): Promise<void> {
   }
 }
 
-state.runtimeAuto = createRuntimeAuto()
 void main().catch(error => {
   if (el('notice')) setNotice(error, true)
   else {

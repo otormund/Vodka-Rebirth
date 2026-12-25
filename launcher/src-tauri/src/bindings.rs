@@ -233,6 +233,8 @@ pub fn use_configured(bindings: &Path) -> bool {
 }
 
 pub fn resolve_path(bindings: &Path, game_dir: &Path, data_dir: &Path, base: &Path) -> PathBuf {
+    // Rebirth owns this file even before it exists; a game-folder bindings.ini is never selected.
+    if crate::rebirth::root().is_ok_and(|base| data_dir == base.join("data")) { return data_dir.join(FILE); }
     if use_configured(bindings) {
         return bindings.to_owned();
     }

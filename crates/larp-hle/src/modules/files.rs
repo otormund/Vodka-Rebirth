@@ -37,6 +37,14 @@ macro_rules! host {
 }
 pub(crate) use host;
 
+mod playtest;
+pub use playtest::enable_playtest_write_guard;
+
+/// True only after the isolated playtest's validated runtime has installed its write policy.
+pub(crate) fn playtest_guard_active() -> bool {
+    playtest::active()
+}
+
 /// Mounted drives: upper-case letter and host root (UTF-16, no trailing
 /// separator except at a drive root, no NUL).
 static DRIVES: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(Vec::new());
@@ -271,6 +279,10 @@ pub extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    if playtest::mutating_create(access,disposition,flags) && playtest::deny_w(path) {
+        playtest::reject_win32();
+        return windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    }
     let p = wide(path);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
@@ -292,6 +304,10 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    if playtest::mutating_create(access,disposition,flags) && playtest::deny_a(path) {
+        playtest::reject_win32();
+        return windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    }
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -326,6 +342,10 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
+    if playtest::active() && playtest::mutating_create(access,disposition,playtest::create2_flags(params)) && playtest::deny_w(path) {
+        playtest::reject_win32();
+        return windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    }
     let p = wide(path);
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
@@ -337,6 +357,10 @@ pub extern "system" fn CreateFile2(
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
+    if playtest::deny_a(path) {
+        playtest::reject_win32();
+        return 0;
+    }
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.as_ptr())
@@ -348,16 +372,28 @@ pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
 }
 
 pub extern "system" fn DeleteFileW(path: *const u16) -> i32 {
+    if playtest::deny_w(path) {
+        playtest::reject_win32();
+        return 0;
+    }
     let p = wide(path);
     host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.ptr())
 }
 
 pub extern "system" fn RemoveDirectoryW(path: *const u16) -> i32 {
+    if playtest::deny_w(path) {
+        playtest::reject_win32();
+        return 0;
+    }
     let p = wide(path);
     host!("kernel32.dll", "RemoveDirectoryW": extern "system" fn(*const u16) -> i32)(p.ptr())
 }
 
 pub extern "system" fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32 {
+    if playtest::deny_w(path) {
+        playtest::reject_win32();
+        return 0;
+    }
     let p = wide(path);
     host!("kernel32.dll", "SetFileAttributesW": extern "system" fn(*const u16, u32) -> i32)(
         p.ptr(),
@@ -381,6 +417,10 @@ pub extern "system" fn GetFileAttributesA(path: *const c_char) -> u32 {
 }
 
 pub extern "system" fn CreateDirectoryW(path: *const u16, security: *const c_void) -> i32 {
+    if playtest::deny_w(path) {
+        playtest::reject_win32();
+        return 0;
+    }
     let p = wide(path);
     host!("kernel32.dll", "CreateDirectoryW": extern "system" fn(*const u16, *const c_void) -> i32)(
         p.ptr(),
@@ -475,6 +515,10 @@ pub extern "system" fn FindFirstFileExW(
 }
 
 pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
+    if playtest::active() && (flags & 4 != 0 || playtest::deny_w(from) || playtest::deny_w(to)) {
+        playtest::reject_win32();
+        return 0;
+    }
     let (from, to) = (wide(from), wide(to));
     host!("kernel32.dll", "MoveFileExW": extern "system" fn(*const u16, *const u16, u32) -> i32)(
         from.ptr(),
@@ -484,6 +528,10 @@ pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32)
 }
 
 pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
+    if playtest::deny_a(path) {
+        playtest::reject_win32();
+        return 0;
+    }
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "SetCurrentDirectoryW": extern "system" fn(*const u16) -> i32)(
@@ -501,11 +549,20 @@ pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
 // The C runtime (ucrtbase, which the title's CRT imports bind to).
 
 pub extern "C" fn _wfopen(path: *const u16, mode: *const u16) -> File {
+    if playtest::active() && playtest::mut_mode_w(mode) && playtest::deny_w(path) {
+        playtest::reject_crt();
+        return std::ptr::null_mut();
+    }
     let p = wide(path);
     host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(p.ptr(), mode)
 }
 
 pub extern "C" fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) -> i32 {
+    if playtest::active() && playtest::mut_mode_w(mode) && playtest::deny_w(path) {
+        playtest::null_out(out);
+        playtest::reject_crt();
+        return 13;
+    }
     let p = wide(path);
     host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
         out,
@@ -515,6 +572,10 @@ pub extern "C" fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) 
 }
 
 pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> File {
+    if playtest::active() && playtest::mut_mode_w(mode) && playtest::deny_w(path) {
+        playtest::reject_crt();
+        return std::ptr::null_mut();
+    }
     let p = wide(path);
     host!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File)(
         p.ptr(),
@@ -640,6 +701,10 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
+    if playtest::active() && playtest::mut_mode_a(mode) && playtest::deny_a(path) {
+        playtest::reject_crt();
+        return std::ptr::null_mut();
+    }
     match narrow(path) {
         Some(p) => host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(
             p.as_ptr(),
@@ -654,6 +719,11 @@ pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
 }
 
 pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_char) -> i32 {
+    if playtest::active() && playtest::mut_mode_a(mode) && playtest::deny_a(path) {
+        playtest::null_out(out);
+        playtest::reject_crt();
+        return 13;
+    }
     match narrow(path) {
         Some(p) => {
             host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
@@ -673,6 +743,10 @@ pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_ch
 /// `_open(path, flags[, mode])` is variadic; on x64 the optional integer
 /// travels in the same register either way, so it is passed on as is.
 pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
+    if playtest::mut_open(flags) && playtest::deny_a(path) {
+        playtest::reject_crt();
+        return -1;
+    }
     match narrow(path) {
         Some(p) => host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
             p.as_ptr(),
@@ -687,6 +761,10 @@ pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
 
 /// See [`_open`]; used by libHttpClient.
 pub extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
+    if playtest::mut_open(flags) && playtest::deny_w(path) {
+        playtest::reject_crt();
+        return -1;
+    }
     let p = wide(path);
     host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
         p.ptr(),
@@ -717,6 +795,10 @@ pub extern "C" fn _stat64i32(path: *const c_char, stat: *mut c_void) -> i32 {
 }
 
 pub extern "C" fn remove(path: *const c_char) -> i32 {
+    if playtest::deny_a(path) {
+        playtest::reject_crt();
+        return -1;
+    }
     match narrow(path) {
         Some(p) => host!("ucrtbase.dll", "_wremove": extern "C" fn(*const u16) -> i32)(p.as_ptr()),
         None => host!("ucrtbase.dll", "remove": extern "C" fn(*const c_char) -> i32)(path),
@@ -724,11 +806,19 @@ pub extern "C" fn remove(path: *const c_char) -> i32 {
 }
 
 pub extern "C" fn _wchmod(path: *const u16, mode: i32) -> i32 {
+    if playtest::deny_w(path) {
+        playtest::reject_crt();
+        return -1;
+    }
     let p = wide(path);
     host!("ucrtbase.dll", "_wchmod": extern "C" fn(*const u16, i32) -> i32)(p.ptr(), mode)
 }
 
 pub extern "C" fn _wutime64(path: *const u16, times: *mut c_void) -> i32 {
+    if playtest::deny_w(path) {
+        playtest::reject_crt();
+        return -1;
+    }
     let p = wide(path);
     host!("ucrtbase.dll", "_wutime64": extern "C" fn(*const u16, *mut c_void) -> i32)(
         p.ptr(),
@@ -743,6 +833,10 @@ const FIOPEN_WIDE: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z";
 
 /// `_Fiopen(const wchar_t* path, ios_base::openmode, int protection)`.
 extern "C" fn fiopen_wide(path: *const u16, mode: i32, protection: i32) -> File {
+    if playtest::mut_fiopen(mode) && playtest::deny_w(path) {
+        playtest::reject_crt();
+        return std::ptr::null_mut();
+    }
     let p = wide(path);
     host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
         p.ptr(),
@@ -753,6 +847,10 @@ extern "C" fn fiopen_wide(path: *const u16, mode: i32, protection: i32) -> File 
 
 /// `_Fiopen(const char* path, ios_base::openmode, int protection)`.
 extern "C" fn fiopen(path: *const c_char, mode: i32, protection: i32) -> File {
+    if playtest::mut_fiopen(mode) && playtest::deny_a(path) {
+        playtest::reject_crt();
+        return std::ptr::null_mut();
+    }
     match narrow(path) {
         Some(p) => {
             host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
@@ -898,3 +996,6 @@ mod tests {
         check_path(r"D:\", &[], &format!(r"\dir/{name}"), &format!(r"\\?\D:\dir\{name}"));
     }
 }
+
+#[cfg(test)]
+include!("files/playtest_tests.rs");

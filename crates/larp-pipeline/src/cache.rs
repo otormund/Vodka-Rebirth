@@ -16,11 +16,20 @@ impl CacheKey {
 
     /// The same key for callers that consume their conversion in memory.
     pub fn for_version(id: &str, version: u32, input: &[u8]) -> Self {
+        Self::for_version_parts(id, version, &[input])
+    }
+
+    /// Hash borrowed parts as one contiguous input without allocating a join.
+    /// Part boundaries are not encoded: the result is identical to
+    /// `for_version(id, version, &parts.concat())`.
+    pub fn for_version_parts(id: &str, version: u32, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(id.as_bytes());
         h.update(&[0]);
         h.update(&version.to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -184,6 +193,37 @@ mod tests {
             }
         }
         found
+    }
+
+    #[test]
+    fn segmented_inputs_are_one_unframed_byte_stream() {
+        let id = "converter.é";
+        let version = 0x0102_0304;
+        let data: Vec<_> = (0..4129).map(|i| (i * 19) as u8).collect();
+        for parts in [
+            vec![],
+            vec![&b""[..], &b""[..]],
+            vec![&data[..]],
+            vec![&data[..1], &data[1..]],
+            vec![&data[..63], &b""[..], &data[63..1024], &data[1024..]],
+        ] {
+            let mut stream = id.as_bytes().to_vec();
+            stream.extend_from_slice(b"\0\x04\x03\x02\x01");
+            for part in &parts {
+                stream.extend_from_slice(part);
+            }
+            let expected = blake3::hash(&stream);
+            assert_eq!(CacheKey::for_version_parts(id, version, &parts).as_bytes(), expected.as_bytes());
+            assert_eq!(CacheKey::for_version(id, version, &parts.concat()).as_bytes(), expected.as_bytes());
+        }
+        assert_eq!(
+            CacheKey::for_version_parts(id, version, &[&b"a"[..], &b"bc"[..]]),
+            CacheKey::for_version_parts(id, version, &[&b"ab"[..], &b"c"[..]]),
+        );
+        assert_ne!(
+            CacheKey::for_version_parts(id, version, &[&b"a"[..], &b"bc"[..]]),
+            CacheKey::for_version_parts(id, version, &[&b"bc"[..], &b"a"[..]]),
+        );
     }
 
     #[test]

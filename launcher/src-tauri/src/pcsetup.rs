@@ -326,6 +326,11 @@ fn restore_promoted_sidecars_checked(
 }
 
 fn restore_promoted_sidecars(config: &Config, dir: &Path) -> SidecarRepair {
+    let Ok(base) = crate::rebirth::root() else { return SidecarRepair::Nothing; };
+    if dir != base.join("install/shader-replace") || crate::rebirth::check(dir).is_err() ||
+        !crate::rebirth::runner(&base).is_ok_and(|p|p.as_deref()==Some(config.paths.larp_exe.as_path())) {
+        return SidecarRepair::Nothing;
+    }
     restore_promoted_sidecars_checked(dir, PROMOTED_SIDECARS, SHADER_PACK_SHA256, || SelectedRuntime::selected(config))
 }
 
@@ -758,15 +763,16 @@ mod tests {
     }
 
     #[test]
-    fn setup_runner_allows_a_renamed_runner_beside_the_title() {
+    fn setup_runner_refuses_a_renamed_runner_beside_the_title() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join(crate::config::GAME_EXE), b"fixture").unwrap();
         let runner = temp.path().join("portable.EXE");
         fs::write(&runner, b"fixture").unwrap();
         let exe = runner.as_path();
-        assert_eq!(setup_runner(exe).unwrap(), exe);
-        assert!(matches!(setup_fix("nvprofile", exe), Ok(SetupFix::NvProfile(p)) if p == exe));
-        assert!(matches!(setup_fix("gpupref", exe), Ok(SetupFix::GpuPref(p)) if p == exe));
+        assert!(setup_runner(exe).is_err());
+        assert!(setup_fix("nvprofile", exe).is_err());
+        assert!(setup_fix("gpupref", exe).is_err());
+        assert_eq!(fs::read(exe).unwrap(), b"fixture");
     }
 
     #[test]
@@ -1113,7 +1119,7 @@ mod shared_tests {
         assert_eq!(check.status, Status::Warn);
         assert!(check.fix.is_none());
         assert!(
-            check.detail.contains("were not restored") && check.detail.contains("without a readable build ID"),
+            check.detail.contains("No files were restored") && check.detail.contains("Rebirth"),
             "{}",
             check.detail
         );
@@ -1145,7 +1151,8 @@ mod shared_tests {
         assert_eq!(offer.selected, selected);
         assert_eq!(offer.selected_build, OLD_RUNTIME);
         assert_eq!(offer.launcher_build, CURRENT);
-        assert_eq!(offer.bundled.as_ref(), Some(&sibling));
+        // A matching stamp alone must not authorize a runner outside install/vodka.exe.
+        assert!(offer.bundled.is_none());
         stamp(&selected, CURRENT);
         assert!(check().is_none());
     }

@@ -416,7 +416,7 @@ impl Runner {
         mut first: Command,
         config: &Config,
         root: &Path,
-        nvidia: bool,
+        _nvidia: bool,
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
@@ -448,9 +448,7 @@ impl Runner {
                     bindings.display()
                 ));
             }
-            if nvidia {
-                ensure_nvprofile(&config.paths.larp_exe, root, output);
-            }
+            // No NVIDIA profile writes or elevation during startup.
         }
         let report = self.execute(
             first,

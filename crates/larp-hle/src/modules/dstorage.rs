@@ -643,7 +643,12 @@ fn scheduling() -> &'static Scheduling {
     POLICY.get_or_init(|| Scheduling::from_env(|key| std::env::var(key).ok()))
 }
 
+// Submitted reads only: exact count, oldest lane front and presence of high priority work.
+type WaitingPressure = (usize, Option<Instant>, bool);
+
 struct Lanes {
+    // Refreshed under the scheduler lock whenever a waiting lane changes.
+    last_pressure: WaitingPressure,
     /// Set and consumed under the same lock as the worker sleep predicate.
     reclaim_zlib: bool,
     barrier_prio: bool,
@@ -841,6 +846,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         let policy = scheduling();
         let scheduler = SCHEDULER.get_or_init(|| Scheduler {
             lanes: Mutex::new(Lanes {
+                last_pressure: Default::default(),
                 reclaim_zlib: false,
                 barrier_prio: policy.barrier_prio,
                 barrier_overrides: 0,
@@ -1418,7 +1424,9 @@ impl Lanes {
             }
             sync_us = lane.flush(job.lane);
         }
-        self.publish_pressure();
+        // Removing a running read and flushing status markers cannot change waiting fronts.
+        // Still sample the GPU policy and report to observers that were enabled since dequeue.
+        self.republish_pressure();
         sync_us
     }
 
@@ -1487,8 +1495,15 @@ impl Lanes {
     // never call into the GPU device or take a second queue lock here.
     // Always forward pressure. The GPU owns its publication policy and
     // returns the legacy yield switch. The reader guard never enables shedding.
-    fn publish_pressure(&self) -> (usize, bool) {
-        let (waiting, oldest, urgent) = self.queued_pressure();
+    fn publish_pressure(&mut self) -> (usize, bool) {
+        self.last_pressure = self.queued_pressure();
+        self.republish_pressure()
+    }
+
+    fn republish_pressure(&self) -> (usize, bool) {
+        let (waiting, oldest, urgent) = self.last_pressure;
+        #[cfg(test)]
+        queue_tests::LAST_PUBLICATION.set(Some((waiting, oldest, urgent)));
         score::publish(oldest);
         let enabled = larp_gpu::list::update_dstorage_pressure(waiting, oldest, urgent);
         (waiting, enabled)
@@ -1497,7 +1512,9 @@ impl Lanes {
     // Submitted reads are FIFO within a lane. A staging refusal must
     // retain the original timestamp, while a running read, a status or
     // an unsubmitted batch must never inflate the waiting count.
-    fn queued_pressure(&self) -> (usize, Option<Instant>, bool) {
+    fn queued_pressure(&self) -> WaitingPressure {
+        #[cfg(test)]
+        queue_tests::PRESSURE_SCANS.set(queue_tests::PRESSURE_SCANS.get() + 1);
         let mut waiting = 0;
         let mut oldest = None;
         let mut urgent = false;
@@ -2134,11 +2151,27 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             }
             return Ok(result);
         }
-        return write_decoded(request, into, wanted, |out| {
-            let n = entry.fill(request, out)?;
-            score::unpacked(request, n);
-            Ok(n)
-        });
+        return match (wanted, entry) {
+            (Some(store), inflate_cache::Entry::Uncached(bytes)) => {
+                // Publish from the private scratch first. Never borrow a title
+                // or mip destination after publication for an asynchronous write.
+                let n = bytes.len();
+                let result = write_decoded(request, into, None, |out| {
+                    out[..n].copy_from_slice(&bytes);
+                    score::unpacked(request, n);
+                    Ok(n)
+                })?;
+                if let Some(kept) = stats::timed(Phase::Store, || store.keep_scratch(bytes)) {
+                    store.put(kept);
+                }
+                Ok(result)
+            }
+            (wanted, entry) => write_decoded(request, into, wanted, |out| {
+                let n = entry.fill(request, out)?;
+                score::unpacked(request, n);
+                Ok(n)
+            }),
+        };
     }
     write_decoded(request, into, wanted, |out| {
         let n = unpack(request, bc, tables, &source, out)?;
@@ -2613,6 +2646,11 @@ pub(crate) fn module() -> HleModule {
 mod queue_tests {
     use super::*;
 
+    thread_local! {
+        pub(super) static PRESSURE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static LAST_PUBLICATION: std::cell::Cell<Option<WaitingPressure>> = const { std::cell::Cell::new(None) };
+    }
+
     #[test]
     fn worker_priority_defaults_to_normal() {
         for asked in [None, Some("normal"), Some("0"), Some("off"), Some(""), Some("unknown")] {
@@ -2771,6 +2809,7 @@ mod queue_tests {
 
     fn test_lanes(staging: u64) -> Lanes {
         Lanes {
+            last_pressure: Default::default(),
             reclaim_zlib: false,
             barrier_prio: false,
             barrier_overrides: 0,
@@ -3009,6 +3048,57 @@ mod queue_tests {
         }
         let status = push_status(&mut lanes, 2);
         (lanes, status)
+    }
+
+    #[test]
+    fn finish_republishes_exact_pressure_without_scanning_waiting_lanes() {
+        let mut lanes = test_lanes(STAGING);
+        for (id, priority) in [(1, 0), (2, 0), (3, 2)] {
+            lanes.lanes.insert(id, Lane::new(priority, 8));
+        }
+        let empty = (0, None, false);
+        assert_eq!(lanes.last_pressure, empty);
+        let initial = push_status(&mut lanes, 1);
+        assert_eq!(LAST_PUBLICATION.get(), Some(empty));
+        assert_eq!(status_result(initial.array, 0), S_OK);
+
+        // Two running reads separated by a status, followed by two waiting lanes.
+        push_read(&mut lanes, 1, 16);
+        let first = push_status(&mut lanes, 1);
+        push_read(&mut lanes, 1, 16);
+        let second = push_status(&mut lanes, 1);
+        let a = lanes.start().unwrap();
+        let b = lanes.start().unwrap();
+        push_read(&mut lanes, 3, 16);
+        let urgent_at = Instant::now() - Duration::from_millis(50);
+        lanes.lanes.get_mut(&3).unwrap().reads[0].2.at = urgent_at;
+        push_read(&mut lanes, 2, 16);
+        let normal_at = lanes.lanes[&2].reads[0].2.at;
+        assert!(urgent_at < normal_at);
+        let both = (2, Some(urgent_at), true);
+        assert_eq!(LAST_PUBLICATION.get(), Some(both));
+
+        let finish = |lanes: &mut Lanes, job: &Job, result, done, expected| {
+            let scans = PRESSURE_SCANS.get();
+            LAST_PUBLICATION.set(None);
+            lanes.finish_at(job, result, done);
+            assert_eq!(LAST_PUBLICATION.get(), Some(expected));
+            PRESSURE_SCANS.get() - scans
+        };
+        let mut work = finish(&mut lanes, &b, Err(INVALID_DATA), 20, both);
+        assert_eq!(status_result(second.array, 0), E_PENDING);
+        let scheduler = test_scheduler(lanes);
+        scheduler.close_lane(3);
+        let mut lanes = scheduler.lock();
+        let normal = (1, Some(normal_at), false);
+        assert_eq!(LAST_PUBLICATION.get(), Some(normal));
+        work += finish(&mut lanes, &a, Ok(()), 30, normal);
+        assert_eq!(status_result(first.array, 0), S_OK);
+        assert_eq!(status_result(second.array, 0), INVALID_DATA);
+        let last = lanes.start().unwrap();
+        assert_eq!(LAST_PUBLICATION.get(), Some(empty));
+        work += finish(&mut lanes, &last, Ok(()), 40, empty);
+        assert_eq!(work, 0, "finishing running reads must not rescan the lanes");
     }
 
     #[test]

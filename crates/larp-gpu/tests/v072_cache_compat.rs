@@ -30,7 +30,7 @@ fn repo() -> &'static Path {
 fn disk_formats() {
     for (source, declaration) in [
         (SHADER, r#"const MAGIC: &[u8; 4] = b"VSH5";"#),
-        (SHADER, "CacheKey::for_version(id, 2, &input)"),
+        (SHADER, "CacheKey::for_version_parts(id, 2, &input)"),
         (
             MANIFEST,
             r#"const FILE_PREFIX: &str = "warm-manifest-v2-";"#,
@@ -116,10 +116,13 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn translation_inputs() {
     // build() hashes both the translator and shader_cache.rs itself.
+    // Rebirth's approved incremental key join changes that source identity,
+    // not the format or the bytes hashed for a fixed input. Keep tracking the
+    // actual source so future edits still trigger the compatibility guard.
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]).map(stock),
-        "37fb3a9b5e90af80c81564bc2b46355b72cfde7c7896bd3f6cce9e8bd6a68e5d",
+        "c91fd14c3756bfb7cb48fd0b07752ae3504b5068d589c53121d383ff1b22ec08",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");

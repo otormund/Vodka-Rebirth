@@ -176,6 +176,7 @@ struct Cache {
 
 impl Cache {
     fn flush(&mut self, base: &Path) -> anyhow::Result<()> {
+        crate::rebirth::check(&base.join(FILE))?;
         if self.enabled
             && self.last != self.saved
             && let Some(state) = self.last
@@ -214,6 +215,7 @@ fn flush(launcher: &Launcher, cache: &Mutex<Cache>) {
 }
 
 fn read_saved(base: &Path) -> Option<Placement> {
+    crate::rebirth::check(&base.join(FILE)).ok()?;
     let bytes = fs::read(base.join(FILE)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -221,6 +223,7 @@ fn read_saved(base: &Path) -> Option<Placement> {
 fn webview_directory(base: &Path) -> anyhow::Result<std::path::PathBuf> {
     use anyhow::Context;
     let path = base.join("webview");
+    crate::rebirth::check(&path)?;
     fs::create_dir_all(&path)
         .with_context(|| format!("Creating the launcher interface folder {}", path.display()))?;
     Ok(path)
@@ -1369,6 +1372,7 @@ mod tests {
         let base = dir.path();
         let mut config: Config = serde_json::from_str("{}").unwrap();
         assert!(config.remember_window_state);
+        config.paths = Config::initial(base).paths;
         config.remember_window_state = false;
         config.save(base).unwrap();
         // Loading a legacy config can persist migrations before geometry is saved.

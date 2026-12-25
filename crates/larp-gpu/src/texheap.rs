@@ -462,6 +462,196 @@ mod tests {
 
     unsafe extern "C" {
         fn larp_d3d12ma_fail_growths(count: i32);
+        fn larp_d3d12ma_last_refusal() -> u32;
+    }
+
+    // Exercise the real placed-resource allocator on WARP. Its block list
+    // is only incrementally sorted after a free: a sparse source can precede
+    // a fuller destination even though both have an exactly fitting hole.
+    #[test]
+    fn relocation_tries_the_fuller_compatible_heap_after_skipping_its_own() {
+        // The shim's injection of failed map growth is process-wide, so do
+        // not race another WARP fixture. No title or physical GPU is needed.
+        const CHILD: &str = "LARP_TEST_TEXHEAP_RELOCATION";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+        const MIB: u64 = 1 << 20;
+        const HEAP: u64 = 16 * MIB;
+        // SAFETY: all pointers are for the local WARP device, allocator,
+        // and live resources; the shim owns no borrowed fixture outputs.
+        unsafe {
+            let adapter = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()).expect("WARP adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).expect("WARP device");
+            let device = device.unwrap();
+            let mut heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), HEAP, allocator_flags(), &mut heaps).ok().expect("allocator");
+            let allocator = Allocator { raw: heaps, block: HEAP };
+            let make_in = |heaps, width, height, expected| {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: width,
+                    Height: height,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                let (mut texture, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
+                larp_d3d12ma_texture(heaps, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, 1,
+                    &mut texture, &mut bytes, &mut how, &mut saved).ok().expect("placed fixture texture");
+                assert_eq!((bytes, how, saved), (expected, 0, 0));
+                ID3D12Resource::from_raw(texture)
+            };
+            let located_in = |heaps, texture: &ID3D12Resource| {
+                let (mut heap, mut taken, mut size) = (0, 0, 0);
+                larp_d3d12ma_where(heaps, texture.as_raw(), &mut heap, &mut taken, &mut size);
+                assert_ne!(heap, 0);
+                (heap, taken, size)
+            };
+            let relocate_in = |heaps, source: &ID3D12Resource, expected| {
+                let (mut texture, mut bytes) = (std::ptr::null_mut(), 0);
+                let hr = larp_d3d12ma_relocate(heaps, device.as_raw(), source.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0,
+                    &mut texture, &mut bytes);
+                if hr.is_ok() {
+                    assert!(!texture.is_null());
+                    assert_eq!(bytes, expected);
+                    Some(ID3D12Resource::from_raw(texture))
+                } else {
+                    assert!(texture.is_null());
+                    assert_eq!(bytes, 0);
+                    None
+                }
+            };
+            let make = |width, height, expected| make_in(heaps, width, height, expected);
+            let located = |texture: &ID3D12Resource| located_in(heaps, texture);
+            let relocate = |source: &ID3D12Resource| relocate_in(heaps, source, 5 * MIB);
+            // Huge pool, in order: A=15 MiB, B=16 MiB, C=10 MiB.
+            let source = make(1024, 1280, 5 * MIB);
+            let leaving = make(2048, 1280, 10 * MIB);
+            let full = make(2048, 2048, 16 * MIB);
+            let fuller = make(2048, 1280, 10 * MIB);
+            let (a, _, _) = located(&source);
+            let (b, _, _) = located(&full);
+            let (c, _, _) = located(&fuller);
+            assert_eq!(located(&leaving), (a, 15 * MIB, HEAP));
+            assert_ne!(a, b);
+            assert_ne!(a, c);
+            assert_ne!(b, c);
+            drop(leaving);
+            assert_eq!(located(&source), (a, 5 * MIB, HEAP));
+            assert_eq!(located(&fuller), (c, 10 * MIB, HEAP));
+
+            // A different size class has 5 MiB free too. Its budget is not
+            // available to a huge-pool relocation.
+            let other = make(1024, 768, 3 * MIB);
+            let (_, other_used, other_size) = located(&other);
+            assert_eq!((other_used, other_size), (3 * MIB, 8 * MIB));
+            let (before, pools_before) = sample_blocks(Some(&allocator)).unwrap();
+            assert_eq!(pools_before[4], [3 * HEAP, 31 * MIB]);
+            assert_eq!(pools_before[3], [8 * MIB, 3 * MIB]);
+
+            // A compatible hole was found, but attaching the piece can
+            // still fail. Return the trial allocation and keep the source.
+            larp_d3d12ma_fail_growths(1);
+            assert!(relocate(&source).is_none());
+            assert_eq!(larp_d3d12ma_last_refusal(), 0, "not a persistent no-fit");
+            assert_eq!(located(&source), (a, 5 * MIB, HEAP));
+            assert_eq!(sample_blocks(Some(&allocator)).unwrap(), (before, pools_before));
+            let moved = relocate(&source).expect("a fuller compatible heap with a fitting hole was skipped");
+            assert_eq!(located(&moved), (c, 15 * MIB, HEAP));
+            assert_eq!(located(&source), (a, 5 * MIB, HEAP));
+            let (after, pools_after) = sample_blocks(Some(&allocator)).unwrap();
+            assert_eq!(&after[..3], &before[..3], "a relocation must not grow heaps");
+            assert_eq!(pools_after[3], pools_before[3]);
+            assert_eq!(pools_after[4], [3 * HEAP, 36 * MIB]);
+
+            // No remaining fuller compatible heap fits. Neither the
+            // source's own hole nor another pool's 5 MiB is a destination.
+            assert!(relocate(&source).is_none());
+            assert_eq!(larp_d3d12ma_last_refusal(), 1, "no compatible fit");
+            assert_eq!(sample_blocks(Some(&allocator)).unwrap(), (after, pools_after));
+            drop(moved);
+            let again = relocate(&source).expect("released compatible hole is available again");
+            assert_eq!(located(&again), (c, 15 * MIB, HEAP));
+            // A different heap of equal occupancy is not fuller, even
+            // with a large enough piece and compatible alignment.
+            drop(fuller);
+            assert_eq!(located(&again), (c, 5 * MIB, HEAP));
+            let equal = sample_blocks(Some(&allocator)).unwrap();
+            assert!(relocate(&source).is_none());
+            assert_eq!(sample_blocks(Some(&allocator)).unwrap(), equal);
+
+            // Ordinary allocation still uses all holes in its own class,
+            // including these same/equally occupied heaps. Only relocation
+            // is restricted; no preferred block size or allocation policy changed.
+            let regular = make(1024, 1280, 5 * MIB);
+            assert!([a, c].contains(&located(&regular).0));
+            let (regular_stats, _) = sample_blocks(Some(&allocator)).unwrap();
+            assert_eq!(&regular_stats[..3], &equal.0[..3]);
+            drop((regular, again, other, full, source));
+
+            // A fresh allocator: byte credit in the compatible pool is
+            // still not proof of an actual fit. One heap holds a 6 MiB
+            // source; the other holds 22 MiB and two disjoint 5 MiB holes.
+            let block = 32 * MIB;
+            let mut fragmented = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), block, allocator_flags(), &mut fragmented).ok().expect("allocator");
+            let fragmented_allocator = Allocator { raw: fragmented, block };
+            let make = |width, height, expected| make_in(fragmented, width, height, expected);
+            let located = |texture: &ID3D12Resource| located_in(fragmented, texture);
+            let relocate = |source: &ID3D12Resource| relocate_in(fragmented, source, 6 * MIB);
+            let source = make(1024, 1536, 6 * MIB);
+            let fill = make(4096, 1664, 26 * MIB);
+            let first_gap = make(1024, 1280, 5 * MIB);
+            let separator = make(1024, 1536, 6 * MIB);
+            let second_gap = make(1024, 1280, 5 * MIB);
+            let held = make(1024, 1536, 6 * MIB);
+            let tail = make(2048, 1280, 10 * MIB);
+            let source_heap = located(&source).0;
+            let dest_heap = located(&separator).0;
+            assert_ne!(source_heap, dest_heap);
+            assert_eq!(located(&fill), (source_heap, block, block));
+            for texture in [&first_gap, &second_gap, &held, &tail] {
+                assert_eq!(located(texture), (dest_heap, block, block));
+            }
+            drop((fill, first_gap, second_gap));
+            assert_eq!(located(&source), (source_heap, 6 * MIB, block));
+            assert_eq!(located(&separator), (dest_heap, 22 * MIB, block));
+            // A different class has a fuller heap and enough free bytes
+            // in one range for the same 6 MiB request. It is not eligible.
+            let other_left = make(1024, 1024, 4 * MIB);
+            let other_right = make(1024, 1024, 4 * MIB);
+            let (other_heap, _, _) = located(&other_left);
+            assert_eq!(located(&other_right), (other_heap, 8 * MIB, 16 * MIB));
+            let before = sample_blocks(Some(&fragmented_allocator)).unwrap();
+            assert_eq!(before.1[3], [16 * MIB, 8 * MIB]);
+            // The device asked for an exact 6 MiB, 64 KiB-aligned place;
+            // 10 MiB total elsewhere is insufficient when neither hole fits.
+            assert!(relocate(&source).is_none());
+            assert_eq!(larp_d3d12ma_last_refusal(), 1);
+            assert_eq!(sample_blocks(Some(&fragmented_allocator)).unwrap(), before);
+            drop(separator);
+            assert_eq!(located(&held), (dest_heap, 16 * MIB, block));
+            let merged = relocate(&source).expect("coalescing the two compatible holes enables relocation");
+            assert_eq!(located(&merged), (dest_heap, 22 * MIB, block));
+            let after = sample_blocks(Some(&fragmented_allocator)).unwrap();
+            assert_eq!(&after.0[..3], &before.0[..3]);
+        }
     }
 
     /// The shim's counts of its heaps grow a map and a list, which throw where

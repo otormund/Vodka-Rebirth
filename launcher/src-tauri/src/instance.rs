@@ -87,6 +87,7 @@ pub fn lock_setup(id: &str, root: &Path, config: &crate::Config) -> Result<Optio
 }
 
 fn lock_file(path: &Path) -> Result<File> {
+    crate::rebirth::check(path)?;
     Ok(File::options()
         .read(true)
         .write(true)
@@ -196,7 +197,9 @@ fn register(
 pub fn enter(app: &AppHandle) -> Result<()> {
     // One per-user owner even if two portable launchers point at the same
     // data. Only coordination files live here, never portable settings.
-    let dir = app.path().app_local_data_dir()?.join("instance");
+    let dir = crate::rebirth::root()?.join("instance");
+    crate::rebirth::check(&dir)?;
+    for name in ["registration.lock","owner.lock","restart"] { crate::rebirth::check(&dir.join(name))?; }
     let arg = std::env::args_os().nth(1);
     let restart = arg
         .as_deref()
