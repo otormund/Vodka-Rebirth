@@ -149,6 +149,114 @@ fn prepared_apply_commit_preserves_unrelated_and_signed_prior_backups() {
     for (name, bytes) in &fixture.old.files { assert_eq!(&fs::read(fixture.backup(name)).unwrap(), bytes, "{name}"); }
 }
 #[test]
+fn cross_version_update_and_rollback_preserve_default_and_selected_alternate_caches() {
+    // These are path/byte sentinels, not executable shader or driver blobs. The
+    // transaction must leave them alone; compatibility belongs to the core.
+    fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut entries = BTreeMap::new();
+        let mut pending = vec![root.to_owned()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let relative = path.strip_prefix(root).unwrap().to_owned();
+                let ty = entry.file_type().unwrap();
+                if ty.is_dir() {
+                    entries.insert(relative, None);
+                    pending.push(path);
+                } else {
+                    assert!(ty.is_file(), "unexpected fixture entry: {}", path.display());
+                    entries.insert(relative, Some(fs::read(path).unwrap()));
+                }
+            }
+        }
+        entries
+    }
+
+    fn seed(root: &Path, label: &str) {
+        let paths = [
+            format!("shaders/00/{}", "1".repeat(62)),
+            format!("pipelines/blobs/aa/{}", "2".repeat(30)),
+            format!("pipelines/blobs/warm-manifest-v2-{}.bin", "3".repeat(64)),
+            "pipelines/created-pipelines.bin".into(),
+            "pipelines/created-shaders.bin".into(),
+            "pipelines/drawn-pipelines.txt".into(),
+            "pipelines/quad-pipelines.txt".into(),
+            "shaders/prep-inflight/v1/offline/recovery".into(),
+            "shaders/prep-crashes.log".into(),
+        ];
+        for relative in paths {
+            let path = root.join(&relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("{label}/{relative}")).unwrap();
+        }
+    }
+
+    for select_alternate in [false, true] {
+        for commit in [false, true] {
+            let mut fixture = Fixture::new(); // signed v0.0.1 -> v0.0.2
+            let default = fixture.base.join("cache");
+            let canonical = fixture._temp.path().canonicalize().unwrap();
+            let canonical = canonical.to_str().unwrap();
+            let ordinary = PathBuf::from(canonical.strip_prefix(r"\\?\").unwrap_or(canonical));
+            let alternate = crate::rebirth::register_state_root(
+                &fixture.base, "cache", &ordinary.join("alternate-cache"),
+                &fixture.base.join("data"), None, "0123456789abcdef0123456789abcdef",
+            ).unwrap();
+            seed(&default, "default");
+            seed(&alternate, "alternate");
+
+            let selected = if select_alternate { &alternate } else { &default };
+            let mut config = crate::config::fixture::at(&fixture.base);
+            config.paths.larp_exe = fixture.root().join("vodka.exe");
+            config.paths.cache_dir = selected.clone();
+            config.launch.auto_runtimes = false;
+            let config_path = fixture.base.join("launcher-config.json");
+            let config_bytes = serde_json::to_vec_pretty(&config).unwrap();
+            fs::write(&config_path, &config_bytes).unwrap();
+            // Replace only the fixture's synthetic config sentinel with the
+            // valid config; the common unrelated-state assertion still applies.
+            fixture.unrelated.iter_mut().find(|(path, _)| path == &config_path).unwrap().1 =
+                config_bytes.clone();
+
+            let registry = fixture.base.join("state-roots-v1");
+            let default_before = snapshot(&default);
+            let alternate_before = snapshot(&alternate);
+            let registry_before = snapshot(&registry);
+            let assert_preserved = || {
+                assert_eq!(snapshot(&default), default_before, "default cache changed");
+                assert_eq!(snapshot(&alternate), alternate_before, "alternate cache changed");
+                assert_eq!(snapshot(&registry), registry_before, "state ownership changed");
+                assert_eq!(fs::read(&config_path).unwrap(), config_bytes, "config changed");
+                let saved = crate::config::Config::read_saved(&fixture.base).unwrap().unwrap();
+                assert_eq!(&saved.paths.cache_dir, selected, "selected cache path changed");
+                assert!(!fixture.root().join("cache").exists(), "unexpected install-local cache");
+            };
+
+            assert_preserved();
+            let mut engine = fixture.prepare().unwrap();
+            fixture.assert_previous();
+            assert_preserved();
+            engine.apply(no_cut).unwrap();
+            fixture.assert_candidate();
+            assert_preserved();
+            if commit {
+                engine.commit(&engine.health_ack_fixture(), no_cut).unwrap();
+                assert_preserved();
+            }
+            drop(engine);
+            let mut recovered = fixture.resume().unwrap();
+            let expected = if commit { State::Committed } else { State::RolledBack };
+            assert_eq!(recovered.recover(no_cut).unwrap(), expected);
+            if commit { fixture.assert_candidate(); } else { fixture.assert_previous(); }
+            assert_preserved();
+            assert_eq!(recovered.recover(no_cut).unwrap(), expected);
+            assert_preserved();
+        }
+    }
+}
+
+#[test]
 fn all_apply_interruption_points_recover_previous_idempotently() {
     let baseline = Fixture::new();
     let mut engine = baseline.prepare().unwrap();
