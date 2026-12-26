@@ -344,6 +344,178 @@ fn unavailable(asked: u32, why: &str, missing: &[OnceLock<String>]) -> String {
     }
 }
 
+
+// Diagnostic only: no rendering or availability decisions should consume this state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum DispatchKind {
+    Awaiting, CreateFailed, NoRuntime, NoHostList, MissingResources, FeatureRefused,
+    DispatchFailed, NgxEvaluateFailed, SrRecorded, RrRecorded, SpatialRecorded, Held,
+    Stale,
+}
+
+impl DispatchKind {
+    fn decode(code: u8) -> Option<Self> {
+        use DispatchKind::*;
+        Some(match code {
+            0 => Awaiting, 1 => CreateFailed, 2 => NoRuntime, 3 => NoHostList,
+            4 => MissingResources, 5 => FeatureRefused, 6 => DispatchFailed,
+            7 => NgxEvaluateFailed, 8 => SrRecorded, 9 => RrRecorded,
+            10 => SpatialRecorded, 11 => Held, 12 => Stale,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DispatchOutcome { kind: DispatchKind, detail: u32 }
+
+impl DispatchOutcome {
+    fn new(kind: DispatchKind) -> Self { Self { kind, detail: 0 } }
+    fn with_code(kind: DispatchKind, detail: u32) -> Self { Self { kind, detail } }
+    fn decode(bits: u64) -> Option<Self> {
+        Some(Self { kind: DispatchKind::decode(((bits >> 32) & 0x3f) as u8)?, detail: bits as u32 })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DispatchToken(u64);
+
+const DISPATCH_GENERATION_SHIFT: u32 = 40;
+const DISPATCH_BACKEND_SHIFT: u32 = 38;
+const DISPATCH_GENERATION_MAX: u64 = u64::MAX >> DISPATCH_GENERATION_SHIFT;
+const DISPATCH_TOKEN_MASK: u64 = u64::MAX << DISPATCH_BACKEND_SHIFT;
+const DISPATCH_GENERATION_MASK: u64 = u64::MAX << DISPATCH_GENERATION_SHIFT;
+
+// One coherent diagnostic snapshot: [generation:24 | backend:2 | kind:6 | detail:32].
+// Generation zero starts empty, the maximum is a permanently empty sentinel.
+// In particular a surviving deferred Arc cannot report onto a newer context or
+// revive it after reset/destruction. No lock, allocation or per-frame logging.
+#[derive(Default)]
+struct DispatchProof(AtomicU64);
+
+static DISPATCH_PROOF: DispatchProof = DispatchProof(AtomicU64::new(0));
+
+impl DispatchProof {
+    fn next_generation(bits: u64) -> u64 {
+        ((bits >> DISPATCH_GENERATION_SHIFT) + 1).min(DISPATCH_GENERATION_MAX)
+    }
+
+    fn begin(&self, backend: u32) -> Option<DispatchToken> {
+        if !matches!(backend, DLSS | FSR | XESS) { return None; }
+        let mut current = self.0.load(Relaxed);
+        loop {
+            let generation = Self::next_generation(current);
+            let prefix = generation << DISPATCH_GENERATION_SHIFT;
+            let token = (generation != DISPATCH_GENERATION_MAX)
+                .then_some(DispatchToken(prefix | (u64::from(backend) << DISPATCH_BACKEND_SHIFT)));
+            let next = token.map_or(prefix, |t| t.0);
+            match self.0.compare_exchange_weak(current, next, Relaxed, Relaxed) {
+                Ok(_) => return token,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn invalidate(&self) {
+        let _ = self.0.fetch_update(Relaxed, Relaxed, |bits| {
+            let next = Self::next_generation(bits) << DISPATCH_GENERATION_SHIFT;
+            (bits != next).then_some(next)
+        });
+    }
+
+    fn end(&self, token: Option<DispatchToken>) {
+        let Some(token) = token else { return };
+        let _ = self.0.fetch_update(Relaxed, Relaxed, |bits|
+            (bits & DISPATCH_TOKEN_MASK == token.0).then_some(bits & DISPATCH_GENERATION_MASK));
+    }
+
+    fn record(&self, token: Option<DispatchToken>, outcome: DispatchOutcome) {
+        let Some(token) = token else { return };
+        let next = token.0 | ((outcome.kind as u64) << 32) | u64::from(outcome.detail);
+        let _ = self.0.fetch_update(Relaxed, Relaxed, |bits| {
+            if bits & DISPATCH_TOKEN_MASK != token.0 || bits == next { return None; }
+            // The SDK never made a context. Preserve that concrete error over
+            // the generic no-recording result of its subsequent dispatches.
+            if DispatchOutcome::decode(bits).is_some_and(|p| p.kind == DispatchKind::CreateFailed)
+                && matches!(outcome.kind, DispatchKind::DispatchFailed | DispatchKind::NoRuntime
+                    | DispatchKind::NoHostList | DispatchKind::MissingResources)
+            {
+                return None;
+            }
+            Some(next)
+        });
+    }
+
+    fn current(&self, backend: u32) -> Option<DispatchOutcome> {
+        if !matches!(backend, DLSS | FSR | XESS) { return None; }
+        let bits = self.0.load(Relaxed);
+        if ((bits >> DISPATCH_BACKEND_SHIFT) & 3) != u64::from(backend) { return None; }
+        DispatchOutcome::decode(bits)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StatusSelection {
+    requested: u32,
+    resolved: u64,
+    taken: u64,
+    live: bool,
+    native_fallback: bool,
+}
+
+impl StatusSelection {
+    fn backend(self) -> u32 {
+        upscaler_of(if self.taken == NOT_TAKEN { self.resolved } else { self.taken })
+    }
+}
+
+fn selected_status(
+    s: StatusSelection, outcome: Option<DispatchOutcome>, version: Option<&str>, raw: bool,
+) -> String {
+    let backend = s.backend();
+    let pending = s.taken != NOT_TAKEN && s.taken != s.resolved;
+    let mut said = Vec::new();
+    if s.requested == DEFAULT && pending {
+        let resolved = match upscaler_of(s.resolved) { OWN => "Game Default (TAAU)", other => name(other) };
+        said.push(format!("Auto resolves to {resolved}."));
+    }
+    if pending {
+        said.push(if s.live { "Waits for the title's frame reset." } else { "Taken at the next start." }.to_owned());
+    } else if s.native_fallback {
+        said.push("Series S native mode unavailable. Using Quality.".to_owned());
+    }
+    let label = if backend == OWN { "Game Default (TAAU)" } else { name(backend) };
+    let label = version.map_or_else(|| label.to_owned(), |v| format!("{label} {v}"));
+    use DispatchKind::*;
+    let proof = outcome.unwrap_or(DispatchOutcome::new(Awaiting));
+    let detail = match proof.kind {
+        _ if backend == OWN => format!("{label} selected."),
+        Awaiting => format!("{label} selected; awaiting a recorded dispatch."),
+        CreateFailed => format!("{label} context creation failed (FFX result {:#x}). Check logs.", proof.detail),
+        NoRuntime => format!("{label} runtime unavailable at dispatch. Check logs."),
+        NoHostList => format!("{label} dispatch recorded nothing (no host list)."),
+        MissingResources => format!("{label} dispatch recorded nothing (missing host resources)."),
+        FeatureRefused => format!("{label} feature creation failed or was refused. Check logs."),
+        DispatchFailed => format!("{label} dispatch recorded nothing. Check logs."),
+        NgxEvaluateFailed => format!("{label} evaluation failed (NGX {:#x}). Check logs.", proof.detail),
+        SrRecorded => format!("{label} last SR dispatch recorded."),
+        RrRecorded => format!("{label} last RR dispatch recorded."),
+        SpatialRecorded => format!("{label} spatial fallback recorded (not SR)."),
+        Held => format!("{label} previous RR picture held (no new SR dispatch)."),
+        Stale => format!("{label} stale dispatch skipped."),
+    };
+    if s.requested == DEFAULT && !pending {
+        said.push(format!("Auto: {detail}"));
+    } else {
+        said.push(detail);
+    }
+    if backend == DLSS && raw {
+        said.push("Raw reflections keep DLSS selected while they run.".into());
+    }
+    said.join(" ")
+}
+
 /// For the settings menu: how the upscaler stands against what was asked
 /// for: which answers (and FSR's version), why one asked is not there, or
 /// when what is asked is taken; empty with nothing to say.
@@ -351,29 +523,30 @@ pub fn status() -> String {
     if let Some(why) = NOT_USED.get() {
         return unavailable(ASKED_UPSCALER.load(Relaxed), why, &MISSING);
     }
+    if !wanted() {
+        return "External upscaling disabled; Game Default (TAAU) selected.".into();
+    }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
     if matches!(asked, DLSS | FSR | XESS) && !ready(asked) {
         let why = MISSING[asked as usize - 1].get().map_or("not readied", String::as_str);
         said.push(format!("{} not there: {why}.", name(asked)));
     }
-    match TAKEN.load(Relaxed) {
-        taken if taken != NOT_TAKEN && taken != asked_for() => {
-            said.push(if live() { "Waits for the title's frame reset." } else { "Taken at the next start." }.to_owned());
-        }
-        taken if taken != NOT_TAKEN && native_fallback(taken) => {
-            said.push("Series S native mode unavailable. Using Quality.".to_owned());
-        }
-        taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-            DLSS if crate::rrraw::running() => {
-                said.push("DLSS is active. Raw reflections keep it on while they run.".to_owned());
-            }
-            DLSS => said.push("DLSS is active.".to_owned()),
-            FSR => said.push(crate::fsr::version().map_or("FSR is active.".to_owned(), |v| format!("FSR {v} is active."))),
-            XESS => said.push(crate::xess::version().map_or("XeSS is active.".to_owned(), |v| format!("XeSS {v} is active."))),
-            _ => {}
-        },
-    }
+    let taken = TAKEN.load(Relaxed);
+    let selection = StatusSelection {
+        requested: asked,
+        resolved: request_for(crate::console::current(), resolve_upscaler(asked, ready),
+            ASKED_SCALE.load(Relaxed), BUDGETED_OUTPUT.get().copied()),
+        taken,
+        live: live(),
+        native_fallback: taken != NOT_TAKEN && native_fallback(taken),
+    };
+    let backend = selection.backend();
+    let proof = DISPATCH_PROOF.current(backend);
+    let version = if proof.is_some_and(|p| p.kind == DispatchKind::SrRecorded) {
+        match backend { FSR => crate::fsr::version(), XESS => crate::xess::version(), _ => None }
+    } else { None };
+    said.push(selected_status(selection, proof, version.as_deref(), crate::rrraw::running()));
     said.join(" ")
 }
 
@@ -438,6 +611,7 @@ fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    DISPATCH_PROOF.invalidate();
     SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
     crate::rrraw::frame_reset();
@@ -1189,6 +1363,7 @@ struct Context {
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
+    proof: Option<DispatchToken>,
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
@@ -1336,6 +1511,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         OWN => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
+    let proof = DISPATCH_PROOF.begin(upscaler);
     let (fsr, xess, code) = match upscaler {
         FSR => {
             let (fsr, code) = crate::fsr::create(desc);
@@ -1347,10 +1523,14 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         }
         _ => (None, None, FFX_OK),
     };
+    if code != FFX_OK {
+        DISPATCH_PROOF.record(proof, DispatchOutcome::with_code(DispatchKind::CreateFailed, code));
+    }
     let ctx = Context {
         flags: read(desc, 0x10),
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
+        proof,
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
@@ -1385,6 +1565,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     }
     // SAFETY: made by `create_context`; the title destroys it once.
     let ctx = unsafe { Arc::from_raw(ctx.cast::<Context>().cast_const()) };
+    DISPATCH_PROOF.end(ctx.proof);
     if ctx.fsr.is_none() && ctx.xess.is_none() {
         crate::rr::hit::release();
         crate::rrraw::clear();
@@ -2704,7 +2885,10 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
         frame_ms,
     );
     if let Some(fsr) = &ctx.fsr {
-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        let code = crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        DISPATCH_PROOF.record(ctx.proof, DispatchOutcome::new(
+            if code == FFX_OK { DispatchKind::SrRecorded } else { DispatchKind::DispatchFailed }));
+        return code;
     }
     if let Some(xess) = &ctx.xess {
         let mut code = FFX_ERROR;
@@ -2759,9 +2943,15 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                 );
             }
         }
+        DISPATCH_PROOF.record(ctx.proof, DispatchOutcome::new(if code == FFX_OK { DispatchKind::SrRecorded }
+            else if !ran { DispatchKind::NoHostList } else { DispatchKind::DispatchFailed }));
         return code;
     }
-    let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    let Some(ngx) = NGX.get() else {
+        DISPATCH_PROOF.record(ctx.proof, DispatchOutcome::new(DispatchKind::NoRuntime));
+        return FFX_ERROR;
+    };
+    let mut outcome = DispatchOutcome::new(DispatchKind::NoHostList);
     let mut evaluated_reset = None;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
@@ -2772,6 +2962,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
     }
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        outcome = DispatchOutcome::new(DispatchKind::MissingResources);
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color).cloned();
         let depth_res = input_resource(list, depth).cloned();
@@ -2793,6 +2984,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
             }
             return;
         };
+        outcome = DispatchOutcome::new(DispatchKind::DispatchFailed);
         let exposure = input(list, exposure);
         let mask_state = (bias_mask::use_title()
             && !title_mask.is_null()
@@ -2891,6 +3083,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                     .then(|| ctx.output.enter(Writer::Rr { epoch, clean: false }));
                 if write.is_some() && !of_now(epoch) {
                     // Whoever records the first picture of now did not count on this one.
+                    outcome = DispatchOutcome::new(DispatchKind::Stale);
                     state.after_foreign(list);
                     list.hold(Box::new(feature));
                     return;
@@ -2970,6 +3163,10 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                 let history = feature.history.clone();
                 list.hold(Box::new(feature));
                 guides.check.submitted(guides.hit.is_some(), guides.specular_mv.is_some());
+                outcome = match &result {
+                    Ok(_) => DispatchOutcome::new(DispatchKind::RrRecorded),
+                    Err(code) => DispatchOutcome::with_code(DispatchKind::NgxEvaluateFailed, *code),
+                };
                 evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
                 let picture = evaluated_reset.is_some().then(|| RrPicture {
                     dispatch,
@@ -3058,6 +3255,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                         );
                     }
                     // No new motion inputs. Follow the missed-upscale path below.
+                    outcome = DispatchOutcome::new(DispatchKind::Held);
                     return;
                 }
             }
@@ -3080,6 +3278,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                     state.after_foreign(list);
                     covered(ctx, list);
                     crate::rrraw::state::boot_shown(list, upscale, crate::rrraw::state::Outcome::Menu);
+                    outcome = DispatchOutcome::new(DispatchKind::SpatialRecorded);
                     evaluated_reset = Some(reset);
                 }
             }
@@ -3091,6 +3290,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
             }
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.feature, raw, request);
             let Some(feature) = feature else {
+                outcome = DispatchOutcome::new(DispatchKind::FeatureRefused);
                 if made {
                     state.after_foreign(list);
                 }
@@ -3113,6 +3313,10 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
             };
             state.after_foreign(list);
             list.hold(Box::new(feature));
+            outcome = match &result {
+                Ok(_) => DispatchOutcome::new(DispatchKind::SrRecorded),
+                Err(code) => DispatchOutcome::with_code(DispatchKind::NgxEvaluateFailed, *code),
+            };
             evaluated_reset = result.map_err(|result| once_failed("evaluating", result)).ok();
             if evaluated_reset.is_some() {
                 use crate::rrraw::state::{Outcome, boot_shown};
@@ -3170,6 +3374,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
             );
         }
     }
+    DISPATCH_PROOF.record(ctx.proof, outcome);
     if evaluated_reset.is_some() {
         FFX_OK
     } else {
@@ -3232,6 +3437,139 @@ pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn sr_status_requires_real_dispatch_not_capability_or_context_creation() {
+        use super::{DispatchKind::*, DispatchOutcome, DispatchProof, StatusSelection, DEFAULT, NOT_TAKEN, selected_status};
+        for backend in [DLSS, FSR, XESS] {
+            let proof = DispatchProof::default();
+            let s = StatusSelection { requested: backend, resolved: u64::from(backend)<<32,
+                taken: NOT_TAKEN, live: true, native_fallback: false };
+            assert!(selected_status(s, proof.current(backend), None, false).contains("awaiting a recorded dispatch"));
+            let token = proof.begin(backend);
+            assert_eq!(proof.current(backend), Some(DispatchOutcome::new(Awaiting)));
+            assert!(selected_status(s, proof.current(backend), None, false).contains("awaiting a recorded dispatch"));
+            proof.record(token, DispatchOutcome::new(SrRecorded));
+            let actual = selected_status(s, proof.current(backend), None, false);
+            assert!(actual.contains("last SR dispatch recorded"), "{actual}");
+            assert!(!actual.contains("displayed"));
+            assert!(!actual.contains("is active"));
+        }
+        // Selection Auto has identical evidence requirements.
+        let auto = StatusSelection { requested: DEFAULT, resolved: u64::from(DLSS)<<32,
+            taken: NOT_TAKEN, live: true, native_fallback: false };
+        assert!(selected_status(auto,None,None,false).starts_with("Auto: DLSS selected"));
+    }
+
+    #[test]
+    fn sr_status_actual_errors_and_non_sr_output_are_not_success_claims() {
+        use super::{DispatchKind::*, DispatchOutcome, DispatchProof, StatusSelection, selected_status};
+        let proof = DispatchProof::default();
+        let token = proof.begin(DLSS);
+        let s = StatusSelection { requested: DLSS, resolved: u64::from(DLSS)<<32,
+            taken: u64::from(DLSS)<<32, live: true, native_fallback: false };
+        for (kind, detail, expected) in [
+            (FeatureRefused, 0, "feature creation failed"),
+            (NgxEvaluateFailed, 0xbad00003, "0xbad00003"),
+            (NoRuntime, 0, "runtime unavailable"),
+            (NoHostList, 0, "no host list"),
+            (MissingResources, 0, "missing host resources"),
+            (Stale, 0, "stale dispatch skipped"),
+            (RrRecorded, 0, "last RR dispatch recorded"),
+            (SpatialRecorded, 0, "spatial fallback recorded"),
+            (Held, 0, "previous RR picture held"),
+        ] {
+            proof.record(token, DispatchOutcome::with_code(kind,detail));
+            let line = selected_status(s, proof.current(DLSS), None, false);
+            assert!(line.contains(expected), "expected {expected}, got {line}");
+            assert!(!line.contains("last SR dispatch recorded"));
+        }
+        proof.record(token, DispatchOutcome::new(SrRecorded));
+        assert!(selected_status(s, proof.current(DLSS), None, true).contains("Raw reflections keep DLSS selected"));
+        proof.record(token, DispatchOutcome::with_code(NgxEvaluateFailed,0xbad00010));
+        assert!(!selected_status(s, proof.current(DLSS), None, false).contains("last SR dispatch recorded"));
+    }
+
+    #[test]
+    fn sr_status_context_creation_failure_survives_generic_dispatch_error() {
+        use super::{DispatchKind::*, DispatchOutcome, DispatchProof, StatusSelection, selected_status};
+        for backend in [FSR, XESS] {
+            let proof = DispatchProof::default();
+            let token = proof.begin(backend);
+            let refused = DispatchOutcome::with_code(CreateFailed, 1);
+            proof.record(token, refused);
+            proof.record(token, DispatchOutcome::new(DispatchFailed));
+            assert_eq!(proof.current(backend), Some(refused));
+            let s = StatusSelection { requested: backend, resolved:u64::from(backend)<<32,
+                taken:u64::from(backend)<<32, live: true, native_fallback: false };
+            let line = selected_status(s,proof.current(backend),None,false);
+            assert!(line.contains("context creation failed") && line.contains("0x1"), "{line}");
+            assert!(!line.contains("last SR dispatch recorded"));
+        }
+    }
+
+    #[test]
+    fn sr_status_old_context_cannot_publish_or_clear_new_dispatch_evidence() {
+        use super::{DispatchKind::*, DispatchOutcome, DispatchProof};
+        let proof = DispatchProof::default();
+        let old = proof.begin(DLSS);
+        proof.record(old, DispatchOutcome::new(SrRecorded));
+        proof.invalidate();
+        proof.record(old, DispatchOutcome::new(SrRecorded));
+        assert_eq!(proof.current(DLSS),None);
+        let fresh = proof.begin(DLSS);
+        assert_eq!(proof.current(DLSS),Some(DispatchOutcome::new(Awaiting)));
+        proof.record(old,DispatchOutcome::with_code(NgxEvaluateFailed,1));
+        proof.end(old);
+        assert_eq!(proof.current(DLSS),Some(DispatchOutcome::new(Awaiting)));
+        proof.record(fresh,DispatchOutcome::new(SrRecorded));
+        let other=proof.begin(FSR);
+        proof.record(fresh,DispatchOutcome::new(SrRecorded));
+        proof.end(fresh);
+        assert_eq!(proof.current(DLSS),None);
+        assert_eq!(proof.current(FSR),Some(DispatchOutcome::new(Awaiting)));
+        proof.record(other,DispatchOutcome::new(SrRecorded));
+        proof.end(other);
+        proof.record(other,DispatchOutcome::new(SrRecorded));
+        assert_eq!(proof.current(FSR),None);
+    }
+
+    #[test]
+    fn sr_status_pending_and_auto_fallback_preserve_selection_and_console_guard() {
+        use super::{DispatchKind::*, DispatchOutcome, StatusSelection, DEFAULT, NOT_TAKEN, resolve_upscaler, selected_status};
+        assert_eq!(resolve_upscaler(DEFAULT, |b| b==FSR),FSR);
+        assert_eq!(resolve_upscaler(DEFAULT, |b| b==XESS),OWN);
+        assert_eq!(resolve_upscaler(DLSS, |b| b==FSR),OWN);
+        let s=StatusSelection{requested:DEFAULT,resolved:u64::from(FSR)<<32,
+            taken:NOT_TAKEN,live:true,native_fallback:false};
+        assert!(selected_status(s,None,None,false).starts_with("Auto: FSR selected"));
+        let own=StatusSelection{resolved:0,..s};
+        assert!(selected_status(own,None,None,false).contains("Game Default (TAAU) selected"));
+        let explicit=StatusSelection{requested:DLSS,..own};
+        assert!(selected_status(explicit,None,None,false).contains("Game Default (TAAU) selected"));
+        let pending=StatusSelection{taken:u64::from(DLSS)<<32,..s};
+        let line=selected_status(pending,Some(DispatchOutcome::new(SrRecorded)),None,false);
+        assert!(line.contains("Auto resolves to FSR") && line.contains("Waits for the title's frame reset") && line.contains("DLSS last SR dispatch recorded"), "{line}");
+        let startup=StatusSelection{live:false,..pending};
+        assert!(selected_status(startup,None,None,false).contains("Taken at the next start"));
+        let fallback=StatusSelection{requested:DLSS,resolved:u64::from(DLSS)<<32,taken:u64::from(DLSS)<<32,live:true,native_fallback:true};
+        assert!(selected_status(fallback,None,None,false).contains("Series S native mode unavailable. Using Quality."));
+    }
+
+    #[test]
+    fn sr_status_generation_exhaustion_fails_closed() {
+        use super::{DispatchKind::*, DispatchOutcome, DispatchProof, DISPATCH_GENERATION_MAX, DISPATCH_GENERATION_SHIFT};
+        let proof=DispatchProof(AtomicU64::new((DISPATCH_GENERATION_MAX-2)<<DISPATCH_GENERATION_SHIFT));
+        let token=proof.begin(DLSS);
+        assert!(token.is_some());
+        proof.record(token,DispatchOutcome::new(SrRecorded));
+        assert_eq!(proof.current(DLSS),Some(DispatchOutcome::new(SrRecorded)));
+        assert!(proof.begin(DLSS).is_none());
+        proof.record(token,DispatchOutcome::new(SrRecorded));
+        assert_eq!(proof.current(DLSS),None);
+        assert!(proof.begin(FSR).is_none());
+    }
+
     #[test]
     fn admitted_runtime_folder_can_be_primary_or_extra_but_never_implicit() {
         use std::path::Path;
@@ -3702,6 +4040,7 @@ mod tests {
             flags: FFX_HDR | FFX_DEPTH_INVERTED | FFX_AUTO_EXPOSURE,
             max_render: render,
             max_upscale: output,
+            proof: None,
             feature: Mutex::default(),
             rr_feature: Mutex::default(),
             dispatches: AtomicU64::new(0),
