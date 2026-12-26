@@ -53,16 +53,47 @@ fn a_failed_title_reset_is_retried_on_the_next_success() {
 #[test]
 #[ignore = "requires a D3D12 device and signed FidelityFX binaries under LARP_FSR_PATH"]
 fn native_aa_recovers_from_a_missed_dispatch() {
+    exercise_hardware_history([320, 192], [320, 192]);
+}
+
+#[test]
+#[ignore = "requires a D3D12 device and signed FidelityFX binaries under LARP_FSR_PATH"]
+fn two_x_upscale_recovers_from_a_missed_dispatch() {
+    exercise_hardware_history([160, 96], [320, 192]);
+}
+
+fn exercise_hardware_history(render: [u32; 2], size: [u32; 2]) {
     use crate::host::transition;
     use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
     let host = crate::host::host().unwrap();
+    let adapter = host.nr_adapter().expect("the hardware smoke requires an observed DXGI adapter");
+    let name = String::from_utf16_lossy(&adapter.Description).trim_end_matches('\0').to_owned();
+    println!("FSR hardware adapter: {name}; vendor {:#06x}; device {:#06x}; LUID {:08x}:{:08x}; VRAM {} MiB",
+        adapter.VendorId, adapter.DeviceId, adapter.AdapterLuid.HighPart as u32,
+        adapter.AdapterLuid.LowPart, adapter.DedicatedVideoMemory >> 20);
+    match std::env::var("LARP_TEST_EXPECT_GPU") {
+        Ok(expected) => assert!(!expected.trim().is_empty()
+            && name.to_ascii_lowercase().contains(&expected.to_ascii_lowercase()),
+            "expected adapter containing {expected:?}, observed {name:?}"),
+        Err(std::env::VarError::NotPresent) => (),
+        Err(e) => panic!("invalid hardware smoke adapter expectation: {e}"),
+    }
     let device = &host.device;
     println!("{}", prepare().unwrap());
-    let size = [320, 192];
+    println!("FSR render {}x{} -> output {}x{}", render[0], render[1], size[0], size[1]);
+    let expected_version = match std::env::var("LARP_TEST_EXPECT_FSR_VERSION") {
+        Ok(value) => {
+            assert!(!value.trim().is_empty(), "empty FSR version expectation");
+            Some(value)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => panic!("invalid hardware smoke FSR version expectation: {e}"),
+    };
+    let center = (size[1] as usize / 2) * size[0] as usize + size[0] as usize / 2;
     let desc = CreateUpscale {
         header: Header::new(ffx::CREATE_UPSCALE),
         flags: 0,
-        max_render: size,
+        max_render: render,
         max_upscale: size,
         message: None,
     };
@@ -70,7 +101,15 @@ fn native_aa_recovers_from_a_missed_dispatch() {
         let (ctx, code) = create(std::ptr::from_ref(&desc).cast());
         assert_eq!(code, ffx::OK);
         let runtime = ctx.runtime.unwrap();
-        println!("upscaler {:?}", version());
+        // create() publishes the queried provider of this actual context.
+        // Do not accept version()'s fallback to the first offered provider.
+        let active = RUNNING.lock().unwrap().clone()
+            .expect("the actual FidelityFX context did not report its provider");
+        assert_eq!(version().as_deref(), Some(active.as_str()));
+        println!("upscaler {active:?}");
+        if let Some(expected) = &expected_version {
+            assert_eq!(&active, expected, "actual FSR context version");
+        }
         let api = ffx::api().unwrap();
         // SAFETY: resources, descriptor storage, context and lists remain
         // live through the corresponding direct queue fence.
@@ -81,10 +120,11 @@ fn native_aa_recovers_from_a_missed_dispatch() {
             let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
             let make = |fmt, output| {
                 let mut resource: Option<ID3D12Resource> = None;
+                let dimensions = if output { size } else { render };
                 let desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                    Width: size[0] as u64,
-                    Height: size[1],
+                    Width: dimensions[0] as u64,
+                    Height: dimensions[1],
                     DepthOrArraySize: 1,
                     MipLevels: 1,
                     Format: fmt,
@@ -163,8 +203,8 @@ fn native_aa_recovers_from_a_missed_dispatch() {
                         let rect = RECT {
                             left: 0,
                             top: 0,
-                            right: if n < 2 { 160 } else { 161 },
-                            bottom: 192,
+                            right: (render[0] / 2 + u32::from(n >= 2)) as i32,
+                            bottom: render[1] as i32,
                         };
                         list.ClearRenderTargetView(rtv(slot), &red, Some(&[rect]));
                     }
@@ -180,8 +220,8 @@ fn native_aa_recovers_from_a_missed_dispatch() {
                     command_list: list.as_raw(),
                     resources,
                     jitter: [if n % 2 == 0 { 0.25 } else { -0.25 }, 0.0],
-                    vectors_scale: [320.0, 192.0],
-                    render: size,
+                    vectors_scale: [render[0] as f32, render[1] as f32],
+                    render,
                     upscale: size,
                     sharpen: 0,
                     sharpness: 0.0,
@@ -207,6 +247,7 @@ fn native_aa_recovers_from_a_missed_dispatch() {
                 }
                 list.ResourceBarrier(&[transition(&out, write, src)]);
                 let (buffer, footprint) = crate::capture::read_back(device, &list, &out).unwrap();
+                assert_eq!([footprint.Footprint.Width, footprint.Footprint.Height], size);
                 list.ResourceBarrier(&[transition(&out, src, write)]);
                 list.Close().unwrap();
                 host.run_own(&list, &fence, n + 1).unwrap();
@@ -227,9 +268,10 @@ fn native_aa_recovers_from_a_missed_dispatch() {
                     pixels.extend(row.iter().map(|p| [p[0], p[1], p[2]]));
                 }
                 buffer.Unmap(0, None);
+                assert_eq!(pixels.len(), (size[0] * size[1]) as usize);
                 println!(
                     "frame {n}, reset {reset}, center {:?}",
-                    pixels[96 * 320 + 160]
+                    pixels[center]
                 );
                 frames.push(pixels);
             }
@@ -250,8 +292,17 @@ fn native_aa_recovers_from_a_missed_dispatch() {
             "frame {n}, RGB pixels differing from explicit reset: before {before}, after {after}"
         );
         assert_eq!(after, 0);
-        let rgb = recovered[n][96 * 320 + 160];
-        assert!(rgb[if n < 2 { 2 } else { 0 }] > rgb[if n < 2 { 0 } else { 2 }]);
+        if render == size {
+            let rgb = recovered[n][center];
+            assert!(rgb[if n < 2 { 2 } else { 0 }] > rgb[if n < 2 { 0 } else { 2 }]);
+        } else {
+            // At 2x, interpolation at the moving edge may blend both inputs.
+            // Prove both broad regions reached the complete upscaled output.
+            let row = (size[1] as usize / 2) * size[0] as usize;
+            let left = recovered[n][row + size[0] as usize / 4];
+            let right = recovered[n][row + 3 * size[0] as usize / 4];
+            assert!(left[0] > left[2] && right[2] > right[0], "upscaled regions {left:?} {right:?}");
+        }
     }
     assert!(discriminated, "control run did not exercise temporal history");
 }
