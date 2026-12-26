@@ -374,7 +374,10 @@ fn load() -> Result<String, String> {
     // libraries the loader loads from its own folder.
     let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
     if module.is_null() {
-        return Err(format!("no FidelityFX loader at {path}"));
+        // SAFETY: capture the thread's load error before any other OS call.
+        let load_code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        let metadata = std::fs::metadata(&path).map(|m| m.is_file());
+        return Err(loader_failure(&path, load_code, metadata));
     }
     let module = module as usize;
     let (create, destroy, configure, query, dispatch) = (
@@ -402,4 +405,62 @@ fn load() -> Result<String, String> {
     let upscaler = names(CREATE_UPSCALE);
     let framegeneration = names(CREATE_FRAMEGENERATION);
     Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+}
+
+// This observation follows the failed load; it does not change the search
+// or establish which dependency or other loader condition caused the error.
+fn loader_failure(path: &str, load_code: u32, metadata: std::io::Result<bool>) -> String {
+    let detail = match metadata {
+        Ok(true) => "file exists but failed to load".to_owned(),
+        Ok(false) => "path is not a file".to_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "file not found when checked".to_owned(),
+        Err(error) => match error.raw_os_error() {
+            Some(code) => format!("could not check path ({:?}, OS error {code})", error.kind()),
+            None => format!("could not check path ({:?})", error.kind()),
+        },
+    };
+    format!("FidelityFX loader: {detail} (LoadLibraryExW Win32 error {load_code}) at {path}")
+}
+
+#[cfg(test)]
+mod loader_error_tests {
+    use super::loader_failure;
+    use std::io::{Error, ErrorKind};
+
+    const PATH: &str = r"X:\fixture\amd_fidelityfx_loader_dx12.dll";
+
+    #[test]
+    fn missing_file_is_reported_with_original_load_error() {
+        let msg = loader_failure(PATH, 126, Err(Error::new(ErrorKind::NotFound, "fixture")));
+        assert!(msg.contains("file not found"), "{msg}");
+        assert!(msg.contains("Win32 error 126"), "{msg}");
+        assert!(msg.ends_with(PATH), "{msg}");
+    }
+
+    #[test]
+    fn present_loader_is_not_reported_missing_when_load_fails() {
+        for code in [126, 193] {
+            let msg = loader_failure(PATH, code, Ok(true));
+            assert!(msg.contains("file exists but failed to load"), "{msg}");
+            assert!(!msg.contains("not found"), "{msg}");
+            assert!(msg.contains(&format!("Win32 error {code}")), "{msg}");
+            assert!(msg.ends_with(PATH), "{msg}");
+        }
+    }
+
+    #[test]
+    fn directory_is_not_reported_as_a_missing_loader() {
+        let msg = loader_failure(PATH, 193, Ok(false));
+        assert!(msg.contains("not a file"), "{msg}");
+        assert!(msg.contains("Win32 error 193"), "{msg}");
+    }
+
+    #[test]
+    fn uncheckable_loader_does_not_claim_that_file_is_missing() {
+        let msg = loader_failure(PATH, 126, Err(Error::new(ErrorKind::PermissionDenied, "fixture")));
+        assert!(msg.contains("could not check"), "{msg}");
+        assert!(msg.contains("PermissionDenied"), "{msg}");
+        assert!(msg.contains("Win32 error 126"), "{msg}");
+        assert!(!msg.contains("not found"), "{msg}");
+    }
 }
