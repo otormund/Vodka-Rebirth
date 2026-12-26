@@ -92,6 +92,22 @@ fn finish(base:&Path,key:&[u8;32],outcome:worker::WorkerOutcome)->Result<()>{
     Ok(())
 }
 
+/// Optional post-commit convenience, never part of the update transaction.
+/// Hold the exact committed pair and receipt through consent and creation.
+fn offer_initial_shortcut(
+    base:&Path,key:&[u8;32],outcome:&worker::WorkerOutcome,
+    ask:impl FnOnce()->bool,create:impl FnOnce(&Path)->Result<()>,warn:impl FnOnce(&anyhow::Error),
+) {
+    let result=(||->Result<()> {
+        if outcome.rolled_back {return Ok(());}
+        let Some(expected)=outcome.installed.as_ref() else{return Ok(());};
+        let pinned=super::paired_tx::pin_current_relay(base,key,Some(expected))?;
+        if ask(){create(pinned.path())?;}
+        Ok(())
+    })();
+    if let Err(error)=result{warn(&error);}
+}
+
 fn stable_or_provision(own:&Path,base:&Path,key:&[u8;32])->Result<()>{
     let target=fixed(base);
     if !same_path(own,&target){
@@ -128,7 +144,12 @@ fn stable_or_provision(own:&Path,base:&Path,key:&[u8;32])->Result<()>{
     let data=downloaded.candidate();
     let engine=Engine::prepare(base,key,&selection,Input{previous:None,new_raw:data.raw(),new_sig:data.signature(),zip:downloaded.zip()})?;
     let permit=FreshPermit{tag:candidate.tag,digest:candidate.digest};
-    finish(base,key,worker::run_fresh(engine,permit,base)?)
+    let outcome=worker::run_fresh(engine,permit,base)?;
+    offer_initial_shortcut(base,key,&outcome,
+        ||confirm("Create a desktop shortcut for Vodka Rebirth? This opens the launcher, not Quick Play."),
+        |launcher|crate::shortcut::create_installer_shortcut(base,launcher),
+        |error|notice(&format!("The optional desktop shortcut was not created. Existing files were kept.\n\n{error:#}"),true));
+    finish(base,key,outcome)
 }
 
 fn requested(own:&Path,mode:BootstrapMode)->Result<()>{

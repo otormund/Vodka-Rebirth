@@ -3,7 +3,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use crate::{quick_play::ARG, shortcut::Entry};
@@ -18,16 +18,17 @@ use ::windows::{
         },
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-            CoUninitialize, IPersistFile, IPersistStream, STREAM_SEEK_SET,
+            CoTaskMemFree, CoUninitialize, IPersistFile, IPersistStream, STREAM_SEEK_SET,
         },
         UI::{
             Shell::{
-                IShellLinkDataList, IShellLinkW, SHCreateMemStream, SLDF_RUNAS_USER, ShellLink,
+                FOLDERID_Desktop, IShellLinkDataList, IShellLinkW, KF_FLAG_DEFAULT,
+                SHCreateMemStream, SHGetKnownFolderPath, SLDF_RUNAS_USER, ShellLink,
             },
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
     },
-    core::{HSTRING, Interface},
+    core::{HSTRING, Interface, PWSTR},
 };
 use anyhow::{Context, Result, ensure};
 
@@ -174,10 +175,18 @@ fn configure_link(link: &IShellLinkW, exe: &Path, entry: Entry) -> Result<()> {
 }
 
 pub(crate) fn create_new(path: &Path, exe: &Path) -> Result<()> {
+    create_new_entry(path, exe, Entry::QuickPlay)
+}
+
+pub(crate) fn create_new_launcher(path: &Path, exe: &Path) -> Result<()> {
+    create_new_entry(path, exe, Entry::Launcher)
+}
+
+fn create_new_entry(path: &Path, exe: &Path, entry: Entry) -> Result<()> {
     // Serialize before creating the desktop file. COM must never open a
     // writable pathname that a concurrent replacement could redirect.
     let bytes = with_link(|link, _| {
-        configure_link(link, exe, Entry::QuickPlay)?;
+        configure_link(link, exe, entry)?;
         const LIMIT: usize = 1024 * 1024;
         let mut bytes = vec![0u8; LIMIT + 1];
         let mut count = 0u32;
@@ -209,6 +218,26 @@ pub(crate) fn create_new(path: &Path, exe: &Path) -> Result<()> {
         return Err(error).context("Could not save the desktop shortcut");
     }
     Ok(())
+}
+
+// Resolve the current user's real Windows Desktop only after the installer
+// opt-in. The folder may have been legitimately redirected by Windows.
+pub(crate) fn desktop_directory() -> Result<PathBuf> {
+    struct Folder(PWSTR);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            // SAFETY: SHGetKnownFolderPath returns a CoTaskMem-owned string.
+            unsafe { CoTaskMemFree(Some(self.0.0.cast())) }
+        }
+    }
+    // SAFETY: known folder GUID, no alternate token and no creation flag.
+    let folder = Folder(unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) }
+        .context("Could not locate the desktop folder")?);
+    ensure!(!folder.0.0.is_null(), "Could not locate the desktop folder");
+    // SAFETY: the owned string is NUL-terminated and lives until the copy.
+    let path = PathBuf::from(OsString::from_wide(unsafe { folder.0.as_wide() }));
+    ensure!(path.is_absolute() && path.is_dir(), "The desktop folder does not exist.");
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -251,4 +280,37 @@ fn shell_link_has_the_launcher_icon_and_working_directory() {
         Ok(())
     })
     .unwrap();
+}
+
+
+#[test]
+fn installer_shortcut_link_is_normal_launcher_with_icon_and_workdir() {
+    let dir=tempfile::tempdir().unwrap();
+    let exe=dir.path().join("vodka-rebirth-launcher.exe");
+    std::fs::write(&exe,b"synthetic launcher, not executable").unwrap();
+    let path=dir.path().join(NAME);
+    create_new_launcher(&path,&exe).unwrap();
+    with_link(|link,file| {
+        let mut target=[0;32768];let mut args=[0;256];
+        let mut folder=[0;32768];let mut icon=[0;32768];let mut index=-1;
+        // Only the synthetic .lnk is loaded; never resolve/run its target.
+        unsafe {
+            file.Load(&HSTRING::from(path.as_path()),STGM_READ)?;
+            link.GetPath(&mut target,std::ptr::null_mut(),0)?;
+            link.GetArguments(&mut args)?;
+            link.GetWorkingDirectory(&mut folder)?;
+            link.GetIconLocation(&mut icon,&mut index)?;
+            assert_eq!(link.GetShowCmd()?,SW_SHOWNORMAL);
+            assert_eq!(link.cast::<IShellLinkDataList>()?.GetFlags()? & SLDF_RUNAS_USER.0 as u32,0);
+        }
+        assert!(string(&args).is_empty(),"Installer shortcut must open launcher, not Quick Play");
+        assert!(same_file::is_same_file(Path::new(&string(&target)),&exe)?);
+        assert!(same_file::is_same_file(Path::new(&string(&folder)),dir.path())?);
+        assert!(same_file::is_same_file(Path::new(&string(&icon)),&exe)?);
+        assert_eq!(index,0);
+        Ok(())
+    }).unwrap();
+    let original=std::fs::read(&path).unwrap();
+    assert!(create_new_launcher(&path,&exe).is_err());
+    assert_eq!(std::fs::read(path).unwrap(),original);
 }

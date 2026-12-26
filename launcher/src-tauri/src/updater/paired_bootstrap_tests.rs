@@ -159,3 +159,69 @@ fn phase_c_public_update_capability_fails_closed_without_release_pin_or_writes()
     let helper=main.find("updater::run_bootstrap_requested").unwrap();
     assert!(health<helper,"Helper must never intercept the ordinary candidate health lane");
 }
+
+
+#[test]
+fn installer_shortcut_offer_requires_exact_committed_verified_pair_and_consent() {
+    use crate::updater::paired_tx::tests::Fixture;
+    let fixture=Fixture::new();
+    let outcome=worker::WorkerOutcome{installed:Some(fixture.old.receipt.clone()),rolled_back:false};
+    let ask_count=Cell::new(0);
+    let create_count=Cell::new(0);
+    offer_initial_shortcut(&fixture.base,&fixture.old.key,&outcome,
+        ||{ask_count.set(ask_count.get()+1);true},
+        |target|{
+            create_count.set(create_count.get()+1);
+            assert_eq!(target,fixture.root().join(LAUNCHER_NAME));
+            assert!(File::options().write(true).open(target).is_err(),"Signed launcher must be pinned throughout creation");
+            Ok(())
+        },|error|panic!("unexpected failure: {error:#}"));
+    assert_eq!((ask_count.get(),create_count.get()),(1,1));
+    offer_initial_shortcut(&fixture.base,&fixture.old.key,&outcome,
+        ||{ask_count.set(ask_count.get()+1);false},
+        |_|panic!("declined installer option must not touch desktop"),
+        |error|panic!("declined option unexpectedly errored: {error:#}"));
+    assert_eq!((ask_count.get(),create_count.get()),(2,1));
+    for outcome in [
+        worker::WorkerOutcome{installed:Some(fixture.old.receipt.clone()),rolled_back:true},
+        worker::WorkerOutcome{installed:None,rolled_back:false},
+    ] {
+        offer_initial_shortcut(&fixture.base,&fixture.old.key,&outcome,
+            ||panic!("no offer without successful fresh commit"),
+            |_|panic!("write on rollback"),|_|panic!("rollback should not need verification"));
+    }
+    fixture.assert_unrelated();
+}
+
+#[test]
+fn installer_shortcut_offer_integrity_or_optional_write_failure_is_nonfatal() {
+    use crate::updater::paired_tx::tests::Fixture;
+    let fixture=Fixture::new();
+    let installed=fixture.old.receipt.clone();
+    let committed=worker::WorkerOutcome{installed:Some(installed.clone()),rolled_back:false};
+    let failures=Cell::new(0);
+    offer_initial_shortcut(&fixture.base,&fixture.old.key,&committed,
+        ||true,|_|bail!("synthetic desktop collision"),
+        |error|{assert!(error.to_string().contains("synthetic desktop collision"));failures.set(failures.get()+1);});
+    assert_eq!(failures.get(),1);
+    let mut wrong=installed;wrong.digest="f".repeat(64);
+    let mismatch=worker::WorkerOutcome{installed:Some(wrong),rolled_back:false};
+    offer_initial_shortcut(&fixture.base,&fixture.old.key,&mismatch,
+        ||panic!("must not ask for a changed signed receipt"), |_|panic!("unverified target"),
+        |_|failures.set(failures.get()+1));
+    assert_eq!(failures.get(),2);
+    let signature=fixture.base.join("updates/current").join(SIGNATURE_NAME);
+    fs::remove_file(&signature).unwrap(); // Only synthetic, test-owned receipt.
+    offer_initial_shortcut(&fixture.base,&fixture.old.key,&committed,
+        ||panic!("must not ask without a current signature"), |_|panic!("unverified target"),
+        |_|failures.set(failures.get()+1));
+    assert_eq!(failures.get(),3);
+    fs::write(&signature,&fixture.old.sig).unwrap();
+    fs::write(fixture.root().join("vodka.exe"),b"tampered fixture").unwrap();
+    offer_initial_shortcut(&fixture.base,&fixture.old.key,&committed,
+        ||panic!("must not ask for a changed pair"), |_|panic!("unverified target"),
+        |_|failures.set(failures.get()+1));
+    assert_eq!(failures.get(),4);
+    assert_eq!(fs::read(fixture.root().join("vodka.exe")).unwrap(),b"tampered fixture");
+    fixture.assert_unrelated();
+}

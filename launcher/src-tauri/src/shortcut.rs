@@ -1,5 +1,5 @@
-//! Only explicit UI commands can change the fixed desktop entry. The shortcut
-//! targets this launcher, so moving settings or changing them needs no rewrite.
+//! Only an explicit UI command or initial installer opt-in can create a desktop
+//! shortcut. The shortcut targets this launcher; settings changes need no rewrite.
 use std::{fs, path::{Path, PathBuf}};
 
 use anyhow::{Context, Result, ensure};
@@ -127,6 +127,31 @@ fn edit(desktop: &Path, exe: &Path, remove: bool) -> Result<Outcome> {
     }
 }
 
+/// Called by the signed bootstrap only while the committed pair and its receipt
+/// are pinned. Unlike Quick Play, this link starts the ordinary launcher.
+#[cfg(windows)]
+pub(crate) fn create_installer_shortcut(base: &Path, exe: &Path) -> Result<()> {
+    ensure!(base == crate::rebirth::root()? && base == crate::process::public_launch::actual_base()?,
+        "The desktop shortcut requires the actual Windows user's Rebirth installation");
+    installer_shortcut_at(&platform::desktop_directory()?, base, exe)
+}
+
+#[cfg(windows)]
+fn installer_shortcut_at(desktop: &Path, base: &Path, exe: &Path) -> Result<()> {
+    ensure!(desktop.is_absolute() && desktop.is_dir(), "The desktop folder does not exist.");
+    let expected = base.join("install").join("vodka-rebirth-launcher.exe");
+    ensure!(exe == expected && exe.is_absolute() && exe.is_file(),
+        "Only the verified Rebirth launcher can create an installer desktop shortcut");
+    crate::rebirth::check(exe)?;
+    let path = desktop.join(platform::NAME);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => anyhow::bail!("Another file or shortcut already exists at {}. The existing entry was kept.", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error).context("Checking the desktop shortcut"),
+    }
+    platform::create_new_launcher(&path, exe)
+}
+
 fn inspect(path: &Path, exe: &Path) -> Result<Option<(Entry, same_file::Handle)>> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -205,6 +230,37 @@ mod tests {
         assert_eq!(edit(dir, &exe, true).unwrap(), Outcome::Removed);
         assert!(!path.exists());
         assert_eq!(edit(dir, &exe, true).unwrap(), Outcome::Absent);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installer_shortcut_rejects_foreign_targets_and_preserves_every_existing_entry() {
+        let temp=tempfile::tempdir().unwrap();
+        let base=temp.path().join("Rebirth");
+        let desktop=temp.path().join("Desktop-fixture");
+        fs::create_dir_all(base.join("install")).unwrap();
+        fs::create_dir(&desktop).unwrap();
+        let target=base.join("install/vodka-rebirth-launcher.exe");
+        let other=temp.path().join("vodka-rebirth-launcher.exe");
+        fs::write(&target,b"synthetic launcher").unwrap();
+        fs::write(&other,b"unrelated executable").unwrap();
+        let path=desktop.join(platform::NAME);
+        assert!(installer_shortcut_at(&desktop,&base,&other).is_err());
+        assert!(!path.exists());
+        let old=desktop.join("VODKA.lnk");
+        fs::write(&old,b"original VODKA link").unwrap();
+        fs::write(&path,b"unrelated existing entry").unwrap();
+        assert!(installer_shortcut_at(&desktop,&base,&target).is_err());
+        assert_eq!(fs::read(&path).unwrap(),b"unrelated existing entry");
+        // Only the synthetic test-owned placeholder is removed.
+        fs::remove_file(&path).unwrap();
+        installer_shortcut_at(&desktop,&base,&target).unwrap();
+        assert!(platform::inspect(&path,&target).unwrap()==Some(Entry::Launcher));
+        let bytes=fs::read(&path).unwrap();
+        assert!(installer_shortcut_at(&desktop,&base,&target).is_err());
+        assert_eq!(fs::read(&path).unwrap(),bytes);
+        assert_eq!(fs::read(old).unwrap(),b"original VODKA link");
+        assert!(!desktop.join(platform::ALTERNATE.unwrap()).exists());
     }
 
     #[cfg(windows)]
