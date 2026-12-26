@@ -1027,11 +1027,26 @@ fn follows_cpu_bound_now() -> bool {
     follows_cpu_bound(ACTIVE.load(Relaxed), crate::streamline::active(), cpu_sleep_policy())
 }
 
-/// A frame of the title's was presented.
-pub(crate) fn frame_load(load: Load) {
-    if cpu_sleep_policy() != CpuSleep::Auto {
+fn with_cpu_watch(policy: CpuSleep, streamline: impl FnOnce() -> bool, verdict: &AtomicU64, watch: impl FnOnce()) {
+    if policy != CpuSleep::Auto {
         return;
     }
+    // A successful, process-wide Streamline startup never falls back to
+    // NVAPI. Its sleep does not use the automatic NVAPI watch. Keep the
+    // inactive verdict clear without taking the watch lock every present.
+    if streamline() {
+        verdict.store(0, Relaxed);
+        return;
+    }
+    watch();
+}
+
+/// A frame of the title's was presented.
+pub(crate) fn frame_load(load: Load) {
+    with_cpu_watch(cpu_sleep_policy(), crate::streamline::active, &CPU_BOUND, || frame_load_auto(load));
+}
+
+fn frame_load_auto(load: Load) {
     let mut watch = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
     let api = if follows_cpu_bound_now() { API.get().and_then(|api| api.as_ref().ok()) } else { None };
     let Some(api) = api else {
@@ -1802,6 +1817,35 @@ mod tests {
         }
         assert!(should_sleep(CpuSleep::Auto, false, false) && !should_sleep(CpuSleep::Auto, true, false));
         assert!(should_sleep(CpuSleep::Always, true, false) && !should_sleep(CpuSleep::Never, false, false));
+    }
+
+    #[test]
+    fn streamlines_automatic_policy_never_takes_the_nvapi_watch() {
+        let verdict = AtomicU64::new(7);
+        let calls = std::cell::Cell::new(0);
+        for _ in 0..1000 {
+            with_cpu_watch(CpuSleep::Auto, || true, &verdict, || {
+                calls.set(calls.get() + 1);
+                verdict.store(0, Relaxed); // the old inactive-watch reset
+            });
+        }
+        assert_eq!(calls.get(), 0, "unneeded NVAPI watch locks");
+        assert_eq!(verdict.load(Relaxed), 0, "inactive verdict remains clear");
+    }
+
+    #[test]
+    fn nvapi_automatic_and_explicit_sleep_policies_keep_their_watch_behavior() {
+        let verdict = AtomicU64::new(7);
+        let calls = std::cell::Cell::new(0);
+        for _ in 0..1000 {
+            with_cpu_watch(CpuSleep::Auto, || false, &verdict, || calls.set(calls.get() + 1));
+        }
+        assert_eq!(calls.get(), 1000, "NVAPI Auto still observes every frame");
+        assert_eq!(verdict.load(Relaxed), 7, "the NVAPI watch owns its verdict");
+        for policy in [CpuSleep::Always, CpuSleep::Never] {
+            with_cpu_watch(policy, || panic!("no backend probe needed"), &verdict, || panic!("no watch needed"));
+        }
+        assert_eq!(verdict.load(Relaxed), 7, "explicit policies remain untouched");
     }
 
     #[test]
