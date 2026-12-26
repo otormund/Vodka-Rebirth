@@ -95,19 +95,57 @@ function coverage(s,end,ordered) {
     maxObservedGapSec:ordered && !s.untimed && s.timed>=2 ? round(s.gap/1000) : null,
     secondsSinceLastAtLogEnd:ordered && !s.untimed && end!=null && s.last!=null ? round((end-s.last)/1000) : null};
 }
+// Exact host Meter report: the counts are intervals between title-loop
+// presents, not generated pictures or independent base-frame completions.
+// Percentiles/extrema are printed to one decimal place; keep each window's
+// tails descriptive, never pool them into a global percentile.
+function titlePresentWindow(line) {
+  const marker='times between presents over ';
+  if(line.indexOf(marker)!==line.lastIndexOf(marker)) return null;
+  const hit=/(?:^|\s)times between presents over (\d+) frames: shortest (\d+\.\d) ms, median (\d+\.\d), 95th percentile (\d+\.\d), 99th (\d+\.\d), longest (\d+\.\d); change from one to the next: median (\d+\.\d) ms, 95th percentile (\d+\.\d), largest (\d+\.\d); total interval (\d+) us(?:\s+adaptive_wait_us=\d+)?\s*$/.exec(line);
+  if(!hit) return null;
+  const [n,shortest,median,p95,p99,longest,stepMedian,stepP95,stepMax,total]=hit.slice(1).map(Number);
+  if(!Number.isSafeInteger(n) || n<2 || !Number.isSafeInteger(total) || total<=0) return null;
+  const timings=[shortest,median,p95,p99,longest,stepMedian,stepP95,stepMax];
+  // The producer stores integer u32 microseconds before printing ms.
+  if(!timings.every(v=>Number.isFinite(v)&&v<=4294967.3) || shortest>median || median>p95 || p95>p99 || p99>longest ||
+      stepMedian>stepP95 || stepP95>stepMax) return null;
+  const mean=total/n/1000;
+  if(mean<shortest-0.050000001 || mean>longest+0.050000001) return null;
+  return {n,total,p95,p99,longest};
+}
 export function runtime(text) {
   const m={rows:0,validBudgetRows:0,peakCardMiB:null,minPointHeadroomMiB:null,minWindowHeadroomMiB:null,
     budgetSamples:null,atBudgetSamples:null,rowsWithWindowMinimum:0,rowsWithPressureCounts:0};
   const d={rows:0,validRows:0,requests:null,failed:null,destinationMB:null,reportedSeconds:null};
-  const mc={gap:0,last:null,timed:0,untimed:0}, dc={...mc}; let end=null, ordered=true, lastLineTimed=false, reportedDroppedLogEvents=0;
+  const p={rows:0,validRows:0,reportedIntervals:null,reportedTotalIntervalUs:null,
+    meanIntervalsPerSecond:null,meanIntervalMs:null,worstReportedWindowP95Ms:null,
+    worstReportedWindowP99Ms:null,longestReportedIntervalMs:null};
+  const mc={gap:0,last:null,timed:0,untimed:0}, dc={...mc}, pc={...mc}; let end=null, ordered=true, lastLineTimed=false, reportedDroppedLogEvents=0;
   for(const raw of lines(text)) {
-    const line=raw.replace(/\x1b\[[0-9;]*m/g,'');
+    // Launcher logs prefix the original Rust output once with its stream.
+    // Strip only that exact wrapper, also preserving wrapped loss notices.
+    const line=raw.replace(/\x1b\[[0-9;]*m/g,'').replace(/^\s*\[(?:stderr|stdout)\] /,'');
     const loss=/^\[logging: dropped (\d+) events while output was slow\]$/.exec(line.trim());
     if(loss) reportedDroppedLogEvents=bump(reportedDroppedLogEvents,Number(loss[1]));
     const stamp=/^\s*\[?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))/.exec(line);
     const t=stamp && Number.isFinite(Date.parse(stamp[1]))?Date.parse(stamp[1]):null;
     if(line.trim()) lastLineTimed=t!=null;
     if(t!=null){ if(end!=null && t<end) ordered=false; end=t; }
+    if(line.includes('times between presents over ')) {
+      p.rows++;
+      const window=titlePresentWindow(line);
+      // A repeated or reversed timestamp is not a fresh title report. No
+      // cross-session/duplicate detection is possible for an untimed excerpt.
+      if(window && (t==null || pc.last==null || t>pc.last)) {
+        p.validRows++; observe(pc,t);
+        p.reportedIntervals=bump(p.reportedIntervals,window.n);
+        p.reportedTotalIntervalUs=bump(p.reportedTotalIntervalUs,window.total);
+        p.worstReportedWindowP95Ms=Math.max(p.worstReportedWindowP95Ms??window.p95,window.p95);
+        p.worstReportedWindowP99Ms=Math.max(p.worstReportedWindowP99Ms??window.p99,window.p99);
+        p.longestReportedIntervalMs=Math.max(p.longestReportedIntervalMs??window.longest,window.longest);
+      }
+    }
     if(line.includes('card memory summary')) {
       m.rows++;
       const used=field(line,'card_mb'), budget=field(line,'budget_mb');
@@ -131,18 +169,25 @@ export function runtime(text) {
     }
   }
   if(d.validRows){d.reportedSeconds=round(d.reportedSeconds);d.destinationMB=round(d.destinationMB);}
+  if(p.validRows){
+    p.meanIntervalsPerSecond=round(p.reportedIntervals/p.reportedTotalIntervalUs*1000000);
+    p.meanIntervalMs=round(p.reportedTotalIntervalUs/p.reportedIntervals/1000);
+  }
   const warnings=[];
   if(!m.validBudgetRows) warnings.push('No usable card budget samples');
   if(!d.validRows) warnings.push('No usable DirectStorage request windows');
-  if(m.rows!==m.validBudgetRows || d.rows!==d.validRows) warnings.push('Malformed or unavailable records excluded');
+  if(!p.validRows) warnings.push('No usable title-present interval windows');
+  if(m.rows!==m.validBudgetRows || d.rows!==d.validRows || p.rows!==p.validRows) warnings.push('Malformed, repeated, reversed or unavailable records excluded');
   if(!ordered) warnings.push('Timestamp order reversed; coverage unknown');
   if(reportedDroppedLogEvents) warnings.push('Async logging reported dropped events; coverage incomplete, affected subsystems unknown');
   const logEnd=lastLineTimed?end:null;
   const memory={...m,...coverage(mc,logEnd,ordered)}, storage={...d,...coverage(dc,logEnd,ordered)};
-  for(const [label,s] of [['memory',memory],['storage',storage]]) {
+  const titlePresentIntervals={...p,...coverage(pc,logEnd,ordered),
+    measurement:'Reported title present-loop intervals. The boundary differs by path (direct DXGI entry versus after explicit frame-generation presentation work). Not GPU completion, rendered FPS, generated FPS, physical scanout or input latency. Only logged windows; tails are rounded window values, not pooled percentiles or complete run coverage.'};
+  for(const [label,s] of [['memory',memory],['storage',storage],['title present intervals',titlePresentIntervals]]) {
     if((s.secondsSinceLastAtLogEnd??0)>30 || (s.maxObservedGapSec??0)>30) warnings.push(label+': sample gap or tail over 30 s; not continuous coverage');
   }
-  return {schema:'rebirth.log.v1',fps:null,reportedDroppedLogEvents,memory,storage,warnings};
+  return {schema:'rebirth.log.v1',fps:null,reportedDroppedLogEvents,memory,storage,titlePresentIntervals,warnings};
 }
 const usage='node tools/rebirth/perf.mjs log RUN.log | frames BASE.csv META.json | compare A.csv A.json B.csv B.json [--out NEW.json]';
 function cli(args) {

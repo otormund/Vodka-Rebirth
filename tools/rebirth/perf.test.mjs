@@ -69,6 +69,101 @@ test('exact decimal endpoints make the 65 ms hitch threshold inclusive', () => {
   assert.throws(()=>frames(csv(['63.0001','128.0001'])),/precision|Malformed/);
   assert.throws(()=>frames(csv(['9007199254740.990','9007199254740.992'])),/endpoint/);
 });
+const titleWindow = (n, total, [shortest, median, p95, p99, longest]) =>
+  `times between presents over ${n} frames: shortest ${shortest} ms, median ${median}, 95th percentile ${p95}, 99th ${p99}, longest ${longest}; change from one to the next: median 0.5 ms, 95th percentile 1.0, largest 2.5; total interval ${total} us`;
+const titleA = titleWindow(150,5000000,['30.0','33.3','35.0','38.0','45.0']);
+const titleB = titleWindow(200,5000000,['20.0','25.0','30.0','33.0','40.0']);
+
+test('host title intervals use matched weighted window totals without claiming rendered or generated FPS', () => {
+  const r=runtime([
+    `2026-01-01T08:00:05.000Z INFO larp_gpu::host: ${titleA} adaptive_wait_us=200`,
+    '2026-01-01T08:00:06.000Z INFO DLSS frame generation: running status=0x0 presented_each=2',
+    `2026-01-01T08:00:10.000Z INFO larp_gpu::host: ${titleB}`,
+    '2026-01-01T08:00:12.000Z INFO 99.0 fps, 10.1 ms/frame',
+  ].join('\n'));
+  const title=r.titlePresentIntervals;
+  assert.equal(r.fps,null);
+  assert.equal(title.rows,2); assert.equal(title.validRows,2);
+  assert.equal(title.reportedIntervals,350); assert.equal(title.reportedTotalIntervalUs,10000000);
+  assert.equal(title.meanIntervalsPerSecond,35); assert.equal(title.meanIntervalMs,28.571);
+  assert.equal(title.worstReportedWindowP95Ms,35); assert.equal(title.worstReportedWindowP99Ms,38);
+  assert.equal(title.longestReportedIntervalMs,45);
+  assert.equal(title.maxObservedGapSec,5); assert.equal(title.secondsSinceLastAtLogEnd,2);
+  assert.match(title.measurement,/present-loop|present-call/i);
+  assert.match(title.measurement,/not.*GPU|not.*rendered/i);
+  assert.match(title.measurement,/generated|scanout/i);
+  assert.ok(!('p95Ms' in title) && !('p99Ms' in title), 'window tails cannot be pooled');
+  assert.ok(!('generatedFps' in title));
+});
+
+test('title interval windows reject invalid and repeated data instead of inventing inferred cadence', () => {
+  const invalid = [
+    titleA.replace('150 frames','1 frames'), titleA.replace('5000000 us','0 us'),
+    titleA.replace('5000000 us','9007199254740992 us'), titleA.replace('median 33.3','median 29.0'),
+    titleA.replace('5000000 us','1000000 us'), titleA.replace('largest 2.5','largest 0.5'),
+    `${titleA} ${titleA}`, titleA.replace('95th percentile 35.0','95th percentile NaN'),
+  ];
+  const r = runtime([
+    `2026-01-01T08:00:05.000Z ${titleA}`,
+    `2026-01-01T08:00:05.000Z ${titleA}`,
+    ...invalid.map((line,i) => `2026-01-01T08:00:${String(i+11).padStart(2,'0')}.000Z ${line}`),
+    '[logging: dropped 3 events while output was slow]',
+  ].join('\n'));
+  const title=r.titlePresentIntervals;
+  assert.equal(title.rows,invalid.length+2); assert.equal(title.validRows,1);
+  assert.equal(title.reportedIntervals,150); assert.equal(title.meanIntervalsPerSecond,30);
+  assert.equal(title.secondsSinceLastAtLogEnd,null);
+  assert.ok(r.warnings.some(w=>/malformed|unavailable/i.test(w)));
+  assert.ok(r.warnings.some(w=>/logging.*coverage/i.test(w)));
+  const empty=runtime('DLSS frame generation: running presented_each=2');
+  assert.equal(empty.titlePresentIntervals.validRows,0);
+  assert.equal(empty.titlePresentIntervals.meanIntervalsPerSecond,null);
+  assert.equal(empty.fps,null);
+});
+
+test('untimed and reversed title reports do not claim continuous timestamp coverage', () => {
+  const untimed=runtime([titleA,titleB].join('\n')).titlePresentIntervals;
+  assert.equal(untimed.validRows,2); assert.equal(untimed.untimedRows,2);
+  assert.equal(untimed.maxObservedGapSec,null); assert.equal(untimed.secondsSinceLastAtLogEnd,null);
+  const reversed=runtime([`2026-01-01T08:00:10Z ${titleA}`,`2026-01-01T08:00:05Z ${titleB}`].join('\n'));
+  assert.equal(reversed.titlePresentIntervals.validRows,1);
+  assert.equal(reversed.titlePresentIntervals.maxObservedGapSec,null);
+  assert.equal(reversed.titlePresentIntervals.secondsSinceLastAtLogEnd,null);
+});
+test('launcher stdout/stderr wrapper preserves Rust timestamps and logger loss notices', () => {
+  const r = runtime([
+    `[stderr] 2026-01-01T08:00:05.000Z INFO larp_gpu::host: ${titleA}`,
+    `[stdout] 2026-01-01T08:00:10.000Z INFO larp_gpu::host: ${titleB}`,
+    '[stderr] 2026-01-01T08:00:12.000Z INFO gpu: card memory summary card_mb=5 budget_mb=10',
+    '[stdout] [logging: dropped 3 events while output was slow]',
+  ].join('\n'));
+  assert.equal(r.titlePresentIntervals.timedRows,2);
+  assert.equal(r.titlePresentIntervals.untimedRows,0);
+  assert.equal(r.titlePresentIntervals.maxObservedGapSec,5);
+  assert.equal(r.titlePresentIntervals.secondsSinceLastAtLogEnd,null);
+  assert.equal(r.memory.timedRows,1);
+  assert.equal(r.reportedDroppedLogEvents,3);
+  assert.ok(r.warnings.some(w=>/logging.*coverage/i.test(w)));
+});
+
+test('wrapped and bare repeats/reversed timestamps are rejected, not arbitrary prefixes promoted', () => {
+  const r=runtime([
+    `2026-01-01T08:00:05.000Z ${titleA}`,
+    `[stderr] 2026-01-01T08:00:05.000Z ${titleA}`,
+    `[stdout] 2026-01-01T08:00:04.000Z ${titleB}`,
+  ].join('\n'));
+  assert.equal(r.titlePresentIntervals.validRows,1);
+  assert.equal(r.titlePresentIntervals.timedRows,1);
+  assert.equal(r.titlePresentIntervals.maxObservedGapSec,null);
+  assert.equal(r.titlePresentIntervals.secondsSinceLastAtLogEnd,null);
+  assert.ok(r.warnings.some(w=>/timestamp order reversed/i.test(w)));
+  for(const prefix of ['[arbitrary] ','[stderr] [stdout] ','[STDERR] ']) {
+    const unknown=runtime(`${prefix}2026-01-01T08:00:05.000Z ${titleA}`);
+    assert.equal(unknown.titlePresentIntervals.timedRows,0);
+    assert.equal(unknown.titlePresentIntervals.untimedRows,1);
+    assert.equal(unknown.titlePresentIntervals.secondsSinceLastAtLogEnd,null);
+  }
+});
 test('async logger loss is visible even before the first timestamp, not attributed to a subsystem', () => {
   const r=runtime([
     '[logging: dropped 7 events while output was slow]',
