@@ -367,19 +367,67 @@ pub(crate) fn run(
     publish_set(&out, &header, &files)
 }
 
-fn compare(old: &Manifest, new: &Manifest) -> bool {
-    if old.sources != new.sources {
-        println!("sources {} -> {}", old.sources, new.sources)
+// A table comparison can classify the output-key components it contains, not
+// assert cache admission. The body digest covers both DXIL and binding ABI.
+#[derive(Clone, Copy, Default)]
+struct CacheImpact {
+    same_output_inputs: usize,
+    body_changed: usize,
+    profile_changed: usize,
+    both_changed: usize,
+    gained_output: usize,
+    lost_output: usize,
+    fallback_unknown: usize,
+}
+
+impl CacheImpact {
+    fn observe(&mut self, same_profile: bool, left: Option<Expected>, right: Option<Expected>) {
+        use Expected::Digest;
+        match (left, right) {
+            (None, None) => (), // No covered variant in either table (e.g. non-pixel quad).
+            (Some(Digest(a)), Some(Digest(b))) => match (same_profile, a == b) {
+                (true, true) => self.same_output_inputs += 1,
+                (true, false) => self.body_changed += 1,
+                (false, true) => self.profile_changed += 1,
+                (false, false) => self.both_changed += 1,
+            },
+            (Some(Digest(_)), _) => self.lost_output += 1,
+            (_, Some(Digest(_))) => self.gained_output += 1,
+            _ => self.fallback_unknown += 1,
+        }
     }
+
+    fn line(&self, profile: &str, form: Covered) -> String {
+        format!(
+            "cache-impact {profile} {form:?}: same_output_inputs={} body_changed={} profile_changed={} both_changed={} gained_output={} lost_output={} fallback_unknown={}",
+            self.same_output_inputs, self.body_changed, self.profile_changed, self.both_changed,
+            self.gained_output, self.lost_output, self.fallback_unknown,
+        )
+    }
+}
+
+fn compare(old: &Manifest, new: &Manifest) -> bool {
+    compare_with(old, new, |line| println!("{line}"))
+}
+
+fn compare_with(old: &Manifest, new: &Manifest, mut emit: impl FnMut(String)) -> bool {
+    if old.sources != new.sources {
+        emit(format!("sources {} -> {}", old.sources, new.sources));
+    }
+    emit("cache-impact scope: per-table output digests (DXIL and binding ABI together) and profile settings, not measured cache hits. A matching output-key candidate still requires a matching key/body version, rules, flags, variant, full container and trusted eligible profile in each build. Uncovered translations, custom settings, unpromoted or stripped variants and source fallback are not proven reusable by this report.".into());
     let all: BTreeSet<_> = old.ids().iter().chain(new.ids()).collect();
     for (p, (a, b)) in old.profiles.iter().zip(&new.profiles).enumerate() {
         if a != b {
-            println!("{} signature {} -> {}", a.name, hex(&a.signature), hex(&b.signature))
+            emit(format!("{} signature {} -> {}", a.name, hex(&a.signature), hex(&b.signature)));
         }
+        let same_profile = a == b;
+        let forms = [Covered::Base, Covered::Quad];
+        let mut impacts = [CacheImpact::default(); 2];
         for id in &all {
-            for form in [Covered::Base, Covered::Quad] {
+            for (index, form) in forms.into_iter().enumerate() {
                 let left = old.expected(p as u16, id, form);
                 let right = new.expected(p as u16, id, form);
+                impacts[index].observe(same_profile, left, right);
                 if left != right {
                     let change = match (left, right) {
                         (None, _) => "added",
@@ -387,9 +435,12 @@ fn compare(old: &Manifest, new: &Manifest) -> bool {
                         (Some(Expected::TranslationError), _) | (_, Some(Expected::TranslationError)) => "status",
                         _ => "changed",
                     };
-                    println!("{} {} {form:?} {change} {left:?} -> {right:?}", a.name, hex(*id));
+                    emit(format!("{} {} {form:?} {change} {left:?} -> {right:?}", a.name, hex(*id)));
                 }
             }
+        }
+        for (form, impact) in forms.into_iter().zip(impacts) {
+            emit(impact.line(&a.name, form));
         }
     }
     old == new
@@ -435,6 +486,80 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    fn impact_fixture(
+        settings: &emit::EffectiveSettings, sources: &str, changed_profile: Option<usize>,
+        rows: &[(u8, &str, Option<&str>)],
+    ) -> Manifest {
+        let mut header = format!("format {}\nsources {sources}\n", key::MANIFEST_FORMAT);
+        for (index, name) in key::PROFILES.iter().enumerate() {
+            let mut settings = settings.clone();
+            settings.float_bits = index as u32 + if Some(index) == changed_profile { 100 } else { 0 };
+            writeln!(header, "profile {name} {} {}", hex(&emit::signature_of(&settings)), settings.text()).unwrap();
+        }
+        writeln!(header, "programs {}", rows.len()).unwrap();
+        let mut text = String::new();
+        for &(byte, base, quad) in rows {
+            let full = format!("{byte:02x}").repeat(32);
+            write!(text, "{} {base}", &full[..16]).unwrap();
+            if let Some(quad) = quad { write!(text, " {quad}").unwrap(); }
+            writeln!(text, " # {full}").unwrap();
+        }
+        let files = vec![text; key::PROFILES.len()];
+        let (text, packed, ids) = key::assemble(&header, &files).unwrap();
+        Manifest::parse(&text, &packed, &ids).unwrap()
+    }
+
+    #[test]
+    fn cache_impact_distinguishes_profile_body_and_coverage_changes() {
+        let settings = emit::effective_settings();
+        let before_rows = [
+            (0x11, "0000000000000002", Some("000000000000000a")),
+            (0x22, "0000000000000003", Some("0000000000000014")),
+            (0x33, "E", Some("E")),
+            (0x44, "0000000000000005", None),
+            (0x55, "0000000000000006", None),
+            (0x66, "E", None),
+        ];
+        let after_rows = [
+            (0x11, "0000000000000002", Some("000000000000000a")),
+            (0x22, "0000000000000004", Some("0000000000000014")),
+            (0x33, "E", Some("0000000000000015")),
+            (0x55, "E", None),
+            (0x66, "E", None),
+            (0x77, "0000000000000007", None),
+        ];
+        let old = impact_fixture(&settings, &"aa".repeat(32), None, &before_rows);
+        let new = impact_fixture(&settings, &"bb".repeat(32), Some(1), &after_rows);
+        let mut lines = Vec::new();
+        assert!(!compare_with(&old, &new, |line| lines.push(line)));
+        for expected in [
+            "cache-impact nvidia Base: same_output_inputs=1 body_changed=1 profile_changed=0 both_changed=0 gained_output=1 lost_output=2 fallback_unknown=2",
+            "cache-impact nvidia Quad: same_output_inputs=2 body_changed=0 profile_changed=0 both_changed=0 gained_output=1 lost_output=0 fallback_unknown=0",
+            "cache-impact amd Base: same_output_inputs=0 body_changed=0 profile_changed=1 both_changed=1 gained_output=1 lost_output=2 fallback_unknown=2",
+            "cache-impact amd Quad: same_output_inputs=0 body_changed=0 profile_changed=2 both_changed=0 gained_output=1 lost_output=0 fallback_unknown=0",
+        ] {
+            assert!(lines.iter().any(|line| line == expected), "missing {expected}");
+        }
+        assert_eq!(lines.iter().filter(|line| line.starts_with("cache-impact ") && line.contains(": same_output_inputs=")).count(), 10);
+        let same_outputs = impact_fixture(&settings, &"bb".repeat(32), None, &before_rows);
+        lines.clear();
+        assert!(!compare_with(&old, &same_outputs, |line| lines.push(line)), "source difference stays unequal");
+        assert!(lines.iter().any(|line| line == "cache-impact nvidia Base: same_output_inputs=4 body_changed=0 profile_changed=0 both_changed=0 gained_output=0 lost_output=0 fallback_unknown=2"));
+        assert!(lines.iter().any(|line| line == "cache-impact nvidia Quad: same_output_inputs=2 body_changed=0 profile_changed=0 both_changed=0 gained_output=0 lost_output=0 fallback_unknown=1"));
+        assert!(compare_with(&old, &old, |_| {}), "identical manifest remains equal");
+    }
+
+    /// Maintenance-only report. Explicitly choose a reviewed prior translation
+    /// directory; never inspect or populate a player's shader cache.
+    #[test]
+    #[ignore = "requires LARP_TEST_PREVIOUS_SHADER_MANIFEST with an explicit reviewed translation directory"]
+    fn report_prior_manifest_impact() {
+        let dir = PathBuf::from(std::env::var_os("LARP_TEST_PREVIOUS_SHADER_MANIFEST")
+            .expect("set LARP_TEST_PREVIOUS_SHADER_MANIFEST to the prior reviewed translation directory"));
+        assert!(dir.is_absolute() && dir.is_dir(), "expected an existing absolute translation directory");
+        key(Some(dir), false).expect("compare prior manifest with this build's embedded manifest");
     }
 
     #[test]
