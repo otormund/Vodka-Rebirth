@@ -465,8 +465,14 @@ mod sampler {
         minute: VecDeque<f32>,
         minute_ms: f64,
         refreshed: Option<Instant>,
-        /// The presents' count at the last refreshes, oldest first.
-        presents: VecDeque<(Instant, u64)>,
+        // The title calls, not the generated pictures, reaching `frame`.
+        title_calls: u64,
+        // Track observed owner changes even between panel refreshes, so an
+        // A -> B -> A switch cannot attribute mixed pictures to A.
+        owner: FrameGen,
+        owner_epoch: u64,
+        /// Matched title-call and presentation counters at the last refreshes.
+        presents: VecDeque<PresentSample>,
     }
 
     impl Sampler {
@@ -479,6 +485,9 @@ mod sampler {
                 minute: VecDeque::new(),
                 minute_ms: 0.0,
                 refreshed: None,
+                title_calls: 0,
+                owner: FrameGen::default(),
+                owner_epoch: 0,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
             }
         }
@@ -505,6 +514,23 @@ mod sampler {
             self.refreshed = Some(self.last.checked_sub(REFRESH).unwrap_or(self.last));
         }
 
+        fn observe_owner(&mut self, fg: FrameGen) {
+            if self.owner != fg {
+                self.owner = fg;
+                self.owner_epoch = self.owner_epoch.saturating_add(1);
+            }
+        }
+
+        fn capture_presents(&mut self, at: Instant, shown: u64, fg: FrameGen) {
+            self.observe_owner(fg);
+            self.presents.push_back(PresentSample {
+                at, title_calls: self.title_calls, shown, fg, owner_epoch: self.owner_epoch,
+            });
+            if self.presents.len() > PRESENT_SAMPLES {
+                self.presents.pop_front();
+            }
+        }
+
         /// Copies into previously used buffers when the worker has returned them.
         fn copy_from(&mut self, from: &Self) {
             self.toggles = from.toggles;
@@ -512,6 +538,9 @@ mod sampler {
             self.times_ms = from.times_ms;
             self.minute_ms = from.minute_ms;
             self.refreshed = from.refreshed;
+            self.title_calls = from.title_calls;
+            self.owner = from.owner;
+            self.owner_epoch = from.owner_epoch;
             self.times.clone_from(&from.times);
             self.minute.clone_from(&from.minute);
             self.presents.clone_from(&from.presents);
@@ -597,6 +626,9 @@ mod sampler {
             *held = Some(Sampler::new(t, now));
         }
         let s = held.as_mut().expect("made above");
+        s.title_calls = s.title_calls.saturating_add(1);
+        // Only the visible panel samples the existing atomic owner each title call.
+        s.observe_owner(FrameGen::now());
         if s.refreshed.is_some() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
             s.record(ms);
@@ -606,10 +638,9 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
-        if s.presents.len() > PRESENT_SAMPLES {
-            s.presents.pop_front();
-        }
+        // Snapshot the counters and their owner here. A later asynchronous
+        // worker must not apply a new provider or multiplier to this window.
+        s.capture_presents(now, PRESENTS.load(Ordering::Relaxed), s.owner);
         if start_worker() {
             stage(s);
         } else {
@@ -617,39 +648,29 @@ mod sampler {
         }
     }
 
-    /// Frame generation as the panel sees it, from the counters the layer
-    /// already keeps (no SDK call): DLSS or FSR's frames generated to each
-    /// of the title's, XeSS's pictures shown for each, and the generator.
-    #[derive(Clone, Copy, Default)]
-    struct FrameGen {
-        each: u32,
-        xess: Option<u32>,
-        running: Option<crate::dlssfg::Generator>,
-    }
+    /// Presentation owner when a sample is taken (no SDK request or allocation).
+    /// The name is descriptive, not evidence that generation succeeded.
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    struct FrameGen { backend: &'static str }
 
     impl FrameGen {
         fn now() -> Self {
-            Self {
-                each: crate::dlssfg::generated_each(),
-                xess: crate::xefg::status().map(|(_, shown_each)| shown_each),
-                running: crate::dlssfg::running(),
-            }
-        }
-
-        fn on(self) -> bool {
-            self.each > 0 || self.xess.is_some()
-        }
-
-        /// What presents the frames: XeSS's proxy swap chain, else the
-        /// generator that runs (a stopped one may still own frames in
-        /// flight: then it has no name).
-        fn backend(self) -> &'static str {
-            if self.xess.is_some() {
+            let backend = if crate::xefg::presents() {
                 "XeSS"
             } else {
-                self.running.map_or("", crate::dlssfg::Generator::name)
-            }
+                crate::dlssfg::running().map_or("", crate::dlssfg::Generator::name)
+            };
+            Self { backend }
         }
+    }
+
+    #[derive(Clone, Copy)]
+    struct PresentSample {
+        at: Instant,
+        title_calls: u64,
+        shown: u64,
+        fg: FrameGen,
+        owner_epoch: u64,
     }
 
     /// The estimated ratio under which frame generation counts as paused:
@@ -686,31 +707,50 @@ mod sampler {
             (sum > 0.0).then(|| (f64::from(n) * 1000.0 / f64::from(sum), sum / n as f32))
         }
 
-        fn generated(&self, fg: FrameGen, title: f64) -> Option<FrameGeneration> {
-            let &(t0, c0) = self.presents.front()?;
-            let &(t1, c1) = self.presents.back()?;
-            if !fg.on() || t1 <= t0 {
-                return None;
+        /// Both rates cover the same observed window. The common counter
+        /// already includes reported generated pictures from every backend,
+        /// so never multiply it by a recent XeSS or other multiplier.
+        fn generated(&self) -> Option<(FrameGeneration, (f64, f32))> {
+            let first = self.presents.front()?;
+            let last = self.presents.back()?;
+            // Reject reversed or reset counters even if the endpoints alone
+            // appear monotonic. In-flight pictures cannot imply activation.
+            for (a, b) in self.presents.iter().zip(self.presents.iter().skip(1)) {
+                if b.at <= a.at || b.title_calls <= a.title_calls || b.shown < a.shown {
+                    return None;
+                }
             }
-            // XeSS's proxy presents once per game frame and reports how
-            // many pictures it shows. Other backends already count them.
-            let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-            frame_generation(fg.backend(), rate * f64::from(fg.xess.unwrap_or(1)), title)
+            let seconds = last.at.checked_duration_since(first.at)?.as_secs_f64();
+            let calls = last.title_calls.checked_sub(first.title_calls)?;
+            let pictures = last.shown.checked_sub(first.shown)?;
+            if seconds <= 0.0 || calls == 0 { return None; }
+            let title = calls as f64 / seconds;
+            let shown = pictures as f64 / seconds;
+            // Different observed owners cannot attribute the whole window
+            // to any one generator. A generic badge still describes the
+            // historical rate, including a pause or pictures in flight.
+            let backend = if last.owner_epoch != u64::MAX
+                && self.presents.iter().all(|s| s.fg == last.fg && s.owner_epoch == last.owner_epoch) {
+                last.fg.backend
+            } else { "" };
+            let fg = frame_generation(backend, shown, title)?;
+            Some((fg, (title, (seconds * 1000.0 / calls as f64) as f32)))
         }
 
         fn view(&self) -> PerfView {
-            self.view_with(FrameGen::now(), advisor::panel_diagnosis(Size::of(self.toggles)))
+            self.view_with(advisor::panel_diagnosis(Size::of(self.toggles)))
         }
 
-        fn view_with(&self, fg: FrameGen, diagnosis: Option<advisor::Diagnosis>) -> PerfView {
+        fn view_with(&self, diagnosis: Option<advisor::Diagnosis>) -> PerfView {
             let full = Size::of(self.toggles) == Size::Full;
-            let rate = self.rate();
+            let generation = self.generated();
+            let rate = generation.as_ref().map(|(_, rate)| *rate).or_else(|| self.rate());
             PerfView {
                 version: overlay::version().into(),
                 fps: rate.map(|(fps, _)| fps as f32),
                 frame_ms: rate.map(|(_, ms)| ms),
                 frames_ms: self.times.iter().copied().collect(),
-                frame_generation: rate.and_then(|(fps, _)| self.generated(fg, fps)),
+                frame_generation: generation.map(|(fg, _)| fg),
                 render: crate::dlss::dispatch_sizes().map(|[rw, rh, ow, oh]| ([rw, rh], [ow, oh])),
                 lows: super::frame_lows(self.minute.iter().copied()),
                 limiter: diagnosis.filter(|d| full || d.is_memory()).and_then(|d| d.limiter()),
@@ -771,7 +811,6 @@ mod sampler {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::dlssfg::Generator;
         use crate::framewarp::{OverlayStats, WarpState};
         use crate::hostmem::{Account, POOLS, Pool};
         use crate::overlay::advisor::{Diagnosis, VramFix};
@@ -912,38 +951,151 @@ mod sampler {
         #[test]
         fn both_sizes_estimate_generation_from_presents_and_keep_game_lows() {
             let at = Instant::now();
-            let off = FrameGen::default();
-            let dlss = FrameGen { each: 1, running: Some(Generator::Dlss), ..off };
-            let fsr = FrameGen { each: 1, running: Some(Generator::Fsr), ..off };
-            let xess = FrameGen { xess: Some(2), ..dlss };
             for size in [Size::Simple, Size::Full] {
                 let mut s = Sampler::new(size as u32, at);
                 s.minute.extend([10.0; 100]);
-                s.presents.push_back((at, 1000));
-                assert!(s.view_with(dlss, None).frame_generation.is_none());
-                s.presents.push_back((at + Duration::from_secs(1), 1200));
-                let plain = s.view_with(off, None);
+                s.title_calls = 800;
+                s.capture_presents(at, 1000, FrameGen::default());
+                assert!(s.view_with(None).frame_generation.is_none());
+                s.title_calls += 100;
+                s.capture_presents(at + Duration::from_secs(1), 1100, FrameGen::default());
+                let plain = s.view_with(None);
                 assert!(plain.frame_generation.is_none());
-                assert!(s.view_with(FrameGen { each: 0, ..dlss }, None).frame_generation.is_none());
-                for (fg, backend) in [(dlss, "DLSS"), (fsr, "FSR"), (FrameGen { each: 1, ..off }, "")] {
-                    let view = s.view_with(fg, None);
+                for backend in ["DLSS", "FSR", "XeSS", ""] {
+                    for item in &mut s.presents { item.fg = FrameGen { backend }; }
+                    s.presents[1].shown = 1200;
+                    let view = s.view_with(None);
                     assert_eq!(view.lows, plain.lows);
                     assert_eq!(view.fps, Some(100.0));
+                    assert_eq!(view.frame_ms, Some(10.0));
                     assert_eq!(view.frame_generation, Some(FrameGeneration {
                         backend: backend.into(), fps: 200.0, ratio: 2.0,
                     }));
                 }
-                // With 100 presents only XeSS's proxy still shows 200 pictures.
-                s.presents[1].1 = 1100;
-                let paused = s.view_with(dlss, None);
+                // Pure title calls in the reported window do not claim FG,
+                // even if the current presentation owner is a proxy.
+                s.presents[1].shown = 1100;
+                for item in &mut s.presents { item.fg = FrameGen { backend: "XeSS" }; }
+                let paused = s.view_with(None);
                 assert_eq!(paused.lows, plain.lows);
                 assert!(paused.frame_generation.is_none());
-                assert_eq!(s.view_with(xess, None).frame_generation, Some(FrameGeneration {
-                    backend: "XeSS".into(), fps: 200.0, ratio: 2.0,
-                }));
             }
         }
 
+        #[test]
+        fn mixed_xess_window_uses_counted_pictures_not_latest_multiplier() {
+            let at = Instant::now();
+            let mut s = Sampler::new(Size::Simple as u32, at);
+            // Common counter: 30 title calls, only 10 yielded a generated extra.
+            let xess = FrameGen { backend: "XeSS" };
+            s.title_calls = 900;
+            s.capture_presents(at, 1000, xess);
+            s.title_calls += 30;
+            s.capture_presents(at + Duration::from_secs(1), 1040, xess);
+            let (actual, (title, ms)) = s.generated().expect("a mixed FG window");
+            assert_eq!(actual.fps, 40.0);
+            assert_eq!(actual.ratio, 40.0 / 30.0);
+            assert_eq!(title, 30.0);
+            assert_eq!(ms, (1000.0_f64 / 30.0) as f32);
+            // The graph's last-second sample deliberately differs. Both
+            // headline rates still use the same counter window.
+            s.minute.extend([10.0; 100]);
+            let view = s.view_with(None);
+            assert_eq!(view.fps, Some(30.0));
+            assert_eq!(view.frame_ms, Some(ms));
+            assert_eq!(view.frame_generation, Some(actual));
+        }
+
+        #[test]
+        fn fg_window_snapshot_retains_its_owner_and_title_counts_after_toggle() {
+            let at = Instant::now();
+            let mut s = Sampler::new(Size::Simple as u32, at);
+            s.title_calls = 10;
+            s.capture_presents(at, 100, FrameGen { backend: "DLSS" });
+            s.title_calls += 30;
+            s.capture_presents(at + Duration::from_secs(1), 160, FrameGen { backend: "DLSS" });
+            let mut copied = Sampler::new(0, at);
+            copied.copy_from(&s);
+            s.switch_session(Size::Full as u32);
+            s.title_calls += 10;
+            s.capture_presents(at + Duration::from_millis(1250), 170, FrameGen { backend: "FSR" });
+            let (original, _) = copied.generated().unwrap();
+            assert_eq!(copied.title_calls, 40);
+            assert_eq!(original.backend, "DLSS");
+            assert_eq!(original.ratio, 2.0);
+            let (mixed, (title, _)) = s.generated().unwrap();
+            assert_eq!(s.title_calls, 50);
+            assert_eq!(mixed.backend, "");
+            assert_eq!(mixed.fps, 56.0);
+            assert_eq!(title, 32.0);
+            // Paused / rejected calls carry no accepted generated extra. Once
+            // the previous samples age out the generated headline disappears.
+            for i in 1..=PRESENT_SAMPLES {
+                s.title_calls += 10;
+                s.capture_presents(at + Duration::from_millis(1250 + i as u64 * 250), 170 + i as u64 * 10,
+                    FrameGen::default());
+            }
+            assert!(s.generated().is_none());
+        }
+
+        #[test]
+        fn same_snapshot_owner_does_not_hide_intervening_switch() {
+            let at = Instant::now();
+            let mut s = Sampler::new(Size::Simple as u32, at);
+            let fsr = FrameGen { backend: "FSR" };
+            s.title_calls = 10;
+            s.capture_presents(at, 100, fsr);
+            s.observe_owner(FrameGen { backend: "DLSS" });
+            s.observe_owner(fsr);
+            s.title_calls += 30;
+            s.capture_presents(at + Duration::from_millis(250), 160, fsr);
+            let (fg, (title, _)) = s.generated().unwrap();
+            assert_eq!(title, 120.0);
+            assert_eq!(fg.fps, 240.0);
+            assert_eq!(fg.backend, "");
+            assert_eq!(s.presents[0].fg.backend, s.presents[1].fg.backend);
+            let mut snapshot = Sampler::new(0, at);
+            snapshot.copy_from(&s);
+            s.switch_session(Size::Full as u32);
+            assert_eq!(snapshot.owner_epoch, s.owner_epoch);
+            assert_eq!(snapshot.generated().unwrap().0.backend, "");
+            assert_eq!(s.generated().unwrap().0.backend, "");
+            // Stable ownership over later, independent samples regains the
+            // provider badge when the mixed window has aged away.
+            for i in 1..=PRESENT_SAMPLES {
+                s.title_calls += 30;
+                s.capture_presents(at + Duration::from_millis(250 + i as u64 * 250), 160 + i as u64 * 60, fsr);
+            }
+            assert_eq!(s.generated().unwrap().0.backend, "FSR");
+            assert_eq!(snapshot.generated().unwrap().0.backend, "");
+            // Even the theoretical epoch saturation cannot certify a name.
+            s.owner_epoch = u64::MAX;
+            for i in 1..=PRESENT_SAMPLES {
+                s.title_calls += 30;
+                s.capture_presents(at + Duration::from_millis(1500 + i as u64 * 250), 460 + i as u64 * 60, fsr);
+            }
+            assert_eq!(s.generated().unwrap().0.backend, "");
+        }
+        #[test]
+        fn fg_window_rejects_reset_reversed_or_empty_counters() {
+            let at = Instant::now();
+            for (shown, title, elapsed) in [(99, 30, 250), (120, 10, 250), (120, 30, 0)] {
+                let mut s = Sampler::new(Size::Simple as u32, at);
+                s.title_calls = 10;
+                s.capture_presents(at, 100, FrameGen::default());
+                s.title_calls = title;
+                s.capture_presents(at + Duration::from_millis(elapsed), shown, FrameGen::default());
+                assert!(s.generated().is_none());
+            }
+            let mut s = Sampler::new(Size::Simple as u32, at);
+            s.title_calls = 10;
+            s.capture_presents(at, 100, FrameGen::default());
+            s.title_calls += 1;
+            s.capture_presents(at + Duration::from_millis(250), 99, FrameGen::default());
+            s.title_calls += 30;
+            s.capture_presents(at + Duration::from_secs(1), 200, FrameGen::default());
+            assert!(s.generated().is_none());
+        }
         #[test]
         fn generation_omits_paused_and_invalid_windows_and_bounds_outliers() {
             let estimate = |shown, game| frame_generation("DLSS", shown, game).map(|fg| (fg.ratio, fg.fps));
@@ -958,17 +1110,16 @@ mod sampler {
         fn compact_only_shows_memory_problems() {
             let mut s = Sampler::new(Size::Simple as u32, Instant::now());
             let cap = Diagnosis::FrameCap { cap: 60 };
-            let fg = FrameGen::default();
-            assert!(s.view_with(fg, Some(cap)).limiter.is_none());
+            assert!(s.view_with(Some(cap)).limiter.is_none());
             for memory in [
                 Diagnosis::VramFull { usage: None, fix: VramFix::TextureDetail },
                 Diagnosis::LowMemory { left: 1 << 30, shared: false },
             ] {
-                assert!(s.view_with(fg, Some(memory)).limiter.unwrap().urgent);
+                assert!(s.view_with(Some(memory)).limiter.unwrap().urgent);
             }
             s.switch_session(Size::Full as u32);
-            assert_eq!(s.view_with(fg, Some(cap)).limiter, cap.limiter());
-            assert!(s.view_with(fg, Some(Diagnosis::Measuring)).limiter.is_none());
+            assert_eq!(s.view_with(Some(cap)).limiter, cap.limiter());
+            assert!(s.view_with(Some(Diagnosis::Measuring)).limiter.is_none());
         }
 
         #[test]

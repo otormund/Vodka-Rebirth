@@ -37,13 +37,15 @@ impl Backend {
     }
 }
 
-/// What the last presents really showed: the generator and its rate in one
-/// value, so a reader never pairs one generator with another's rate. The
-/// count asked for is elsewhere ([`super::generated_each`]) and stays up
-/// through a pause.
+/// Store one generator and its rate in a coherent value. The existing
+/// pacing signal and independently confirmed diagnostic report are separate
+/// instances; the configured count stays up through a pause.
 pub(crate) struct Observed(AtomicU32);
 
 pub(crate) static OBSERVED: Observed = Observed::new();
+
+// Diagnostic proof only, kept separate from the flip clock's observed signal.
+pub(crate) static REPORTED: Observed = Observed::new();
 
 impl Observed {
     const fn new() -> Self {
@@ -132,7 +134,7 @@ pub struct Live {
     /// What Auto generates with now.
     pub auto: Option<Backend>,
     pub dlss_stack: DlssStack,
-    /// Seen generating at the last present, and the rate ([`Observed`]).
+    /// Most recent confirmed generation report and rate, never a request.
     pub running: Option<(Backend, u32)>,
     /// The layer's upscaler is on. Its dispatch feeds every generator, so
     /// none is [`Live::ready`] without it.
@@ -260,7 +262,7 @@ pub fn live() -> Live {
         } else {
             DlssStack::Native
         },
-        running: OBSERVED.get(),
+        running: REPORTED.get(),
         upscaling: crate::dlss::on(),
         ..assess(offered(Generator::Dlss).map(|most| (most, known)), offered(Generator::Fsr), xess)
     }

@@ -378,6 +378,8 @@ struct Running {
     xell: Handle,
     id: u32,
     flags: u32,
+    /// Actual multiplier set successfully on this context (base + interpolated).
+    configured_each: u32,
     enabled: bool,
     tagged: bool,
     /// The frame id last given to `xellSleep`.
@@ -587,7 +589,7 @@ fn build(
         "XeSS frame generation: its swap chain presents"
     );
     let running = Running {
-        fg: generation.transfer(), xell: latency.transfer(), id: 0, flags, enabled: false,
+        fg: generation.transfer(), xell: latency.transfer(), id: 0, flags, configured_each: interpolated + 1, enabled: false,
         tagged: false, slept: None, meter: Meter::new(),
     };
     Ok((swap_chain, running, most))
@@ -723,6 +725,7 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
             r.meter.pauses += 1;
             SHOWN_EACH.store(0, Relaxed);
             crate::dlssfg::OBSERVED.clear();
+            crate::dlssfg::REPORTED.clear();
         }
     }
 }
@@ -741,21 +744,43 @@ pub(crate) fn before_present() {
     }
 }
 
-// F9 and the advisor need the latest multiplier, not the last successful
-// one. A plain present can leave the proxy enabled for the following frame.
-// Return true only for the first generated present, for the one-time log.
-fn record_present(shown: &AtomicU32, generated: &AtomicU64, enabled: bool, code: i32, status: &PresentStatus) -> bool {
-    let each = if enabled && code == SUCCESS && status.frame_gen_result >= 0 && status.frames_presented > 1 {
+// Observe only pictures from an accepted native present. A failed present
+// can leave a previous successful status behind. Use one observation for the
+// current multiplier, accumulated extra pictures and the first-generation log.
+// The base picture has already been counted by host::presented.
+fn record_present(
+    shown: &AtomicU32,
+    generated: &AtomicU64,
+    accepted: bool,
+    enabled: bool,
+    configured_each: u32,
+    code: i32,
+    status: &PresentStatus,
+    count_more: impl FnOnce(u64),
+) -> (u32, bool) {
+    // XeSS SDK 3.0.2's present status reports whether FG was enabled and
+    // how many pictures were sent for this call. An impossible count is
+    // not proof of generation; reject it, never turn it into a valid rate.
+    let each = if accepted && enabled && code == SUCCESS && status.frame_gen_result >= 0
+        && status.is_frame_gen_enabled != 0 && (2..=configured_each.min(4)).contains(&status.frames_presented)
+    {
         status.frames_presented
     } else {
         0
     };
     shown.store(each, Relaxed);
-    each > 1 && generated.fetch_add(u64::from(each - 1), Relaxed) == 0
+    let first = if each > 1 {
+        let extra = u64::from(each - 1);
+        count_more(extra);
+        generated.fetch_add(extra, Relaxed) == 0
+    } else {
+        false
+    };
+    (each, first)
 }
 
 /// Right after the present call: what the present showed.
-pub(crate) fn after_present() {
+pub(crate) fn after_present(accepted: bool) {
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
@@ -766,15 +791,21 @@ pub(crate) fn after_present() {
         (api.last_status)(r.fg, &mut status)
     };
     r.id = r.id.wrapping_add(1);
-    let first_generated = record_present(&SHOWN_EACH, &GENERATED, r.enabled, status_code, &status);
-    if status_code != SUCCESS {
-        crate::dlssfg::OBSERVED.clear();
-        sleep(api, r);
-        return;
+    let (each, first_generated) = record_present(
+        &SHOWN_EACH, &GENERATED, accepted, r.enabled, r.configured_each, status_code, &status, crate::overlay::perf::presented_more,
+    );
+    // One verified observation for all current generation status readers.
+    // Plain or rejected presents clear it, including while XeLL waits.
+    crate::dlssfg::OBSERVED.shown(crate::dlssfg::Backend::Xess, each);
+    crate::dlssfg::REPORTED.shown(crate::dlssfg::Backend::Xess, each);
+    if accepted {
+        r.meter.presented(each.max(1));
     }
-    r.meter.presented(status.frames_presented);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
     sleep(api, r);
+    if status_code != SUCCESS {
+        return;
+    }
     if r.enabled && status.frame_gen_result < 0 {
         // Said for the first few: generation is enabled again at the next tagged frame, so a lasting failure would
         // otherwise say it every other frame.
@@ -785,10 +816,8 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
-    // One picture (a failed or plain present) clears it.
-    crate::dlssfg::OBSERVED.shown(crate::dlssfg::Backend::Xess, if r.enabled { status.frames_presented } else { 0 });
     if first_generated {
-        tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
+        tracing::info!(shown = each, "XeSS frame generation: generating");
     }
 }
 
@@ -807,19 +836,94 @@ mod tests {
         ] {
             let shown = AtomicU32::new(0);
             let generated = AtomicU64::new(0);
-            let first = PresentStatus { frames_presented: 2, ..Default::default() };
-            assert!(record_present(&shown, &generated, true, SUCCESS, &first));
+            let first = PresentStatus { frames_presented: 2, is_frame_gen_enabled: 1, ..Default::default() };
+            assert_eq!(record_present(&shown, &generated, true, true, 4, SUCCESS, &first, |_| {}), (2, true));
             assert_eq!(shown.load(Relaxed), 2);
             assert_eq!(generated.load(Relaxed), 1);
-            let next = PresentStatus { frames_presented: frames, frame_gen_result: result, ..Default::default() };
-            assert!(!record_present(&shown, &generated, enabled, code, &next));
+            let next = PresentStatus { frames_presented: frames, frame_gen_result: result, is_frame_gen_enabled: 1 };
+            assert_eq!(record_present(&shown, &generated, true, enabled, 4, code, &next, |_| {}), (0, false));
             assert_eq!(shown.load(Relaxed), 0);
             assert_eq!(generated.load(Relaxed), 1);
-            let resumed = PresentStatus { frames_presented: 4, ..Default::default() };
-            assert!(!record_present(&shown, &generated, true, SUCCESS, &resumed));
+            let resumed = PresentStatus { frames_presented: 4, is_frame_gen_enabled: 1, ..Default::default() };
+            assert_eq!(record_present(&shown, &generated, true, true, 4, SUCCESS, &resumed, |_| {}), (4, false));
             assert_eq!(shown.load(Relaxed), 4);
             assert_eq!(generated.load(Relaxed), 4);
         }
+    }
+
+    #[test]
+    fn rejected_native_present_clears_stale_success_and_counts_no_extras() {
+        let shown = AtomicU32::new(2);
+        let generated = AtomicU64::new(1);
+        let stale = PresentStatus { frames_presented: 2, frame_gen_result: SUCCESS, is_frame_gen_enabled: 1 };
+        // HRESULTs for occlusion and failed presents both mean accepted=false.
+        for _ in 0..2 {
+            let result = record_present(&shown, &generated, false, true, 2, SUCCESS, &stale, |_| panic!("rejected present counted"));
+            assert_eq!(result, (0, false));
+            assert_eq!(shown.load(Relaxed), 0);
+            assert_eq!(generated.load(Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn extra_pictures_are_counted_once_only_for_accepted_generation() {
+        let shown = AtomicU32::new(0);
+        let generated = AtomicU64::new(0);
+        let mut overlay = Vec::new();
+        // Native S_OK, base-only and occluded/failed presents, SDK query failure,
+        // SDK generation failure, disabled and accepted 4x recovery.
+        for (accepted, enabled, code, result, frames, observed, first) in [
+            (true, true, SUCCESS, 0, 2, 2, true),
+            (true, true, SUCCESS, 0, 1, 0, false),
+            (false, true, SUCCESS, 0, 2, 0, false),
+            (true, true, -1, 0, 2, 0, false),
+            (true, true, SUCCESS, -1, 2, 0, false),
+            (true, false, SUCCESS, 0, 2, 0, false),
+            (true, true, SUCCESS, 0, 4, 4, false),
+        ] {
+            let status = PresentStatus { frames_presented: frames, frame_gen_result: result, is_frame_gen_enabled: u32::from(enabled) };
+            assert_eq!(record_present(&shown, &generated, accepted, enabled, 4, code, &status, |n| overlay.push(n)), (observed, first));
+            assert_eq!(shown.load(Relaxed), observed);
+        }
+        assert_eq!(overlay, [1, 3]);
+        assert_eq!(generated.load(Relaxed), 4);
+    }
+
+    #[test]
+    fn impossible_sample_is_rejected_rather_than_clamped_to_configured_multiplier() {
+        for (configured, impossible) in [(2, 4), (2, u32::MAX), (3, 4), (4, 5), (4, u32::MAX)] {
+            let shown = AtomicU32::new(configured);
+            let generated = AtomicU64::new(u64::from(configured - 1));
+            let bad = PresentStatus { frames_presented: impossible, frame_gen_result: SUCCESS, is_frame_gen_enabled: 1 };
+            let mut overlay = Vec::new();
+            assert_eq!(
+                record_present(&shown, &generated, true, true, configured, SUCCESS, &bad, |n| overlay.push(n)),
+                (0, false),
+            );
+            assert_eq!(shown.load(Relaxed), 0);
+            assert_eq!(generated.load(Relaxed), u64::from(configured - 1));
+            assert!(overlay.is_empty(), "invalid status must not count, even as a clamped 2x/4x");
+            let valid = PresentStatus { frames_presented: configured, ..bad };
+            assert_eq!(
+                record_present(&shown, &generated, true, true, configured, SUCCESS, &valid, |n| overlay.push(n)),
+                (configured, false),
+            );
+            assert_eq!(shown.load(Relaxed), configured);
+            assert_eq!(overlay, [u64::from(configured - 1)]);
+            assert_eq!(generated.load(Relaxed), u64::from(2 * (configured - 1)));
+        }
+    }
+
+    #[test]
+    fn sdk_disabled_status_clears_local_enabled_claim() {
+        let shown = AtomicU32::new(2);
+        let generated = AtomicU64::new(1);
+        let disabled = PresentStatus { frames_presented: 2, frame_gen_result: SUCCESS, is_frame_gen_enabled: 0 };
+        let mut overlay = Vec::new();
+        assert_eq!(record_present(&shown, &generated, true, true, 2, SUCCESS, &disabled, |n| overlay.push(n)), (0, false));
+        assert_eq!(shown.load(Relaxed), 0);
+        assert_eq!(generated.load(Relaxed), 1);
+        assert!(overlay.is_empty());
     }
 
     #[test]

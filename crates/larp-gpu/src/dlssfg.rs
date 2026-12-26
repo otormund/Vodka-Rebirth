@@ -98,7 +98,7 @@ use crate::object::This;
 
 mod live;
 pub use live::{Backend, Blocked, Cap, DlssStack, Live, live};
-pub(crate) use live::OBSERVED;
+pub(crate) use live::{OBSERVED, REPORTED};
 use live::Refusal;
 
 /// The most frames generated to one of the title's (a 4x rate).
@@ -357,15 +357,9 @@ pub fn status() -> String {
     if generator == Generator::Dlss {
         return dlss_status(asked, most, active.then(|| SL_PRESENTS.load(Relaxed)));
     }
-    let mut said = if active {
-        format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version())
-    } else {
-        format!("{}: taken at the title's next present.", generator.name())
-    };
-    if asked > most {
-        said.push_str(&format!(" Its most is {}x.", most + 1));
-    }
-    said
+    let observed = REPORTED.get().filter(|(backend, _)| *backend == Backend::Fsr).map(|(_, rate)| rate);
+    let version = (active && observed == Some(count + 1)).then(fsr_version);
+    fsr_status(asked, most, active, observed, version.as_deref())
 }
 
 /// The version of FSR frame generation that runs: the one AMD's runtime
@@ -1753,6 +1747,7 @@ impl Presenting {
     /// The next frame has none before it to generate from.
     fn cut(&mut self) {
         OBSERVED.clear();
+        REPORTED.clear();
         self.earlier = None;
         self.anew = true;
     }
@@ -1779,6 +1774,7 @@ impl Presenting {
             Show::Called { entered, hr, .. } => {
                 self.cadence.kept = Some(entered);
                 self.cadence.paired = paired && hr == 0;
+                REPORTED.shown(Backend::Fsr, reported_fsr_pair(paired, hr).unwrap_or(0));
                 self.kept_failures = if hr < 0 { self.kept_failures.saturating_add(1) } else { 0 };
                 if self.kept_failures >= FAILURES_TO_GIVE_UP {
                     give_up(Generator::Fsr, format_args!("repeated real Present failures ({hr})"));
@@ -1905,6 +1901,7 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
     if GAVE_UP[generator.index()].set(why.to_string()).is_ok() {
         if running() == Some(generator) {
             RESERVED_EACH.store(0, Relaxed);
+            REPORTED.clear();
         }
         let after = if ASKED_GENERATOR.load(Relaxed) == 0 {
             "the other generator takes over where it can"
@@ -2019,6 +2016,7 @@ fn switch(
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
         OBSERVED.clear();
+        REPORTED.clear();
         invalidate_inputs(true);
         tracing::info!("frame generation: off; the title's frames are presented as they are");
         return 0;
@@ -2356,7 +2354,8 @@ pub(crate) fn present(
     }
     p.cadence.kept_due = Some(due);
     p.waiting = Some(due);
-    // Before the pacer can take the kept picture and find its present failed.
+    // Preserve the pacing signal before the pacer can claim the kept picture.
+    // Diagnostic proof is published by kept() only after both Presents succeed.
     OBSERVED.shown(Backend::Fsr, each + 1);
     drop(presenting);
     WAITING.notify_one();
@@ -2396,11 +2395,52 @@ static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 // The presentation thread keeps the last eight valid Streamline counts, one
 // per byte. F10 can read a single snapshot without another SDK call or lock.
 static SL_PRESENTS: AtomicU64 = AtomicU64::new(0);
+static SL_QUERY_BASELINED: AtomicBool = AtomicBool::new(false);
 
 // Streamline reports the preceding present. Clear the old history on a
 // reset and discard the reset present itself when its count arrives.
 fn continuous_interval(skip_previous: &AtomicBool, reset: bool) -> bool {
     !skip_previous.swap(reset, Relaxed) && !reset
+}
+
+
+// The SDK counter is since the last GetState call, not necessarily just one
+// title present. Use a first successful reading as a baseline after a gap.
+fn trusted_streamline_sample(
+    baseline: &AtomicBool, accepted: bool, continuous: bool, active: u32,
+    state: Option<(u32, u32, u32)>,
+) -> Option<u32> {
+    let previous_query = baseline.swap(state.is_some(), Relaxed);
+    if !previous_query || !accepted || !continuous || !(1..=MOST_GENERATED).contains(&active) {
+        return None;
+    }
+    match state {
+        Some((0, n, _)) if (1..=active + 1).contains(&n) => Some(n),
+        _ => None,
+    }
+}
+
+// A paired kept presentation follows an accepted generated picture (Show::due).
+// Neither a lone generated picture nor an ambiguous/failed kept Present proves 2x.
+fn reported_fsr_pair(paired: bool, hr: i32) -> Option<u32> {
+    (paired && hr == 0).then_some(2)
+}
+
+fn fsr_status(
+    asked: u32, most: u32, configured: bool, observed_rate: Option<u32>, version: Option<&str>,
+) -> String {
+    let count = asked.min(most);
+    let mut said = if configured && observed_rate == Some(count + 1) && count != 0 {
+        format!("FSR last accepted frame pair {}x, by {}.", count + 1, version.unwrap_or("?"))
+    } else if configured {
+        format!("FSR {}x configured, waiting for an accepted frame pair.", count + 1)
+    } else {
+        "FSR: taken at the title's next present.".to_owned()
+    };
+    if asked > most {
+        said.push_str(&format!(" Its most is {}x.", most + 1));
+    }
+    said
 }
 
 fn recent_presents(previous: u64, continuous: bool, state: Option<(u32, u32, u32)>) -> u64 {
@@ -2416,22 +2456,27 @@ fn streamline_reserve(active: u32, state: Option<(u32, u32, u32)>) -> u32 {
     if matches!(state, Some((0, _, _))) { active } else { 0 }
 }
 
-/// Takes in `state`, what Streamline says of the preceding present, with
-/// `active` frames asked for to each of the title's. Only a `continuous`
-/// reading that shows generated frames counts as generating.
-fn note_streamline(active: u32, continuous: bool, state: Option<(u32, u32, u32)>) {
+/// Keep the old flip-clock signal and reserve intact, but use one stricter
+/// SDK interval proof for both F10 and the F9 extra-picture count.
+fn note_streamline(active: u32, continuous: bool, accepted: bool, state: Option<(u32, u32, u32)>) -> u32 {
     RESERVED_EACH.store(streamline_reserve(active, state), Relaxed);
-    let history = recent_presents(SL_PRESENTS.load(Relaxed), continuous, state);
+    // The low byte was the only part of the old history used by pacing.
+    let pacing_presented = (recent_presents(0, continuous, state) & 0xff) as u32;
+    OBSERVED.shown(Backend::Dlss, pacing_presented.min(active + 1));
+    let sample = trusted_streamline_sample(&SL_QUERY_BASELINED, accepted, continuous, active, state);
+    let history = sample.map_or(0, |n| (SL_PRESENTS.load(Relaxed) << 8) | u64::from(n));
     SL_PRESENTS.store(history, Relaxed);
-    let presented = (history & 0xff) as u32;
-    OBSERVED.shown(Backend::Dlss, presented.min(active + 1));
+    REPORTED.shown(Backend::Dlss, sample.unwrap_or(0));
+    shown_extra(sample)
 }
 
 /// A pause invalidates the observed rate, but Streamline retains its resources.
 /// Keep the last healthy reserve for the first frame back from a menu.
 fn pause_streamline() {
     SL_PRESENTS.store(0, Relaxed);
+    SL_QUERY_BASELINED.store(false, Relaxed);
     OBSERVED.clear();
+    REPORTED.clear();
 }
 
 fn forget_streamline() {
@@ -2798,11 +2843,9 @@ fn streamline_frame(
         return failed(&mut earlier, "tag_failed");
     }
     *held(&SL_WARPED) = warped_for_present;
-    static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
-    const POST_REARM_GRACE: u32 = 5;
     static SKIP_PREVIOUS: AtomicBool = AtomicBool::new(false);
     let continuous = continuous_interval(&SKIP_PREVIOUS, reset);
-    let rearm = |requested, grace| {
+    let rearm = |requested| {
         pause_streamline();
         SKIP_PREVIOUS.store(true, Relaxed);
         let result = crate::streamline::dlssg_rearm(requested);
@@ -2812,12 +2855,10 @@ fn streamline_frame(
         } else {
             RESERVED_EACH.store(0, Relaxed);
         }
-        // Only allow estimated presentations after a successful off call.
-        REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
         result
     };
     let active_count = if focus_regained {
-        let Some(rearmed) = rearm(count, POST_REARM_GRACE) else {
+        let Some(rearmed) = rearm(count) else {
             // Focus recovery already cleared the previous view and tried Off.
             // Do not send a second slDLSSGSetOptions on this frame (#227).
             FAILED[Generator::Dlss.index()].fetch_add(1, Relaxed);
@@ -2847,35 +2888,20 @@ fn streamline_frame(
     let continuous = continuous && focused && !changed && active_count == count;
     *earlier = Some(SlHistory { view, formats, at, usual });
     RESETS.fetch_add(u64::from(reset), Relaxed);
-    GENERATED[Generator::Dlss.index()].fetch_add(u64::from(active_count), Relaxed);
     // How DLSS-G stands (as of the last present), each frame: a change of
     // status is said at once, the rest every ten seconds or so. As Darner
     // does: on, asked for 2 or more, yet showing one frame a present for
     // SL_STUCK_AFTER presents in a row, it is switched off (on again at the
     // next frame), at most SL_STUCK_TRIES times until it shows more again.
     let state = crate::streamline::dlssg_state();
-    // This reading covers the preceding interval. Exclude transitions and
-    // record it before F9 applies its post-rearm grace estimate.
-    note_streamline(active_count, continuous, state);
-    let (status, presented) = if let Some((status, presented, most)) = state {
-        // The panel's shown rate (F9) counts only the frames Streamline actually
-        // generated. Allow a brief post-rearm grace window (5 presents) so
-        // Alt-Tab recovery does not flicker to 1x, but never fabricate generated
-        // frames when DLSS-G has genuinely stopped (#157) or when the preceding
-        // swap-chain Present was not accepted (e.g. DXGI_STATUS_OCCLUDED).
-        let grace = REARM_GRACE.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1))).unwrap_or(0);
-        if presented >= 2 {
-            REARM_GRACE.store(0, Relaxed);
-        }
-        let extra = shown_extra(
-            crate::host::last_present_accepted(),
-            status,
-            presented,
-            focused,
-            grace,
-            active_count,
-        );
+    // GetState consumes the preceding interval; extra pictures must come
+    // from the same accepted observation as the F10 status, never an estimate.
+    let extra = note_streamline(active_count, continuous, crate::host::last_present_accepted(), state);
+    if extra != 0 {
+        GENERATED[Generator::Dlss.index()].fetch_add(u64::from(extra), Relaxed);
         crate::overlay::perf::presented_more(u64::from(extra));
+    }
+    let (status, presented) = if let Some((status, presented, most)) = state {
         // What the menu offers and a count asked for is held to (monotonic: a
         // transient 1 on resume never downgrades an offered 4x).
         raise_most(&DLSS_MOST, most);
@@ -2929,7 +2955,7 @@ fn streamline_frame(
             let tries = TRIES.fetch_add(1, Relaxed) + 1;
             *held(&LAST_RETRY) = Some(Instant::now());
             // During stuck retries keep reporting only observed presentations.
-            let outcome = if rearm(active_count, 0).is_some() {
+            let outcome = if rearm(active_count).is_some() {
                 "DLSS-G re-enable scheduled"
             } else {
                 "DLSS-G re-arm failed"
@@ -2952,7 +2978,7 @@ fn streamline_frame(
             TRIES.store(0, Relaxed);
             *held(&LAST_RETRY) = Some(Instant::now());
             *earlier = None;
-            match rearm(active_count, POST_REARM_GRACE) {
+            match rearm(active_count) {
                 Some(rearmed) => tracing::info!(
                     generated_each = rearmed,
                     state_ok = state.is_some(),
@@ -3162,8 +3188,8 @@ pub(crate) fn report(frames: f64) {
         errors = take(&ERRORS), resize_canceled = take(&CANCELED), undelivered = take(&UNDELIVERED),
         "FSR presentation outcomes");
     tracing::debug!(
-        "  frame generation {}: per second {:.1} frames generated by DLSS and {:.1} by FSR, {:.1} presented by \
-         it, {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} presented as they are \
+        "  frame generation {}: per second {:.1} confirmed DLSS extra pictures, {:.1} FSR generated pictures, {:.1} accepted FSR presents, \
+         {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} presented as they are \
          for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
          {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
          next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
@@ -3193,6 +3219,80 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn fg_report_requires_an_accepted_continuous_sdk_interval() {
+        use super::trusted_streamline_sample;
+        let baseline=AtomicBool::new(false);
+        let good=Some((0,2,1));
+        assert_eq!(trusted_streamline_sample(&baseline,true,true,1,good),None,"initial reading establishes baseline");
+        assert_eq!(trusted_streamline_sample(&baseline,true,true,1,good),Some(2));
+        for (accepted,continuous,state) in [
+            (false,true,good), // occluded or failed base Present
+            (true,false,good), // transition, reset or focus
+            (true,true,Some((2,2,1))), // Reflex absent
+            (true,true,Some((0,4,3))), // stale 4x for configured 2x
+            (true,true,Some((0,0,1))),
+        ] {
+            assert_eq!(trusted_streamline_sample(&baseline,accepted,continuous,1,state),None);
+            assert_eq!(trusted_streamline_sample(&baseline,true,true,1,good),Some(2),"normal 2x resumes");
+        }
+    }
+
+    #[test]
+    fn fg_report_discards_first_reading_after_failed_query_and_is_bounded() {
+        use super::trusted_streamline_sample;
+        let baseline=AtomicBool::new(true);
+        assert_eq!(trusted_streamline_sample(&baseline,true,true,1,None),None);
+        // The SDK count is since the last ask. A failed ask may not have consumed it.
+        assert_eq!(trusted_streamline_sample(&baseline,true,true,1,Some((0,2,1))),None);
+        assert_eq!(trusted_streamline_sample(&baseline,true,true,1,Some((0,2,1))),Some(2));
+        assert_eq!(trusted_streamline_sample(&baseline,true,true,1,Some((0,1,1))),Some(1));
+        assert_eq!(trusted_streamline_sample(&baseline,true,true,1,Some((0,u32::MAX,3))),None);
+        assert_eq!(trusted_streamline_sample(&baseline,true,true,3,Some((0,4,3))),Some(4));
+        assert_eq!(trusted_streamline_sample(&baseline,true,true,0,Some((0,2,1))),None);
+    }
+
+    #[test]
+    fn fg_report_never_invents_or_exceeds_sdk_counts_on_f9() {
+        use super::{shown_extra, trusted_streamline_sample};
+        let baseline=AtomicBool::new(true);
+        let extra=|accepted,continuous,status,presented,active| shown_extra(trusted_streamline_sample(
+            &baseline,accepted,continuous,active,Some((status,presented,3))));
+        assert_eq!(extra(true,true,0,2,1),1);
+        assert_eq!(extra(true,true,0,1,1),0,"a single present must not fabricate a frame");
+        assert_eq!(extra(true,true,2,2,1),0,"nonzero SDK status is not proof");
+        assert_eq!(extra(true,true,0,4,1),0,"late 4x cannot prove 2x");
+        assert_eq!(extra(false,true,0,2,1),0);
+        assert_eq!(extra(true,false,0,2,1),0,"transition must not count");
+    }
+
+    #[test]
+    fn fg_report_fsr_pair_requires_both_accepted_presents() {
+        use super::reported_fsr_pair;
+        assert_eq!(reported_fsr_pair(true,0),Some(2));
+        for hr in [1,0x087a0001,-1,i32::MIN] {
+            assert_eq!(reported_fsr_pair(true,hr),None,"kept rejected or uncertain");
+        }
+        for hr in [0,1,-1] { assert_eq!(reported_fsr_pair(false,hr),None,"unpaired real frame"); }
+    }
+
+    #[test]
+    fn fg_report_fsr_configured_mode_is_not_an_accepted_pair() {
+        use super::fsr_status;
+        let awaiting=fsr_status(1,1,true,None,None);
+        assert!(awaiting.contains("2x configured, waiting for an accepted frame pair"),"{awaiting}");
+        assert!(!awaiting.contains("generates"));
+        let accepted=fsr_status(1,1,true,Some(2),Some("3.1.6"));
+        assert!(accepted.contains("last accepted frame pair 2x"),"{accepted}");
+        assert!(accepted.contains("3.1.6"));
+        let pending=fsr_status(1,1,false,Some(2),None);
+        assert!(pending.contains("next present"));
+        assert!(!pending.contains("generates"));
+        let capped=fsr_status(3,1,true,None,None);
+        assert!(capped.contains("Its most is 2x."));
+    }
+
     #[test]
     fn only_pausing_dlss_keeps_streamline_resources() {
         use super::{Generator, retain_when_off};
@@ -3731,13 +3831,13 @@ mod tests {
         }
     }
 
-    // Serialize the two tests that write the shared observation and reserve.
+    // Serialize the tests that write the shared observation and reserve.
     static STREAMLINE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn streamline_reserve_survives_a_pause() {
         let _guard = STREAMLINE_TEST.lock().unwrap();
-        super::note_streamline(1, true, Some((0, 2, 1)));
+        super::note_streamline(1, true, true, Some((0, 2, 1)));
         for _ in 0..2 {
             super::pause_streamline();
             assert_eq!(super::reserved_generated_each(), 1);
@@ -3749,17 +3849,23 @@ mod tests {
 
     #[test]
     fn f10_sees_generation_only_while_streamline_shows_generated_frames() {
-        use super::{Backend, OBSERVED, before_resize, forget_streamline, note_streamline, pause_streamline};
+        use super::{Backend, OBSERVED, REPORTED, before_resize, forget_streamline, note_streamline, pause_streamline};
         let _guard = STREAMLINE_TEST.lock().unwrap();
         let running = || super::live().running;
-        let generate = || note_streamline(3, true, Some((0, 4, 3)));
+        let generate = || {
+            note_streamline(3, true, true, Some((0, 4, 3)));
+            note_streamline(3, true, true, Some((0, 4, 3)));
+        };
         assert_eq!(running(), None, "no present observed yet");
         generate();
         assert_eq!(super::reserved_generated_each(), 3);
         assert_eq!(running(), Some((Backend::Dlss, 4)));
-        // A late count never passes the rate asked for.
-        note_streamline(1, true, Some((0, 4, 3)));
-        assert_eq!(running(), Some((Backend::Dlss, 2)));
+        // A late 4x at configured 2x is not evidence. Preserve pacing
+        // exactly, including its existing conservative clamp.
+        assert_eq!(note_streamline(1, true, true, Some((0, 4, 3))),0);
+        assert_eq!(running(), None);
+        assert_eq!(OBSERVED.get(), Some((Backend::Dlss, 2)));
+        assert_eq!(super::SL_PRESENTS.load(super::Relaxed),0);
 
         // A failed or single present, an error, no reading, and a reading
         // across a pause or a camera cut.
@@ -3771,7 +3877,7 @@ mod tests {
             (false, Some((0, 4, 3)), 3),
         ] {
             generate();
-            note_streamline(3, continuous, state);
+            note_streamline(3, continuous, true, state);
             assert_eq!(running(), None, "{continuous} {state:?}");
             assert_eq!(super::reserved_generated_each(), reserved, "{continuous} {state:?}");
         }
@@ -3781,6 +3887,7 @@ mod tests {
         assert_eq!(running(), None, "paused for a frame without inputs");
         for backend in Backend::ALL {
             OBSERVED.shown(backend, 2);
+            REPORTED.shown(backend, 2);
             before_resize();
             assert_eq!(running(), None, "{backend:?} across a resize");
         }
@@ -3811,25 +3918,18 @@ mod tests {
 
     #[test]
     fn shown_extra_requires_an_accepted_base_present() {
-        assert_eq!(super::shown_extra(true, 0, 2, true, 0, 1), 1);
-        assert_eq!(super::shown_extra(true, 0, 1, true, 3, 2), 2);
-        assert_eq!(super::shown_extra(true, 0, 1, false, 3, 2), 0);
-        // Occluded or failed base Present must never fabricate generated frames on F9.
-        assert_eq!(super::shown_extra(false, 0, 2, true, 0, 1), 0);
-        assert_eq!(super::shown_extra(false, 0, 1, true, 3, 2), 0);
+        let baseline=AtomicBool::new(true);
+        let confirmed=|accepted,shown| super::shown_extra(super::trusted_streamline_sample(
+            &baseline, accepted, true, 2, Some((0,shown,3))));
+        assert_eq!(confirmed(true,2),1);
+        assert_eq!(confirmed(true,1),0);
+        assert_eq!(confirmed(false,2),0);
+        assert_eq!(confirmed(false,1),0);
     }
 }
 
-fn shown_extra(accepted: bool, status: u32, presented: u32, focused: bool, grace: u32, active_count: u32) -> u32 {
-    if !accepted {
-        0
-    } else if presented >= 2 {
-        presented - 1
-    } else if status == 0 && focused && grace > 0 {
-        active_count
-    } else {
-        0
-    }
+fn shown_extra(sample: Option<u32>) -> u32 {
+    sample.map_or(0, |presented| presented.saturating_sub(1))
 }
 
 fn reflex_present_frame(mark_reflex: bool, presenting: u64) -> u64 {

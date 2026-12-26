@@ -15,12 +15,12 @@ use layout::Layout;
 pub struct PerfView {
     /// The version of the `vodka.exe` that runs.
     pub version: String,
-    /// The title's own frames a second, over the last second.
+    /// Title present-loop cadence, not GPU completion or physical scanout.
     pub fps: Option<f32>,
     pub frame_ms: Option<f32>,
-    /// The last frames' times in milliseconds, oldest first.
+    /// Title present-loop intervals in milliseconds, oldest first.
     pub frames_ms: Vec<f32>,
-    /// What reaches the screen while frame generation runs.
+    /// Estimated cadence including reported generated pictures (not scanout).
     pub frame_generation: Option<FrameGeneration>,
     /// The size rendered at and the size put out.
     pub render: Option<([u32; 2], [u32; 2])>,
@@ -39,7 +39,7 @@ pub struct Lows {
     pub longest_ms: f32,
 }
 
-/// Estimated from the presents.
+/// Estimated from matched title-call and reported presentation counts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameGeneration {
     pub backend: String,

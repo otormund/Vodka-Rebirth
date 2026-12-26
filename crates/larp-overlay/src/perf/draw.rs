@@ -72,22 +72,23 @@ fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>) {
     let label = TextStyle::new(Face::Bold, 13.5);
     let digits = |fps: f32| format!("{:.0}", fps.clamp(0.0, 9999.0));
     let real = real.map(digits);
+    let units_text = if real.is_some() { "Est. FPS" } else { "Title FPS" };
     let side = real.as_ref().map_or(0.0, |value| {
-        measure(value, number) + 5.0 + measure("real FPS", label)
+        measure(value, number) + 5.0 + measure("Title FPS", label)
     });
-    let available = r.width - 8.0 - side.max(measure("FPS", units));
+    let available = r.width - 8.0 - side.max(measure(units_text, units));
     let displayed = digits(displayed);
     let mut style = TextStyle::new(Face::ItalicBlack, 50.0);
     style.size *= (available / measure(&displayed, style)).min(1.0);
     let x = left(c, r.x, r.center().y - 0.5, &displayed, style, t.fg) + 8.0;
     if let Some(value) = real {
-        left(c, x, r.y + 8.5, "FPS", units, t.muted);
+        left(c, x, r.y + 8.5, units_text, units, t.muted);
         // Both runs share the baseline of the lower line in the mock.
         let base = r.bottom() - 6.0;
         let advance = c.text(Point::new(x, base), &value, number, t.fg);
-        c.text(Point::new(x + advance + 5.0, base), "real FPS", label, t.muted);
+        c.text(Point::new(x + advance + 5.0, base), "Title FPS", label, t.muted);
     } else {
-        left(c, x, r.bottom() - 10.0, "FPS", units, t.muted);
+        left(c, x, r.bottom() - 10.0, units_text, units, t.muted);
     }
 }
 
@@ -183,7 +184,7 @@ mod tests {
         for row in rows {
             assert!(row[264..].iter().all(|pixel| *pixel == theme.bg.0));
         }
-        // The real rate and its label both occupy the bottom line.
+        // The title rate and its label both occupy the bottom line.
         let ink = |x| picture.pixels.chunks_exact(280).skip(18).any(|row| row[x] != theme.bg.0);
         assert!((250..264).any(ink));
     }

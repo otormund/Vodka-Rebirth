@@ -33,5 +33,5 @@ test('INT8 uses existing mode semantics with managed config and real FG feedback
   assert.doesNotMatch(writer,/std::fs::write/)
   assert.match(sl,/slDLSSGGetState/)
   assert.match(sl,/if on && try_count > 1 \{\s*try_count -= 1/)
-  assert.match(src('dlssfg.rs'),/note_streamline\(active_count, continuous, state\)/)
+  assert.match(src('dlssfg.rs'),/note_streamline\(active_count, continuous, crate::host::last_present_accepted\(\), state\)/)
 })

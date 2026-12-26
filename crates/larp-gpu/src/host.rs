@@ -23414,7 +23414,7 @@ impl Host {
                     drain_flips(&p.swap_chain, held);
                 }
                 if xefg {
-                    crate::xefg::after_present();
+                    crate::xefg::after_present(hr.0 == 0);
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
