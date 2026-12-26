@@ -173,6 +173,29 @@ struct Checks<'a> {
 #[derive(Default)]
 struct VertexStubs(VecDeque<(Box<[u8]>, emit::HostShader)>);
 
+fn with_detached_dxil<T>(shader: &mut emit::HostShader, metadata: impl FnOnce(&emit::HostShader) -> T) -> T {
+    // The established ABI encoder clones the shader and encodes an empty DXIL
+    // field. Give it a metadata-only borrow from this owned offline shader,
+    // so its clone never copies the bytecode. Even if the callback unwinds,
+    // restore the original Vec (including its allocation and spare capacity).
+    struct Restore<'a> {
+        shader: &'a mut emit::HostShader,
+        dxil: Vec<u8>,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.shader.dxil = std::mem::take(&mut self.dxil);
+        }
+    }
+    let dxil = std::mem::take(&mut shader.dxil);
+    let restore = Restore { shader, dxil };
+    metadata(&*restore.shader)
+}
+
+fn owned_abi_digest(shader: &mut emit::HostShader) -> [u8; 32] {
+    with_detached_dxil(shader, larp_gpu::shader_cache::abi_digest)
+}
+
 impl VertexStubs {
     const LIMIT: usize = 16;
 
@@ -1109,6 +1132,48 @@ fn same_component(a: std::path::Component<'_>, b: std::path::Component<'_>) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_abi_digest_detaches_large_dxil_without_changing_digest_or_allocation() {
+        let mut shader = host::stub_ps();
+        shader.dxil.resize(1 << 20, 0x84);
+        let expected = larp_gpu::shader_cache::abi_digest(&shader);
+        let contents = blake3::hash(&shader.dxil);
+        let allocation = (shader.dxil.as_ptr(), shader.dxil.len(), shader.dxil.capacity());
+        let actual = with_detached_dxil(&mut shader, |metadata| {
+            assert!(metadata.dxil.is_empty());
+            assert_eq!(metadata.dxil.capacity(), 0);
+            larp_gpu::shader_cache::abi_digest(metadata)
+        });
+        assert_eq!(actual, expected);
+        assert_eq!(owned_abi_digest(&mut shader), expected);
+        assert_eq!((shader.dxil.as_ptr(), shader.dxil.len(), shader.dxil.capacity()), allocation);
+        assert_eq!(blake3::hash(&shader.dxil), contents);
+        shader.root_cbvs.push(3);
+        assert_ne!(owned_abi_digest(&mut shader), expected);
+        assert_eq!(owned_abi_digest(&mut shader), larp_gpu::shader_cache::abi_digest(&shader));
+    }
+
+    #[test]
+    fn detached_dxil_restores_the_exact_vec_on_unwind_and_empty_input() {
+        for len in [0, 4096] {
+            let mut shader = host::stub_ps();
+            shader.dxil = Vec::with_capacity(8192);
+            shader.dxil.resize(len, 0x91);
+            let contents = blake3::hash(&shader.dxil);
+            let allocation = (shader.dxil.as_ptr(), shader.dxil.len(), shader.dxil.capacity());
+            let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_detached_dxil(&mut shader, |metadata| {
+                    assert!(metadata.dxil.is_empty());
+                    assert_eq!(metadata.dxil.capacity(), 0);
+                    panic!("intentional metadata callback failure");
+                })
+            })).expect_err("fixture must unwind");
+            assert_eq!(error.downcast_ref::<&str>(), Some(&"intentional metadata callback failure"));
+            assert_eq!((shader.dxil.as_ptr(), shader.dxil.len(), shader.dxil.capacity()), allocation);
+            assert_eq!(blake3::hash(&shader.dxil), contents);
+        }
+    }
 
     #[cfg(windows)]
     #[test]

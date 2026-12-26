@@ -278,10 +278,10 @@ fn observe(
                 live_fallback,
             };
             match shader {
-                Ok(shader) => {
+                Ok(mut shader) => {
                     let digest = *blake3::hash(&shader.dxil).as_bytes();
                     row.dxil = Some(digest);
-                    row.abi = Some(larp_gpu::shader_cache::abi_digest(&shader));
+                    row.abi = Some(super::owned_abi_digest(&mut shader));
                     row.body = Some(larp_gpu::shader_cache::body_digest(&shader));
                     row.validation = match validator {
                         // The manifest child reports no validation result. Keep the

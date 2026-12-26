@@ -3,7 +3,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -61,6 +61,7 @@ pub(super) enum PipelineCheck {
     NotRequested,
     UnsupportedMesh,
     Reused,
+    Deduplicated,
     Attempted(bool),
 }
 
@@ -182,13 +183,14 @@ enum DriverCache {
     Sampling { started: Vec<[u8; 32]>, finished: Vec<Duration> },
     Warm,
     Cold,
+    ProbeFailed,
 }
 
 impl DriverCache {
     fn complete(&mut self, result: PipelineCheck, elapsed: Duration) {
         let Self::Sampling { finished, .. } = self else { return };
         if result != PipelineCheck::Attempted(true) {
-            *self = Self::Cold;
+            *self = Self::ProbeFailed;
             return;
         }
         finished.push(elapsed);
@@ -198,29 +200,125 @@ impl DriverCache {
     }
 }
 
+// Session-only validation coalescing. Never change the persisted warm-bucket
+// or its fingerprints: this identity also binds the resolved host ABI, not
+// just the bytecode. Bound retained successes; at capacity new keys use the
+// ordinary validation path rather than evicting the in-flight owner.
+const SESSION_PIPELINE_LIMIT: usize = 65_536;
+
+#[derive(Default)]
+struct SessionPipelines {
+    state: Mutex<SessionState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct SessionState {
+    active: super::Fingerprints,
+    successful: super::Fingerprints,
+    waiters: usize,
+}
+
+enum SessionClaim<'a> {
+    Known,
+    Leader(SessionReservation<'a>),
+    Direct,
+}
+
+struct SessionReservation<'a> {
+    session: &'a SessionPipelines,
+    key: [u8; 32],
+    success: bool,
+}
+
+impl SessionPipelines {
+    fn claim(&self, key: [u8; 32]) -> SessionClaim<'_> {
+        let mut state = lock(&self.state);
+        loop {
+            if state.successful.contains(&key) {
+                return SessionClaim::Known;
+            }
+            if !state.active.contains(&key) {
+                if state.active.len() + state.successful.len() >= SESSION_PIPELINE_LIMIT {
+                    return SessionClaim::Direct;
+                }
+                state.active.insert(key);
+                return SessionClaim::Leader(SessionReservation { session: self, key, success: false });
+            }
+            state.waiters += 1;
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+            state.waiters -= 1;
+        }
+    }
+}
+
+impl Drop for SessionReservation<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.session.state);
+        state.active.remove(&self.key);
+        if self.success {
+            state.successful.insert(self.key);
+        }
+        let waiting = state.waiters != 0;
+        drop(state);
+        // A failed or unwound validation releases ownership for retry. No
+        // mutex is held across the driver call, and unique work never wakes
+        // idle workers unless a duplicate is actually waiting.
+        if waiting { self.session.changed.notify_all(); }
+    }
+}
+
+fn session_fingerprint(stage: HwStage, abi: [u8; 32], dxil: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"rebirth offline session pipeline\0");
+    hash.update(&[stage as u8]);
+    hash.update(&abi);
+    *hash.update(dxil).finalize().as_bytes()
+}
+
 struct WarmedPipelines {
+    history_source: &'static str,
     path: PathBuf,
     bucket: blake3::Hash,
     prior: super::Fingerprints,
     driver: Mutex<DriverCache>,
+    // A probe decision is final for this preparation and adapter only.
+    reuse_allowed: OnceLock<bool>,
     observed: Mutex<super::Fingerprints>,
+    session: SessionPipelines,
 }
 
 impl WarmedPipelines {
     fn open(dir: &Path, bucket: blake3::Hash, force: Option<&str>, evidence: bool) -> Self {
         let path = dir.join(format!("{WARM_PREFIX}{}.bin", bucket.to_hex()));
-        let prior = if evidence || force == Some("1") {
-            super::Fingerprints::new()
+        let (history_source, prior) = if evidence || force == Some("1") {
+            (if evidence { "evidence" } else { "forced" }, super::Fingerprints::new())
         } else {
-            super::load_fingerprints(&path, bucket)
+            ("disk", super::load_fingerprints(&path, bucket))
         };
         Self {
+            history_source,
             path,
             bucket,
             prior,
             driver: Mutex::new(DriverCache::Sampling { started: Vec::new(), finished: Vec::new() }),
+            reuse_allowed: OnceLock::new(),
             observed: Mutex::default(),
+            session: SessionPipelines::default(),
         }
+    }
+
+    // Report after all workers have joined. Never infer a driver cache miss
+    // from a missing history file or an incomplete sample.
+    fn reuse_report(&self) -> String {
+        let probe = match &*lock(&self.driver) {
+            DriverCache::Warm => "warm",
+            DriverCache::Cold => "slow-median",
+            DriverCache::ProbeFailed => "failed",
+            DriverCache::Sampling { started, .. } if started.is_empty() => "not-sampled",
+            DriverCache::Sampling { .. } => "incomplete",
+        };
+        format!("history={} entries={} probe={probe}", self.history_source, self.prior.len())
     }
 
     // Always let recovery veto the exact container/stage/output before reuse.
@@ -230,9 +328,34 @@ impl WarmedPipelines {
         hash: blake3::Hash,
         stage: HwStage,
         dxil: &[u8],
+        abi: Option<[u8; 32]>,
         validate: impl FnOnce() -> (PipelineCheck, Duration),
     ) -> PipelineCheck {
-        journal.validate(hash, stage, dxil, || Self::check(cache, stage, dxil, validate))
+        let attempt = match journal.offline_attempt(hash, stage, dxil) {
+            Ok(attempt) => attempt,
+            Err(check) => return check,
+        };
+        let mut claim = match (cache, abi) {
+            (Some(cache), Some(abi)) if cache.history_source == "disk" =>
+                cache.session.claim(session_fingerprint(stage, abi, dxil)),
+            _ => SessionClaim::Direct,
+        };
+        // A waiter might have observed a concurrent journal failure after
+        // the first per-container recovery check. Recheck before accepting
+        // either a successful session duplicate or a prior warm entry.
+        if let Err(check) = attempt.recheck() { return check; }
+        if matches!(claim, SessionClaim::Known) {
+            return PipelineCheck::Deduplicated;
+        }
+        let result = Self::check(cache, stage, dxil, || {
+            attempt.run(validate).unwrap_or((PipelineCheck::NotRequested, Duration::ZERO))
+        });
+        if let SessionClaim::Leader(reservation) = &mut claim {
+            // A prior-history skip did not validate this ABI in this run.
+            // Only a genuine successful driver check proves session reuse.
+            reservation.success = result == PipelineCheck::Attempted(true);
+        }
+        result
     }
 
     fn check(
@@ -257,22 +380,34 @@ impl WarmedPipelines {
         // Reserve the first distinct hits before entering the driver. Other
         // workers keep checking until ALL probes finish, without holding a
         // lock across driver calls or biasing the sample toward fast returns.
-        let probe = cache.prior.contains(&key) && match &mut *lock(&cache.driver) {
-            DriverCache::Warm => {
+        let mut probe = false;
+        if cache.prior.contains(&key) {
+            let reuse = cache.reuse_allowed.get().copied().unwrap_or_else(|| {
+                match &mut *lock(&cache.driver) {
+                    DriverCache::Warm => true,
+                    DriverCache::Sampling { started, .. }
+                        if started.len() < SAMPLE_SIZE && !started.contains(&key) =>
+                    {
+                        started.push(key);
+                        probe = true;
+                        false
+                    }
+                    _ => false,
+                }
+            });
+            if reuse {
                 lock(&cache.observed).insert(key);
                 return PipelineCheck::Reused;
             }
-            DriverCache::Sampling { started, .. }
-                if started.len() < SAMPLE_SIZE && !started.contains(&key) =>
-            {
-                started.push(key);
-                true
-            }
-            _ => false,
-        };
+        }
         let (result, elapsed) = validate();
         if probe {
-            lock(&cache.driver).complete(result, elapsed);
+            let mut driver = lock(&cache.driver);
+            driver.complete(result, elapsed);
+            if !matches!(*driver, DriverCache::Sampling { .. }) {
+                // A late completion after another probe failed cannot reopen reuse.
+                let _ = cache.reuse_allowed.set(matches!(*driver, DriverCache::Warm));
+            }
         }
         if result == PipelineCheck::Attempted(true) {
             lock(&cache.observed).insert(key);
@@ -329,6 +464,19 @@ fn byte_budget(slots: usize) -> usize {
     }
 }
 
+// Below the throttled ceiling every possible sample admits the bytes.
+// Above the absolute ceiling none does. Avoid nesting the shared memory
+// sampler lock inside the queue lock in both cases.
+fn admission_budget(required: usize, slots: impl FnOnce() -> usize) -> usize {
+    if required <= byte_budget(1) {
+        byte_budget(1)
+    } else if required > MAX_BYTES {
+        MAX_BYTES
+    } else {
+        byte_budget(slots())
+    }
+}
+
 #[derive(Default)]
 struct State {
     waiting: VecDeque<(Vec<u8>, blake3::Hash)>,
@@ -349,21 +497,22 @@ struct Queue {
 }
 
 impl Queue {
+    #[cfg(test)]
     fn push(
         &self,
         bytes: Vec<u8>,
         hash: blake3::Hash,
-        limit: impl FnMut() -> usize,
+        mut limit: impl FnMut() -> usize,
         on_wait: impl FnMut(),
     ) -> Result<()> {
-        self.push_with(bytes, hash, limit, LIMIT_INTERVAL, on_wait)
+        self.push_with(bytes, hash, |_| limit(), LIMIT_INTERVAL, on_wait)
     }
 
     fn push_with(
         &self,
         bytes: Vec<u8>,
         hash: blake3::Hash,
-        mut limit: impl FnMut() -> usize,
+        mut limit: impl FnMut(usize) -> usize,
         interval: Duration,
         mut on_wait: impl FnMut(),
     ) -> Result<()> {
@@ -375,7 +524,9 @@ impl Queue {
             if q.closed {
                 anyhow::bail!("shader worker exited during discovery");
             }
-            if q.bytes == 0 || size == 0 || size <= limit().saturating_sub(q.bytes) {
+            if q.bytes == 0 || size == 0
+                || size <= limit(q.bytes.saturating_add(size)).saturating_sub(q.bytes)
+            {
                 break;
             }
             let now = Instant::now();
@@ -396,6 +547,7 @@ impl Queue {
         }
         q.bytes += size;
         q.waiting.push_back((bytes, hash));
+        drop(q);
         self.ready.notify_one();
         Ok(())
     }
@@ -505,12 +657,17 @@ impl Queue {
         let mut q = lock(&self.state);
         q.bytes -= size;
         q.active -= 1;
-        if q.closed && q.active == 0 && q.waiting.is_empty() {
+        let pending = !q.waiting.is_empty();
+        let drained = q.closed && q.active == 0 && !pending;
+        drop(q);
+        if drained {
             self.limit_changed.notify_one();
         }
         self.space.notify_one();
         // Another worker may have been held back by a low commit limit.
-        self.ready.notify_one();
+        if pending {
+            self.ready.notify_one();
+        }
     }
 }
 
@@ -539,6 +696,7 @@ struct Stats {
     skipped_reasons: super::Skipped,
     pipelines: usize,
     reused_pipelines: usize,
+    deduplicated_pipelines: usize,
     failed_pipelines: usize,
     deferred_after_crash: usize,
     unsupported_mesh: usize,
@@ -562,6 +720,10 @@ impl Stats {
             PipelineCheck::Reused => {
                 self.pipelines += 1;
                 self.reused_pipelines += 1;
+            }
+            PipelineCheck::Deduplicated => {
+                self.pipelines += 1;
+                self.deduplicated_pipelines += 1;
             }
             PipelineCheck::Attempted(true) => self.pipelines += 1,
             PipelineCheck::Attempted(false) => self.failed_pipelines += 1,
@@ -835,8 +997,10 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                     {
                         shader = larp_gpu::pipeline::shader_for_preparation(&bytes, name, shader)
                             .map(larp_gpu::with_asked_samplers);
-                        if let Ok(s) = &shader {
+                        if let Ok(s) = &mut shader {
                             check = mode.check_resolved(s.stage, used, mesh_support, || {
+                                let abi = warmed.as_ref().filter(|cache| cache.history_source == "disk")
+                                    .map(|_| super::owned_abi_digest(s));
                                 let validate = || {
                                     let start = Instant::now();
                                     let result = check_pipeline(device, name, s, &mut stubs);
@@ -850,7 +1014,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                                     (PipelineCheck::Attempted(result.is_ok()), elapsed)
                                 };
                                 WarmedPipelines::journaled_check(
-                                    warmed.as_ref(), journal, hash, s.stage, &s.dxil, validate,
+                                    warmed.as_ref(), journal, hash, s.stage, &s.dxil, abi, validate,
                                 )
                             });
                         }
@@ -876,7 +1040,10 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
             Some(&cfg.cache_dir),
             |bytes, hash, on_wait| {
                 let before = Instant::now();
-                queue.push(bytes, hash, || byte_budget(slots().0), on_wait)?;
+                queue.push_with(
+                    bytes, hash, |required| admission_budget(required, || slots().0),
+                    LIMIT_INTERVAL, on_wait,
+                )?;
                 blocked += before.elapsed();
                 Ok(())
             },
@@ -927,11 +1094,16 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         eprintln!("{message}");
     }
     if pipelines {
+        let reuse = warmed.as_ref().map_or_else(|| "history=unavailable".to_owned(), WarmedPipelines::reuse_report);
+        println!("pipeline_reuse {reuse}");
         println!(
             "pipelines    {} reused, {} created",
-            s.reused_pipelines,
-            s.pipelines - s.reused_pipelines,
+            s.reused_pipelines + s.deduplicated_pipelines,
+            s.pipelines - s.reused_pipelines - s.deduplicated_pipelines,
         );
+        println!("pipeline_session history_reused={} deduplicated={} created={}",
+            s.reused_pipelines, s.deduplicated_pipelines,
+            s.pipelines - s.reused_pipelines - s.deduplicated_pipelines);
     }
     let (hits, misses) = d3d12x::shader_cache_stats();
     println!(
@@ -1013,6 +1185,21 @@ mod tests {
         WarmedPipelines::check(Some(cache), HwStage::Cs, &[id], || {
             (PipelineCheck::Attempted(success), Duration::from_millis(millis))
         })
+    }
+
+    #[test]
+    fn reuse_report_separates_history_from_driver_sampling() {
+        let (dir, bucket) = warm_fixture();
+        let cache = seeded(&dir, bucket);
+        assert_eq!(cache.reuse_report(), "history=disk entries=12 probe=not-sampled");
+        for id in 0..8 {
+            attempt(&cache, id, true, 1);
+        }
+        assert_eq!(cache.reuse_report(), "history=disk entries=12 probe=warm");
+        assert_eq!(cache.reuse_allowed.get(), Some(&true));
+        let forced = WarmedPipelines::open(&dir, bucket, Some("1"), false);
+        assert_eq!(forced.reuse_report(), "history=forced entries=0 probe=not-sampled");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn seeded(dir: &Path, bucket: blake3::Hash) -> WarmedPipelines {
@@ -1109,7 +1296,9 @@ mod tests {
                 let ms = if !failure && id < 5 { 100 } else { 1 };
                 assert_eq!(attempt(&cache, id, ok, ms), Attempted(ok));
             }
-            assert!(matches!(*lock(&cache.driver), DriverCache::Cold));
+            let reason = if failure { "probe=failed" } else { "probe=slow-median" };
+            assert!(cache.reuse_report().ends_with(reason));
+            assert_eq!(cache.reuse_allowed.get(), Some(&false));
             cache.save();
             let saved = WarmedPipelines::open(&dir, bucket, None, false);
             assert_eq!(saved.prior.len(), if failure { 11 } else { 12 });
@@ -1126,10 +1315,28 @@ mod tests {
             for id in 1..11 {
                 assert_eq!(attempt(&cache, id, true, 1), Attempted(true));
             }
+            assert_eq!(cache.reuse_allowed.get(), None);
             (Attempted(false), Duration::ZERO)
         });
         assert_eq!(first, Attempted(false));
+        assert_eq!(cache.reuse_allowed.get(), Some(&false));
         assert_eq!(attempt(&cache, 11, true, 1), Attempted(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn late_success_cannot_override_a_failed_parallel_probe() {
+        use PipelineCheck::Attempted;
+        let (dir, bucket) = warm_fixture();
+        let cache = seeded(&dir, bucket);
+        let first = WarmedPipelines::check(Some(&cache), HwStage::Cs, &[0], || {
+            assert_eq!(attempt(&cache, 1, false, 1), Attempted(false));
+            assert_eq!(cache.reuse_allowed.get(), Some(&false));
+            (Attempted(true), Duration::ZERO)
+        });
+        assert_eq!(first, Attempted(true));
+        assert_eq!(cache.reuse_allowed.get(), Some(&false));
+        assert_eq!(attempt(&cache, 2, true, 1), Attempted(true));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1144,6 +1351,203 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_driver_calls_arm_offline_slots_across_parallel_warm_hits() {
+        use super::super::journal::Journal;
+        let (dir, bucket) = warm_fixture();
+        let cache = seeded(&dir, bucket);
+        let journal = Journal::offline(&dir, "build", 42, &dir.join("log")).unwrap();
+        let start = journal.attempt_sequence();
+        let check = |id: u8| WarmedPipelines::journaled_check(
+            Some(&cache), &journal, blake3::hash(&[id]), HwStage::Cs, &[id], None,
+            || (PipelineCheck::Attempted(true), Duration::from_millis(1)),
+        );
+        for id in 0..8 {
+            assert_eq!(check(id), PipelineCheck::Attempted(true));
+        }
+        assert_eq!(journal.attempt_sequence(), start + 8);
+        std::thread::scope(|scope| {
+            for id in 8..12 {
+                let check = &check;
+                scope.spawn(move || {
+                    for _ in 0..64 {
+                        assert_eq!(check(id), PipelineCheck::Reused);
+                    }
+                });
+            }
+        });
+        assert_eq!(journal.attempt_sequence(), start + 8);
+        assert_eq!(check(12), PipelineCheck::Attempted(true));
+        assert_eq!(journal.attempt_sequence(), start + 9);
+        journal.finish().unwrap();
+        drop(journal);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn identical_offline_outputs_only_enter_driver_once_per_session() {
+        use super::super::journal::Journal;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (dir, bucket) = warm_fixture();
+        let cache = WarmedPipelines::open(&dir, bucket, None, false);
+        let journal = Journal::offline(&dir, "build", 42, &dir.join("log")).unwrap();
+        let calls = AtomicUsize::new(0);
+        let initial = journal.attempt_sequence();
+        for id in 0..2 {
+            let result = WarmedPipelines::journaled_check(
+                Some(&cache), &journal, blake3::hash(&[id]), HwStage::Cs, b"same output", Some([7; 32]),
+                || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    (PipelineCheck::Attempted(true), Duration::from_millis(1))
+                },
+            );
+            assert_eq!(result, if id == 0 { PipelineCheck::Attempted(true) } else { PipelineCheck::Deduplicated });
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "identical pipeline called the driver twice");
+        assert_eq!(journal.attempt_sequence(), initial + 1);
+        journal.finish().unwrap();
+        drop(journal);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn identical_dxil_with_different_resolved_root_metadata_has_distinct_session_identity() {
+        let shader = host::stub_ps();
+        let mut different = shader.clone();
+        different.root_cbvs.push(3);
+        assert_eq!(shader.dxil, different.dxil);
+        let key = |s: &emit::HostShader| session_fingerprint(s.stage, larp_gpu::shader_cache::abi_digest(s), &s.dxil);
+        assert_eq!(key(&shader), key(&shader.clone()));
+        assert_ne!(key(&shader), key(&different));
+    }
+
+    #[test]
+    fn session_reuse_requires_exact_abi_stage_and_dxil_and_retries_failures() {
+        use super::super::journal::Journal;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (dir, bucket) = warm_fixture();
+        let cache = WarmedPipelines::open(&dir, bucket, None, false);
+        let journal = Journal::offline(&dir, "build", 42, &dir.join("log")).unwrap();
+        let initial = journal.attempt_sequence();
+        let calls = AtomicUsize::new(0);
+        let check = |id: u8, stage, abi, dxil: &[u8], ok| WarmedPipelines::journaled_check(
+            Some(&cache), &journal, blake3::hash(&[id]), stage, dxil, Some(abi), || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                (PipelineCheck::Attempted(ok), Duration::ZERO)
+            });
+        assert_eq!(check(0, HwStage::Cs, [1;32], b"x", false), PipelineCheck::Attempted(false));
+        assert_eq!(check(1, HwStage::Cs, [1;32], b"x", true), PipelineCheck::Attempted(true));
+        assert_eq!(check(2, HwStage::Cs, [1;32], b"x", true), PipelineCheck::Deduplicated);
+        assert_eq!(check(3, HwStage::Cs, [2;32], b"x", true), PipelineCheck::Attempted(true));
+        assert_eq!(check(4, HwStage::Vs, [1;32], b"x", true), PipelineCheck::Attempted(true));
+        assert_eq!(check(5, HwStage::Cs, [1;32], b"y", true), PipelineCheck::Attempted(true));
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+        assert_eq!(journal.attempt_sequence(), initial + 5);
+        journal.finish().unwrap();
+        drop(journal);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parallel_equivalent_pipelines_share_one_successful_driver_call() {
+        use super::super::journal::Journal;
+        use std::sync::{Barrier, atomic::{AtomicUsize, Ordering}};
+        let (dir, bucket) = warm_fixture();
+        let cache = WarmedPipelines::open(&dir, bucket, None, false);
+        let journal = Journal::offline(&dir, "build", 42, &dir.join("log")).unwrap();
+        let initial = journal.attempt_sequence();
+        let calls = AtomicUsize::new(0);
+        let duplicates = AtomicUsize::new(0);
+        const WORKERS: usize = 12;
+        let barrier = Barrier::new(WORKERS);
+        std::thread::scope(|scope| {
+            for id in 0..WORKERS {
+                let (cache, journal, barrier, calls, duplicates) = (&cache, &journal, &barrier, &calls, &duplicates);
+                scope.spawn(move || {
+                    barrier.wait();
+                    let result = WarmedPipelines::journaled_check(
+                        Some(cache), journal, blake3::hash(&[id as u8]), HwStage::Cs, b"exact shader", Some([3;32]), || {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            // Prove the followers really reached the in-flight gate before
+                            // the synthetic driver reports success. No real GPU call.
+                            let start = Instant::now();
+                            while lock(&cache.session.state).waiters != WORKERS - 1 {
+                                assert!(start.elapsed() < Duration::from_secs(5), "duplicate waiters did not converge");
+                                std::thread::yield_now();
+                            }
+                            (PipelineCheck::Attempted(true), Duration::ZERO)
+                        });
+                    match result {
+                        PipelineCheck::Deduplicated => { duplicates.fetch_add(1, Ordering::Relaxed); }
+                        PipelineCheck::Attempted(true) => (),
+                        other => panic!("{other:?}"),
+                    }
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(duplicates.load(Ordering::Relaxed), WORKERS - 1);
+        assert_eq!(journal.attempt_sequence(), initial + 1);
+        assert_eq!(lock(&cache.session.state).waiters, 0);
+        journal.finish().unwrap();
+        drop(journal);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn force_and_evidence_still_validate_each_equivalent_output() {
+        use super::super::journal::Journal;
+        for (force, evidence) in [(Some("1"), false), (None, true)] {
+            let (dir, bucket) = warm_fixture();
+            let cache = WarmedPipelines::open(&dir, bucket, force, evidence);
+            let journal = Journal::offline(&dir, "build", 42, &dir.join("log")).unwrap();
+            let initial = journal.attempt_sequence();
+            for id in 0..2 {
+                assert_eq!(WarmedPipelines::journaled_check(
+                    Some(&cache), &journal, blake3::hash(&[id]), HwStage::Cs, b"same", Some([6;32]),
+                    || (PipelineCheck::Attempted(true), Duration::ZERO)), PipelineCheck::Attempted(true));
+            }
+            assert_eq!(journal.attempt_sequence(), initial + 2);
+            journal.finish().unwrap();
+            drop(journal);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn session_reservation_releases_on_unwind_and_bounds_retention() {
+        let session = SessionPipelines::default();
+        let key = [9;32];
+        let failed = std::panic::catch_unwind(|| {
+            let SessionClaim::Leader(_loan) = session.claim(key) else { panic!("first reservation") };
+            panic!("simulated failure");
+        });
+        assert!(failed.is_err());
+        let SessionClaim::Leader(mut loan) = session.claim(key) else { panic!("reservation leaked") };
+        loan.success = true;
+        drop(loan);
+        assert!(matches!(session.claim(key), SessionClaim::Known));
+        let mut state = lock(&session.state);
+        for i in 0..SESSION_PIPELINE_LIMIT - 1 {
+            let mut value = [0;32];
+            value[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            state.successful.insert(value);
+        }
+        drop(state);
+        assert!(matches!(session.claim([8;32]), SessionClaim::Direct));
+        assert!(matches!(session.claim(key), SessionClaim::Known));
+    }
+
+    #[test]
+    fn dedup_counts_are_separate_from_history_and_created() {
+        let mut stats = Stats::default();
+        stats.record(None, PipelineCheck::Attempted(true));
+        stats.record(None, PipelineCheck::Reused);
+        stats.record(None, PipelineCheck::Deduplicated);
+        stats.record(None, PipelineCheck::Attempted(false));
+        assert_eq!((stats.done, stats.pipelines, stats.reused_pipelines, stats.deduplicated_pipelines, stats.failed_pipelines), (4, 3, 1, 1, 1));
     }
 
     #[test]
@@ -1170,8 +1574,17 @@ mod tests {
             assert_eq!(attempt(&cache, id, true, 1), PipelineCheck::Attempted(true));
         }
         let journal = open(&dir);
+        // Even genuine same-run success for another container must not clear
+        // an interrupted original container's recovery veto.
+        let session = WarmedPipelines::open(&dir, blake3::hash(b"session fixture"), None, false);
+        assert_eq!(WarmedPipelines::journaled_check(
+            Some(&session), &journal, blake3::hash(b"other container"), HwStage::Cs, &[8], Some([9;32]),
+            || (PipelineCheck::Attempted(true), Duration::ZERO)), PipelineCheck::Attempted(true));
+        assert!(matches!(WarmedPipelines::journaled_check(
+            Some(&session), &journal, hash, HwStage::Cs, &[8], Some([9;32]), || panic!("driver called")),
+            PipelineCheck::DeferredAfterCrash(_)));
         let result = WarmedPipelines::journaled_check(
-            Some(&cache), &journal, hash, HwStage::Cs, &[8], || panic!("driver called"),
+            Some(&cache), &journal, hash, HwStage::Cs, &[8], None, || panic!("driver called"),
         );
         let PipelineCheck::DeferredAfterCrash(id) = result else { panic!("{result:?}") };
         journal.consume(id);
@@ -1878,6 +2291,50 @@ mod tests {
     }
 
     #[test]
+    fn admission_matches_dynamic_limits_at_every_boundary() {
+        let low = byte_budget(1);
+        for required in [1, low - 1, low, low + 1, MAX_BYTES - 1, MAX_BYTES, MAX_BYTES + 1, usize::MAX] {
+            for slots in [1, 2, 3, 8, 24] {
+                let mut sampled = false;
+                let cap = admission_budget(required, || {
+                    sampled = true;
+                    slots
+                });
+                assert_eq!(required <= cap, required <= byte_budget(slots));
+                assert_eq!(sampled, required > low && required <= MAX_BYTES);
+            }
+        }
+    }
+
+    #[test]
+    fn small_backlog_skips_producer_samples_but_still_limits_workers() {
+        let q = Queue::default();
+        for n in 0..1024u32 {
+            let bytes = n.to_le_bytes().to_vec();
+            let hash = blake3::hash(&bytes);
+            q.push_with(bytes, hash, |required| admission_budget(required, || panic!("unnecessary sample")),
+                LIMIT_INTERVAL, || panic!("unexpected wait")).unwrap();
+        }
+        drop(Close(&q));
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while let Some((bytes, hash)) = q.take(&|| (1, Some(MemoryLimit::Ram))) {
+                        assert_eq!(lock(&q.state).active, 1);
+                        assert_eq!(hash, blake3::hash(&bytes));
+                        let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        assert_eq!(bytes, (n as u32).to_le_bytes());
+                        q.finish(bytes.capacity());
+                    }
+                });
+            }
+        });
+        assert_eq!(count.into_inner(), 1024);
+        assert_eq!(lock(&q.state).bytes, 0);
+    }
+
+    #[test]
     fn workers_drain_queue_when_memory_limits_change() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let q = Queue::default();
@@ -1940,7 +2397,7 @@ mod tests {
                 let result = queue.push_with(
                     vec![2; 16],
                     blake3::hash(&[2]),
-                    || limit.load(Ordering::Acquire),
+                    |_| limit.load(Ordering::Acquire),
                     Duration::from_millis(10),
                     || {
                         if !signaled {
@@ -1979,7 +2436,7 @@ mod tests {
             .push_with(
                 vec![3; 200],
                 blake3::hash(&[3]),
-                || {
+                |_| {
                     limit_calls.fetch_add(1, Ordering::Relaxed);
                     32
                 },
@@ -2041,7 +2498,7 @@ mod tests {
                             queue.push_with(
                                 bytes,
                                 hash,
-                                || {
+                                |_| {
                                     if cap == 32 && !signaled {
                                         signaled = true;
                                         let _ = blocked_tx.send(());
@@ -2179,7 +2636,7 @@ mod tests {
                         queue.push_with(
                             bytes,
                             hash,
-                            || {
+                            |_| {
                                 if n == 2 && !signaled {
                                     signaled = true;
                                     let _ = blocked_tx.send(());

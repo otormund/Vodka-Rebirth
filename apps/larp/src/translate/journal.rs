@@ -505,6 +505,7 @@ impl Journal {
         Some(result)
     }
 
+    #[cfg(test)]
     pub(super) fn validate(
         &self,
         hash: blake3::Hash,
@@ -512,6 +513,25 @@ impl Journal {
         dxil: &[u8],
         call: impl FnOnce() -> super::prepare::PipelineCheck,
     ) -> super::prepare::PipelineCheck {
+        match self.offline_attempt(hash, stage, dxil) {
+            Ok(attempt) => attempt.run(call).unwrap_or(super::prepare::PipelineCheck::NotRequested),
+            Err(check) => check,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn attempt_sequence(&self) -> u64 {
+        self.sequence.load(Ordering::Relaxed)
+    }
+
+    // Resolve crash vetoes before cache lookup, but only arm a slot for a
+    // real driver call. Journal::attempt checks for concurrent failures again.
+    pub(super) fn offline_attempt(
+        &self,
+        hash: blake3::Hash,
+        stage: HwStage,
+        dxil: &[u8],
+    ) -> Result<OfflineAttempt<'_>, super::prepare::PipelineCheck> {
         use super::prepare::PipelineCheck;
         let stage = match stage {
             HwStage::Ls => PsoStage::Ls,
@@ -530,9 +550,32 @@ impl Journal {
             *blake3::hash(dxil).as_bytes(),
         );
         if self.suspects.contains(&work.id) {
-            return PipelineCheck::DeferredAfterCrash(work.id);
+            return Err(PipelineCheck::DeferredAfterCrash(work.id));
         }
-        self.attempt(work, call).unwrap_or(PipelineCheck::NotRequested)
+        if lock(&self.failure).is_some() {
+            return Err(PipelineCheck::NotRequested);
+        }
+        Ok(OfflineAttempt { journal: self, work })
+    }
+}
+
+pub(super) struct OfflineAttempt<'a> {
+    journal: &'a Journal,
+    work: Work,
+}
+
+impl OfflineAttempt<'_> {
+    pub(super) fn recheck(&self) -> Result<(), super::prepare::PipelineCheck> {
+        use super::prepare::PipelineCheck;
+        if self.journal.suspects.contains(&self.work.id) {
+            return Err(PipelineCheck::DeferredAfterCrash(self.work.id));
+        }
+        if lock(&self.journal.failure).is_some() { return Err(PipelineCheck::NotRequested); }
+        Ok(())
+    }
+
+    pub(super) fn run<T>(self, call: impl FnOnce() -> T) -> Option<T> {
+        self.journal.attempt(self.work, call)
     }
 }
 
@@ -693,6 +736,18 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn queued_offline_attempt_rechecks_failure_before_reuse() {
+        let f = Fixture::new();
+        let journal = f.open();
+        let attempt = journal.offline_attempt(blake3::hash(b"container"), HwStage::Cs, b"output").unwrap();
+        assert!(attempt.recheck().is_ok());
+        journal.fail(anyhow::anyhow!("injected concurrent journal failure"));
+        assert_eq!(attempt.recheck(), Err(PipelineCheck::NotRequested));
+        assert!(attempt.run(|| panic!("driver call after journal failure")).is_none());
+        assert!(journal.finish().is_err());
     }
 
     fn work(journal: &Journal, n: u8) -> Work {
