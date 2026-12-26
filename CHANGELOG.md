@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.0.2 - In development (unreleased)
+
+This is a cumulative development update. The changes below are implemented in the development source tree; they are not a claim that a new public package or measured performance improvement is available.
+
+### Shader and pipeline preparation
+
+- Reduced redundant bytecode copying when computing shader ABI digests during offline preparation and translation inventory generation, without changing the serialized ABI or the original DXIL allocation.
+- Optimized NVIDIA driver-cache mapped-file detection using an indexed lookup instead of repeatedly scanning the same file locations. Existing cache compatibility and driver-cache handling are retained.
+- Reduced redundant crash-recovery journal writes for previously verified pipeline reuse while preserving journaling for actual validation work and recovery vetoes.
+- Added explicit diagnostics for pipeline-history availability and driver-cache probe outcomes, distinguishing a warm result from slow, failed, incomplete or unsampled validation.
+- Reduced unnecessary memory-budget queries, queue contention and worker wakeups during parallel preparation. Workers share the final driver-cache reuse decision, while adaptive RAM and commit-headroom limits remain intact.
+- Added same-session pipeline validation deduplication based on the resolved shader stage, ABI and actual DXIL bytes. Equivalent successful checks can be reused; failed checks remain retryable, and independent work continues in parallel. Forced validation and release-evidence paths retain their existing behavior.
+
+### Cache compatibility and selective invalidation
+
+- Preserved the genuine 0.0.1 source-fallback fingerprint by restoring the identical cache encoder source and retaining the owned-shader no-copy optimization outside that fingerprint boundary. This avoids unnecessary fallback cache misses caused by a non-semantic refactor without freezing or overriding cache identities.
+- Added a developer-facing shader-manifest impact report that compares output digests, profile signatures and coverage independently for base and quad variants across all five translation profiles. Unchanged key inputs, modified outputs, changed profiles and unknown source fallbacks are reported separately; these are not measured cache hits.
+- Verified the existing selective behavior for changed shader-output keys and content-addressed driver pipeline descriptions. Compatible shader translations and pipeline blobs remain eligible for reuse; changed or incompatible entries are regenerated independently. The executable-specific startup manifest still refreshes when the core changes.
+- Added signed update and rollback regression coverage for both default and registered alternate cache locations, including configuration, shader and PSO files, warm manifests, history and recovery records. Tests verify preservation without duplicate cache directories or automatic cache clearing.
+
+### Rendering and upscaler status
+
+- Corrected the in-game upscaler status to distinguish a selected or initialized backend from an actual recorded DLSS Super Resolution, XeSS or FSR dispatch. Failed context creation, dispatch failures, Ray Reconstruction, spatial fallback and held frames are reported separately rather than incorrectly declaring Super Resolution active; stale contexts cannot overwrite the current status.
+- Improved AMD FidelityFX loader diagnostics to distinguish a missing DLL, invalid path, access failure and a present DLL that cannot be loaded. The original Win32 error code is retained; the runtime search paths and loading policy are unchanged.
+- Added missing-runtime and repair callouts for FSR, DLSS and XeSS in graphics settings, using the existing user-initiated runtime installation workflow. Auto remains a recommendation rather than proof of runtime activation.
+- Preserved an explicitly saved DLSS selection on incompatible hardware instead of presenting it as Auto or suggesting that FSR was automatically selected. The Play summary identifies Auto as Auto; saved settings, graphics defaults, Frame Generation and the existing renderer fallback policy are not changed.
+
+### Frame generation, frame pacing and latency
+
+- Corrected DLSS Frame Generation diagnostics to count only verified SDK-reported extra presentations after an accepted, continuous base presentation. Failed queries, startup/re-arm baselines, focus/renderer transitions, invalid status codes and impossible counts are excluded; removed synthetic post-rearm FPS estimates. Existing SDK configuration, capability discovery, recovery and pacing decisions are retained.
+- Improved FSR Frame Generation status: a configured 2x mode is no longer reported as observed generation until both the generated and retained presentation have been accepted. Existing pacing and recovery behavior remain unchanged.
+- Corrected XeSS Frame Generation accounting to require an accepted native Present, a successful SDK status with generation enabled, and a frame count within the actual configured multiplier. Rejected, stale and impossible results clear diagnostic proof instead of inflating FPS. Verified extra presentations are counted once.
+- Reworked F9 sampling so the estimated presented rate and the title's present-loop rate use the same observation window. Removed the last-multiplier extrapolation, snapshot generator metadata before asynchronous rendering, and detect generator switches between refreshes to avoid misattributing mixed windows. Labels distinguish Title FPS, Title interval and estimated FPS; none represent guaranteed GPU-completed or scanned-out frames.
+- Avoided redundant NVAPI CPU-bound monitor locking and resetting while the process uses Streamline Reflex, retaining all actual Reflex sleep/marker calls, settings and native FPS limits.
+- Extended the offline performance log reader to summarize reported title-present intervals independently of FPS, handle launcher stdout/stderr timestamp prefixes, and disclose missing, mixed or unreliable coverage. It does not infer rendered FPS, generated FPS, input latency or physical scanout from those intervals.
+
+### Launcher and installer
+
+- Improved shader-preparation time estimates using recent completed work after the exact discovery total is known.
+- Corrected progress reporting to avoid showing 100% prematurely while preparation is still incomplete.
+- Separated shader cache hits, newly translated shaders, previous-history pipeline reuse, same-session pipeline deduplication and newly created pipelines in preparation statistics, with localized labels.
+- Added an optional Windows desktop shortcut to the normal Vodka Rebirth launcher after a successfully verified fresh installation. The prompt defaults to No, preserves existing shortcuts, and does not affect updates, recovery or Quick Play. Shortcut creation failure does not undo installation.
+
+### Development and release tooling
+
+- Updated the release-mirror publishing script for the official Vodka Rebirth GitHub repository and GTAHub mirror. It verifies the signed release assets, mirrors the matching source tag and release description, and supports the optional installer ZIP without overwriting existing attachments. Remote publication testing remains pending; launcher update retrieval is not yet mirrored.
+
+### Validation status
+
+- The consolidated development branch passed all 587 frontend tests, TypeScript, the Vite production build and 74 offline source-contract/performance tests. The six 0.0.1 release assets passed the mirror script's offline signature and hash verification; no remote publication was performed.
+
+- Frame Generation, Reflex and F9 changes passed 140 focused native GPU tests, 14 overlay tests, 17 offline performance-reader tests and a diagnostics-enabled Cargo check. Current-build gameplay frame pacing and latency measurements remain pending.
+- Automated preparation, shader-cache, compatibility, frontend, TypeScript and native installer/update regression checks passed. The upscaler changes passed 72 focused native SR/FFX/DLSS/Auto/FSR/XeSS tests and 587 launcher frontend tests.
+- Validated the actual FSR 3.1.6 provider on an NVIDIA RTX 4050 Laptop GPU using verified official FidelityFX binaries and D3D12 hardware fixtures, with Native AA (320x192) and 2x upscaling (160x96 to 320x192). The two tests completed 24 real SDK dispatches with GPU readback and pixel-exact temporal recovery against an explicit reset reference. No Frame Generation or game session was used. These are hardware functional tests, not gameplay or FPS benchmarks.
+- Confirmed identical translation manifests across five profiles (25,904 programs) and byte-for-byte equality of all 184 packaged replacement shader files against the signed 0.0.1 release. The legacy upstream replacement reference differs from both builds; its golden reference was not changed.
+- Real cold/warm preparation timing, driver-cache acceptance across versions, signed 0.0.2 installation/update testing and gameplay benchmarking are still pending. No claim of zero recompilation, higher FPS or a released 0.0.2 is made.
+
 ## 0.0.1 - Initial Vodka Rebirth release
 
 Vodka Rebirth is an independent continuation of VODKA 0.9.2, focused on performance, graphical fidelity, modern rendering technology, memory management, stability and hardware compatibility. This is the first Rebirth version, not an upstream VODKA release. See the [Windows installation guide](README.md#install-on-windows) for setup. The notes below include experimental features and development tests. Full installation, update and gameplay validation remains pending.
