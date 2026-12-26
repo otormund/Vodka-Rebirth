@@ -715,6 +715,7 @@ pub(crate) struct Ngx {
     /// Keep the model directory distinct from the other NGX search paths.
     model_dir: Option<String>,
     extra_dirs: Vec<String>,
+    experimental_model_dir: Option<String>,
     pub(crate) destroy: DestroyParams,
     pub(crate) create: CreateFeature,
     pub(crate) evaluate: EvaluateFeature,
@@ -738,6 +739,21 @@ static NGX: OnceLock<Ngx> = OnceLock::new();
 /// The core, once [`prepare`] made it ready.
 pub(crate) fn ngx() -> Option<&'static Ngx> {
     NGX.get()
+}
+
+fn admitted_model_dir(path:&std::path::Path,admitted:Option<&str>,model:Option<&str>,extra:&[String])->bool {
+    path.parent().is_some_and(|dir| admitted.is_some_and(|p|std::path::Path::new(p)==dir)
+        && model.into_iter().chain(extra.iter().map(String::as_str))
+            .any(|listed|std::path::Path::new(listed)==dir))
+}
+
+/// Whether the exact experimentally approved local folder was supplied to
+/// NGX. The original layout shares the primary DLSS folder, so deduplication
+/// may omit it from extra_dirs. Primary alone is not permission: retain the
+/// actual approved and hardware-eligible folder computed at startup.
+pub(crate) fn has_experimental_model_dir(path: &std::path::Path) -> bool {
+    ngx().is_some_and(|ngx|admitted_model_dir(path,ngx.experimental_model_dir.as_deref(),
+        ngx.model_dir.as_deref(),&ngx.extra_dirs))
 }
 
 pub fn rr_available() -> bool {
@@ -1001,10 +1017,18 @@ pub fn prepare() -> Result<String, String> {
     // The model's folder (plus any Reflex 2 latewarp folder), searched after the program's own.
     let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
     let mut extra_dirs: Vec<String> = Vec::new();
+    // Public launches disclose only the one verified experimental model
+    // directory, if its actual adapter and driver qualify. No environment
+    // override, implicit latewarp/OTA search or unsigned NR directory.
+    let public = crate::rebirth_experimental::is_public();
+    let latewarp_override = (!public).then(|| std::env::var("LARP_LATEWARP_PATH").ok()).flatten();
+    let experimental_dir = if public { crate::rebirth_experimental::model_dir(host) }
+        else { crate::framewarp::latewarp_search_dir() };
+    let public_experimental_dir = if public { experimental_dir.clone() } else { None };
     for extra in [
-        std::env::var("LARP_LATEWARP_PATH").ok(),
+        latewarp_override,
         std::env::var("LARP_STREAMLINE_DIR").ok(),
-        crate::framewarp::latewarp_search_dir(),
+        experimental_dir,
     ]
     .into_iter()
     .flatten()
@@ -1081,6 +1105,7 @@ pub fn prepare() -> Result<String, String> {
         capability: get_capability,
         model_dir: model.clone(),
         extra_dirs,
+        experimental_model_dir: public_experimental_dir,
         destroy,
         create,
         evaluate,
@@ -3207,6 +3232,21 @@ pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn admitted_runtime_folder_can_be_primary_or_extra_but_never_implicit() {
+        use std::path::Path;
+        let primary="C:/Rebirth/install/dlss";
+        let extra="C:/Rebirth/old-layout";
+        let model=Path::new(primary).join("nvngx_latewarp.dll");
+        let other=Path::new(extra).join("nvngx_dlssnr.dll");
+        let extras=vec![extra.to_owned()];
+        assert!(super::admitted_model_dir(&model,Some(primary),Some(primary),&extras));
+        assert!(super::admitted_model_dir(&other,Some(extra),Some(primary),&extras));
+        assert!(!super::admitted_model_dir(&model,None,Some(primary),&extras));
+        assert!(!super::admitted_model_dir(&model,Some(extra),Some(primary),&extras));
+        assert!(!super::admitted_model_dir(&other,Some(extra),Some(primary),&[]));
+    }
+
     #[test]
     fn ngx_logging_preserves_the_explicit_opt_in() {
         use super::{LogCallback, common_info, ngx_log};

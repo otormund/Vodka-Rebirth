@@ -80,16 +80,46 @@ pub fn start_at(
         set_env("VICTORY_GAME_DIR", &game.to_string_lossy());
     }
     patches::restore_exe();
-    let o = resolve_options(custom, || options::options(screen()));
-    let ui = patches::ui_size(&o);
-    if o.disable_upscaling != options::DisableUpscaling::Off {
-        set_env("VICTORY_RENDER_SCALE", "1");
+    let o=resolve_options(custom,||options::options(screen()));
+    if o.disable_upscaling!=options::DisableUpscaling::Off {
+        set_env("VICTORY_RENDER_SCALE","1");
     }
+    start_resolved(dir.join("uw-options.ini"),o,None)
+}
+
+/// The caller selected these typed options under the paired Play boundary.
+/// An explicit custom preset cannot read or use the INI at all.
+pub enum PublicOptions<'a> {Hosted((u32,u32)),Ini(&'a str)}
+
+pub fn public_default_ini()->String {options::public_default_ini()}
+
+fn resolve_public_options(input:PublicOptions<'_>,screen:impl FnOnce()->Option<(u32,u32)>)->options::Options {
+    match input {
+        PublicOptions::Hosted(size)=>resolve_options(Some(size),||unreachable!("hosted resolution ignores INI")),
+        PublicOptions::Ini(text)=>resolve_options(None,||options::public_options(text,screen)),
+    }
+}
+
+/// Public Rebirth: in-memory built-in patches only. The supplied bytes are
+/// the authenticated original title which the core will map. No game path
+/// discovery, .bak-uw restoration, external DLL, version override or INI
+/// filesystem access occurs here. ini_path is only the user-facing location.
+pub fn start_public(ini_path:PathBuf,verified_title:&[u8],input:PublicOptions<'_>,
+    screen:impl FnOnce()->Option<(u32,u32)>)->std::io::Result<Started> {
+    let expected=patches::authenticated_image_id(verified_title)
+        .ok_or_else(||std::io::Error::new(std::io::ErrorKind::InvalidData,"Unsupported authenticated title for built-in Ultrawide"))?;
+    let o=resolve_public_options(input,screen);
+    Ok(start_resolved(ini_path,o,Some(expected)))
+}
+
+fn start_resolved(ini:PathBuf,o:options::Options,public_id:Option<(u32,u32)>)->Started {
+    let ui=patches::ui_size(&o);
     let patching = patches::wanted(&o) && {
         let o2 = o.clone();
         std::thread::Builder::new()
             .name("ultrawide-patcher".into())
-            .spawn(move || patches::memory_patcher(o2))
+            .spawn(move||if let Some(id)=public_id {patches::memory_patcher_public(o2,id)}
+                else{patches::memory_patcher(o2)})
             .is_ok()
     };
     if o.borderless != options::Borderless::Off {
@@ -99,7 +129,7 @@ pub fn start_at(
             .spawn(move || window::borderless_watcher(mode, res))
             .ok();
     }
-    Started { res: o.res, ui, hosted: o.hosted, patching, ini: dir.join("uw-options.ini") }
+    Started {res:o.res,ui,hosted:o.hosted,patching,ini}
 }
 
 /// VODKA: whether the patches [`start_at`] asked for are in the game, for
@@ -161,6 +191,23 @@ mod tests {
         });
         assert!(!resolved.hosted);
         assert_eq!(patches::ui_size(&resolved), Some((6400, 2700)));
+    }
+
+    #[test]
+    fn public_option_snapshot_ignores_legacy_version_override_and_keeps_original_ui_settings() {
+        let ini="res_x = 3440\nres_y = 1440\nfov_scale = 1.15\nhud_scale = 0.8\nignore_gamever = true\n";
+        let resolved=super::resolve_public_options(super::PublicOptions::Ini(ini),||panic!("explicit size does not need monitor"));
+        assert_eq!(resolved.res,Some((3440,1440)));
+        assert_eq!(resolved.fov,Some(1.15));
+        assert_eq!(resolved.hud_scale,Some(0.8));
+        assert!(!resolved.ignore_gamever);
+        assert!(resolved.hosted);
+        let custom=super::resolve_public_options(super::PublicOptions::Hosted((2560,1600)),||panic!("hosted preset ignores INI and display"));
+        assert_eq!(custom.res,Some((2560,1600)));
+        assert_eq!(custom.hud_scale,None);
+        assert!(!custom.ignore_gamever);
+        let default=super::public_default_ini();
+        assert!(default.contains("Vodka Rebirth") && !default.contains("ignore_gamever = true"));
     }
 
     #[test]

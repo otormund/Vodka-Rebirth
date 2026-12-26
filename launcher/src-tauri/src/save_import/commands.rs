@@ -48,6 +48,8 @@ pub(crate) async fn backup_saves(
     data_dir: PathBuf,
 ) -> Reply<backup::Backup> {
     change(state, SAVE_BUSY, move || {
+        let base=crate::rebirth::root()?;
+        crate::config::active_data_dir(&base,&data_dir)?;
         backup::snapshot(&title(&data_dir)?, Reason::Manual)
     })
     .await
@@ -60,6 +62,8 @@ pub(crate) async fn restore_saves(
     backup_id: String,
 ) -> Reply<Option<String>> {
     change(state, SAVE_BUSY, move || {
+        let base=crate::rebirth::root()?;
+        crate::config::active_data_dir(&base,&data_dir)?;
         backup::restore(&title(&data_dir)?, &backup_id)
     })
     .await
@@ -70,11 +74,7 @@ pub(crate) async fn preview_save_import(
     source: PathBuf,
     data_dir: PathBuf,
 ) -> Reply<ImportPreview> {
-    read(move || {
-        check_importable(&data_dir)?;
-        preview(&source, &data_dir)
-    })
-    .await
+    read(move || copy_only::copy_preview(&crate::rebirth::root()?, &source, &data_dir)).await
 }
 
 #[tauri::command]
@@ -89,12 +89,11 @@ pub(crate) async fn import_save_slots(
     label: Option<String>,
 ) -> Reply<Imported> {
     change(state, IMPORT_BUSY, move || {
-        import(
-            &preview.source,
-            &preview.data_dir,
-            Some(&preview),
-            label.as_deref(),
-        )
+        let base = crate::rebirth::root()?;
+        crate::config::active_data_dir(&base,&preview.data_dir)?;
+        copy_only::validate_label(label.as_deref())?;
+        let _installation = crate::instance::lock_install(&base.join("install"))?;
+        copy_only::copy_confirmed(&base, &preview, label.as_deref())
     })
     .await
 }

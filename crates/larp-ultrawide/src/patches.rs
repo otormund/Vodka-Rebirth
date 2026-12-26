@@ -959,6 +959,15 @@ fn image_id(read: Read) -> Option<(u32, u32)> {
     Some((u32_at(pe + 8)?, u32_at(pe + 0x50)?))
 }
 
+/// Extract the supported PE identity from the exact title bytes independently
+/// authenticated by the paired Rebirth core and later mapped by its loader.
+pub(crate) fn authenticated_image_id(original:&[u8])->Option<(u32,u32)> {
+    if !original.starts_with(b"MZ"){return None;}
+    let read=|offset:usize,n:usize|original.get(offset..offset.checked_add(n)?).map(<[u8]>::to_vec);
+    let id=image_id(&read)?;
+    BUILDS.iter().any(|b|(b.0,b.1)==id).then_some(id)
+}
+
 /// True if the mapped PE image is a game executable rather than a large host/driver DLL (e.g. nvgpucomp64.dll).
 fn is_game_image(id: (u32, u32), read: Read) -> bool {
     if BUILDS.iter().any(|b| (b.0, b.1) == id) {
@@ -1145,7 +1154,13 @@ impl Gate {
 /// The gate of this process's patcher.
 pub(crate) static GATE: Gate = Gate::new();
 
-pub fn memory_patcher(o: Options) {
+pub fn memory_patcher(o:Options) {
+    memory_patcher_for(o,None);
+}
+pub(crate) fn memory_patcher_public(o:Options,expected:(u32,u32)) {
+    memory_patcher_for(o,Some(expected));
+}
+fn memory_patcher_for(o:Options,public_id:Option<(u32,u32)>) {
     let start = std::time::Instant::now();
     // VODKA: built into vodka.exe, whose own image is large enough to look like a candidate; skip it.
     let own = unsafe { crate::sys::GetModuleHandleW(std::ptr::null()) } as usize;
@@ -1170,7 +1185,13 @@ pub fn memory_patcher(o: Options) {
                 let ok = match seen.iter().find(|s| s.0 == base && s.1 == id) {
                     Some(&(_, _, ok)) => ok,
                     None => {
-                        let ok = is_game_image(id, &read) && version_ok(&o, id);
+                        // Public Play can patch only the supported ID of the
+                        // already authenticated exact title bytes. In
+                        // particular never consult VICTORY paths/config or
+                        // ignore_gamever when examining another image.
+                        let ok=if let Some(expected)=public_id {
+                            id==expected && BUILDS.iter().any(|b|(b.0,b.1)==id)
+                        }else{is_game_image(id,&read) && version_ok(&o,id)};
                         seen.push((base, id, ok));
                         ok
                     }
@@ -1268,6 +1289,21 @@ mod tests {
         assert!(!host.is_finished());
         g.finish();
         assert!(host.join().unwrap());
+    }
+
+    #[test]
+    fn public_identity_rejects_unknown_or_missing_pe_header() {
+        let mut image=vec![0u8;0x200];
+        image[..2].copy_from_slice(b"MZ");
+        image[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        image[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let expected=(super::BUILDS[0].0,super::BUILDS[0].1);
+        image[0x88..0x8c].copy_from_slice(&expected.0.to_le_bytes());
+        image[0xd0..0xd4].copy_from_slice(&expected.1.to_le_bytes());
+        assert_eq!(super::authenticated_image_id(&image),Some(expected));
+        image[0x88]^=1;
+        assert_eq!(super::authenticated_image_id(&image),None);
+        assert_eq!(super::authenticated_image_id(&image[..32]),None);
     }
 
     #[test]

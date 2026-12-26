@@ -6,7 +6,7 @@
   --ac: var(--accent);
   --sk: -12deg;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --slab: linear-gradient(180deg, color-mix(in srgb, var(--accent), white 24%), var(--accent) 60%);
+  --slab: var(--accent-gradient);
   --panel: var(--bg-elevated);
   --page: var(--bg);
   --outline: inset 0 0 0 1px var(--border);
@@ -152,7 +152,7 @@
   border-radius: 20px;
 }
 
-/* Community and support keep the look players already know. */
+/* Project repository and community preserve their link colors. */
 .top .rail-links {
   flex-shrink: 0;
   display: flex;
@@ -200,11 +200,6 @@
 }
 .top .rail-link:hover {
   transform: skewX(var(--sk)) translateY(-1px);
-}
-@media (max-width: 1240px) {
-  .top .rail-link-text small {
-    display: none;
-  }
 }
 .top.compact-links .nv {
   font-size: 16px;
@@ -1116,7 +1111,7 @@
   height: 5px;
   background: linear-gradient(
     to right,
-    var(--accent) var(--fill),
+    var(--slider-accent, var(--accent)) var(--fill),
     var(--border-strong) var(--fill)
   );
 }
@@ -1860,4 +1855,52 @@
   .ul {
     transition: none;
   }
+}
+
+/* Blood Orange interaction colors only apply to Ember's default accent.
+ * Keep inactive, disabled and running controls, warnings, other palettes and
+ * custom accents on their existing paths. */
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .btn.primary:not(.is-running):hover:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) #topbar-launch:not(.is-running):hover:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) #launch-more:hover:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .looks button.look[aria-checked='true']:hover:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .seg-btn[aria-checked='true']:hover:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) #row-console .seg-btn[aria-checked='true']:hover:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .bench-pick[aria-checked='true']:hover:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .actionbar .rail-update-btn.has-update:hover:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .nav:has(> .nv[aria-selected='true']:hover:enabled) > .slab,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .switch input:checked:hover:enabled + .switch-track {
+  background: var(--accent-hover);
+  filter: none;
+}
+
+/* The darker exact pressed color is below 4.5:1 against the existing dark
+ * text, so use it as a pressed edge on ordinary text-bearing controls. */
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .btn.primary:not(.is-running):active:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .looks button.look[aria-checked='true']:active:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .seg-btn[aria-checked='true']:active:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) #row-console .seg-btn[aria-checked='true']:active:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .bench-pick[aria-checked='true']:active:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .actionbar .rail-update-btn.has-update:active:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .nav:has(> .nv[aria-selected='true']:active:enabled) > .slab {
+  background: var(--accent-hover);
+  box-shadow: inset 0 0 0 2px var(--accent-pressed);
+  filter: none;
+}
+
+/* Play's 23px bold label and icon-only/track controls can use the exact fill. */
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) #topbar-launch:not(.is-running):active:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) #launch-more:active:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .btn.primary.icon-only:not(.is-running):active:enabled,
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .switch input:checked:active:enabled + .switch-track {
+  background: var(--accent-pressed);
+  box-shadow: none;
+  filter: none;
+}
+
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .slider-input:hover:enabled {
+  --slider-accent: var(--accent-hover);
+}
+:where(:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent])) .slider-input:active:enabled {
+  --slider-accent: var(--accent-pressed);
 }

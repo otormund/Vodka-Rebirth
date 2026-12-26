@@ -278,11 +278,19 @@ pub fn clean_exit(code: u32) {
 }
 
 pub fn ask(on: Option<bool>) {
-    if on.unwrap_or(false) {
+    let was=asked();
+    let permitted=crate::rebirth_experimental::nr_permitted();
+    if on.unwrap_or(false) && !permitted {
+        tracing::warn!("DLSS neural rendering requires explicit compatible runtime consent before Play");
+    }
+    if on.unwrap_or(false) && permitted {
         let _ = EPOCH.compare_exchange(0, PENDING, Relaxed, Relaxed);
     } else {
         EPOCH.store(0, Relaxed);
         ACTIVE_SCALE.store(0, Release);
+    }
+    if was!=asked() {
+        crate::rebirth_experimental::invalidate_proof(Some(crate::rebirth_experimental::SignedLane::SignedNr));
     }
 }
 
@@ -576,6 +584,9 @@ const DIRECT_PAUSE: &str =
 /// The latest frame determines status. A cumulative count cannot establish
 /// that a new resolution or a resumed scene actually evaluated.
 pub fn status() -> String {
+    if !crate::rebirth_experimental::nr_permitted() {
+        return "Neural Rendering requires compatible runtime consent before Play".into();
+    }
     if let Some(why) = GIVEN_UP.get() {
         return failure_status(why);
     }
@@ -590,6 +601,7 @@ pub fn status() -> String {
             );
         }
         DIRECT => return DIRECT_PAUSE.into(),
+        PUBLIC_FG => return "Paused: Neural Rendering requires frame generation off".into(),
         _ => {}
     }
     if !crate::dlss::on() {
@@ -1292,6 +1304,7 @@ unsafe impl Send for State {}
 
 const MEMORY: u32 = 1;
 const DIRECT: u32 = 2;
+const PUBLIC_FG: u32 = 3;
 static PAUSE: AtomicU32 = AtomicU32::new(0);
 const STABLE_FRAMES: u32 = 300;
 /// A pause this soon after a resume counts as a relapse. Sustained pressure
@@ -1307,6 +1320,7 @@ fn pause(reason: u32) {
         PAUSE.store(reason, Relaxed);
         match reason {
             MEMORY => tracing::warn!("DLSS neural rendering: paused for GPU memory pressure"),
+            PUBLIC_FG => tracing::warn!("DLSS neural rendering: paused while frame generation is requested or running"),
             DIRECT => tracing::warn!(
                 "DLSS neural rendering: openNR paused to avoid a known GPU hang with DLSS FG \
                  and MFG Unlocker (#2435/#3756). Set LARP_NR_DIRECT_LEGACY=1 at your own risk."
@@ -1870,6 +1884,13 @@ pub(crate) fn present(
         return None;
     }
     let mut presenter = held(&STATE);
+    // Observe both requested and previously generated frames before any
+    // model access. Retire earlier optional work through its existing fences.
+    if crate::rebirth_experimental::fg_conflict() || (PAUSE.load(Relaxed)==PUBLIC_FG && presenter.state.is_some()) {
+        pause(PUBLIC_FG);
+        presenter.stop();
+        return None;
+    }
     let frame = crate::frame::current();
     let finished = presenter.state.as_mut().map_or(0, State::reap);
     let level = crate::cardmem::pressure_level();

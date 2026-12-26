@@ -72,3 +72,7 @@ node_modules/
 !.env.example
 *.pfx
 *.p12
+
+# Encrypted release signing key (private, never source).
+*.pk8.pem
+/Vodka-Rebirth-Keys/

@@ -48,11 +48,6 @@ interface Selection {
   generator: string
   generation: string
   rr: string
-  int8: boolean
-  unlocker: boolean
-  /** The player points to an unlocker DLL of their own. */
-  customUnlocker?: boolean
-  frameWarp?: string
 }
 
 export function runtimePlan(packages: Package[], gpu: Hardware | undefined, selected: Selection, agility = true) {
@@ -66,25 +61,10 @@ export function runtimePlan(packages: Package[], gpu: Hardware | undefined, sele
   const fg = provider(selected.generator)
   const wanted = new Set(agility ? ['agility', 'sdl'] : ['sdl'])
   if (up !== 'off') wanted.add(up)
-  if (up === 'dlss') {
-    if (selected.rr === 'on') wanted.add('dlss-rr')
-    if (selected.int8) wanted.add('dlss-int8')
-  }
-  const fgActive = !['default', 'off'].includes(selected.generation)
-  // A saved Frame Warp preference survives switching to an incompatible generator or disabling upscaling.
-  if (rtx && selected.frameWarp === 'on' && up !== 'off' && (!fgActive || fg === 'dlss')) {
-    wanted.add('dlss-latewarp')
-  }
-  if (fgActive) {
+  if (up === 'dlss' && selected.rr === 'on') wanted.add('dlss-rr')
+  if (!['default', 'off'].includes(selected.generation)) {
     // Streamline includes the DLSS frame generator independently of the upscaler.
     wanted.add(fg === 'dlss' ? 'streamline' : fg)
-  }
-  const hook = rtx
-    ? launchHook(gpu?.arch, selected.int8, selected.generation, fg) : 'none'
-  if (hook === 'int8') wanted.add('streamline').add('dlss-int8')
-  if (hook === 'unlocker' && selected.unlocker) {
-    wanted.add('streamline')
-    if (!selected.customUnlocker) wanted.add('mfg')
   }
   const recommended = packages.filter(pkg => wanted.has(pkg.id))
   const optional = packages.filter(pkg => !wanted.has(pkg.id))

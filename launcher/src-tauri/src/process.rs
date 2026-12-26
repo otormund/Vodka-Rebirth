@@ -32,17 +32,21 @@ pub(crate) use environment::is_managed_larp_env;
 pub(crate) use environment::LAUNCH_RT;
 use environment::*;
 mod evidence;
+mod experimental_proof;
 use evidence::*;
 mod gpu_details;
 mod output;
 pub(crate) use output::Output;
+#[cfg(test)]
 use output::read_lines;
+use output::read_process_lines;
 mod plan;
 #[cfg(windows)]
 pub(crate) use plan::export_playtest_plan;
 use plan::*;
 mod preparation;
 use preparation::*;
+pub(crate) mod public_launch;
 mod runner;
 use runner::*;
 mod runtimes;
@@ -79,6 +83,7 @@ struct Status {
     cancelled: bool,
     startup_error: Option<StartupError>,
     crash: Option<crash::Crash>,
+    working_experimental_runtime: Option<String>,
 }
 
 #[derive(Serialize, Clone)]

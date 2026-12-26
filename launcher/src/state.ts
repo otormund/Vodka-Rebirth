@@ -47,15 +47,28 @@ class LauncherState {
   starting = false
   stopping = false
   editingProfile = false
+  stateRootChanging = false
   runtimeAuto?: ReturnType<typeof import('./runtime-auto').createRuntimeAuto>
   coreMismatch?: import('./types').CoreMismatch
   keptCorePair = ''
   pairingBusy = false
   runtimeBusy = false
   runtimeLoading = false
+  experimentalImports?: import('./types').ExperimentalRuntimeStatus[]
+  experimentalRuntimeLoading = false
+  experimentalRuntimeRequest = 0
+  experimentalImportPending = false
+  experimentalDownloadId?: string
+  experimentalTransferErrors: Record<string, string> = {}
+  experimentalActivationErrors: Record<string, string> = {}
+  experimentalActivation?: import('./types').ExperimentalActivationStatus
+  experimentalActivationRequest = 0
+  experimentalActivationLoading = false
+  experimentalActivationPending = false
   runtimeProgress: RuntimeProgress | undefined
   updateInfo: UpdateInfo | undefined
   updateChecking = false
+  updateAutoChecked = false
   updateInstalling = false
   /** A VIrage benchmark owns the game until it finishes. */
   benchmarkActive = false

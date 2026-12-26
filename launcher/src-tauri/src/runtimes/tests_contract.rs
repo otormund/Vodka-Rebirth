@@ -5,10 +5,10 @@ use serde_json::{json, to_value};
 #[cfg(windows)]
 fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
     let expected = [
-        ("agility", "D3D12", "archive", "D3D12Core.dll LICENSE.txt"),
+        ("agility", "D3D12", "archive", "D3D12Core.dll LICENSE.txt LICENSE-CODE.txt"),
         ("sdl", "", "archive", "SDL3.dll sdl3-license.txt"),
-        ("dlss", "dlss", "files", "nvngx_dlss.dll"),
-        ("dlss-rr", "dlss", "files", "nvngx_dlssd.dll"),
+        ("dlss", "dlss", "files", "NVIDIA-DLSS-310.9.16-LICENSE.txt nvngx_dlss.dll"),
+        ("dlss-rr", "dlss", "files", "NVIDIA-DLSS-310.9.16-LICENSE.txt nvngx_dlssd.dll"),
         ("dlss-latewarp", "dlss", "files", "nvngx_latewarp.dll"),
         ("dlss-nr", "dlss", "pinned", "nvngx_dlssnr.dll"),
         (
@@ -29,7 +29,7 @@ fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
             "fsr",
             "fsr",
             "files",
-            "amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll",
+            "LICENSE.md amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll",
         ),
         (
             "xess",
@@ -41,7 +41,7 @@ fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
             "streamline",
             "streamline",
             "pinned",
-            "sl.interposer.dll sl.common.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlssg.dll",
+            "sl.interposer.dll sl.common.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlssg.dll license.txt 3rd-party-licenses.md nvngx_dlss.license.txt reflex.license.txt",
         ),
         ("mfg", "mfg", "pinned", "MFGUnlocker.dll"),
     ];

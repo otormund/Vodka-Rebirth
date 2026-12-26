@@ -533,6 +533,66 @@ impl Check {
         self.guide = Some(key);
         self
     }
+
+    /// Health is diagnostic-only. The private legacy repair paths remain gated.
+    pub(crate) fn diagnostic_only(mut self) -> Self {
+        self.fix = None;
+        self.review = None;
+        self.restore = false;
+        self.admin = false;
+        self.reboot = false;
+        self.guide = None;
+        self.detail = self.detail.replace(", or use Restore previous", "");
+        self
+    }
+
+    /// Only the two original non-privileged recommendations have actions:
+    /// a launcher-managed graphics choice and an explicit vendor page link.
+    /// Never expose legacy Windows or driver profile writes from this scan.
+    fn health_advisory(self) -> Self {
+        let fix = if self.status != Status::Ok && !self.admin && !self.reboot {
+            match (self.id, self.fix) {
+                ("preset", Some("Apply recommended")) | ("driver", Some("Get the latest driver")) => self.fix,
+                _ => None,
+            }
+        } else { None };
+        let mut row = self.diagnostic_only();
+        row.fix = fix;
+        row
+    }
+}
+
+/// The obsolete selected path is never opened or changed by Health. Offer the
+/// original Switch action only when the exact local core and bundled pack are
+/// authenticated. The click will reverify the pair before clearing the setting.
+fn bundled_shader_selection(config: &Config, base: &Path, verify: impl FnOnce(&Path) -> bool) -> Option<Check> {
+    let core = base.join("install/vodka.exe");
+    let selected = &config.paths.shader_replace;
+    if selected.as_os_str().is_empty() || *selected == base.join("install/shader-replace")
+        || config.paths.larp_exe != core || !verify(&core) { return None; }
+    Some(Check::new("shader-folder", "Shader replacements", Status::Bad,
+        "Switch to the bundled shaders to play. The old folder is kept.")
+        .fix("Use bundled shaders", false, false))
+}
+
+/// The native read-only Health path, never the legacy setup/repair scan.
+pub(crate) fn health_checks(config: &Config, base: &Path, console: &str, texture: &str) -> Vec<Check> {
+    #[cfg(windows)]
+    let checks = crate::platform::checks::read_only_health_checks(config, base, console, texture);
+    #[cfg(not(windows))]
+    let checks = {
+        let _ = (config, base, console, texture);
+        vec![Check::new("setup", "Linux setup", Status::Info, "Read-only Health checks are not yet validated on Linux.")]
+    };
+    let mut checks: Vec<_> = checks.into_iter().map(Check::health_advisory).collect();
+    #[cfg(windows)]
+    if let Some(recovery) = bundled_shader_selection(config, base,
+        |core| crate::process::public_launch::verify_pair_readiness(core).is_ok()) {
+        if let Some(row) = checks.iter_mut().find(|row| row.id == "shaders") {
+            *row = recovery;
+        } else { checks.push(recovery); }
+    }
+    checks
 }
 
 /// Recommended console profile and texture detail for a card with
@@ -643,7 +703,7 @@ pub(crate) fn check_memory_channels(modules: &[crate::memory::MemoryModule]) -> 
 }
 
 /// Files of the game dump whose absence the title asserts on.
-const GAME_FILES: &[(&str, &str)] = &[
+pub(crate) const GAME_FILES: &[(&str, &str)] = &[
     (
         "appdata0.rpf",
         "appdata0.rpf next to game_scarlett_master.exe",
@@ -882,6 +942,44 @@ mod tests {
 #[cfg(test)]
 mod shared_tests {
     use super::*;
+    #[test]
+    fn health_advisories_keep_only_exact_non_privileged_original_actions() {
+        for (id, label) in [("preset", "Apply recommended"), ("driver", "Get the latest driver")] {
+            let row = Check::new(id, "Fixture", Status::Warn, "unchanged").fix(label, false, false).health_advisory();
+            assert_eq!(row.fix, Some(label));
+            assert!(!row.admin && !row.reboot && !row.restore && row.review.is_none());
+            let privileged = Check::new(id, "Fixture", Status::Warn, "unchanged").fix(label, true, false).health_advisory();
+            assert!(privileged.fix.is_none());
+            let wrong = Check::new(id, "Fixture", Status::Warn, "unchanged").fix("Fix", false, false).health_advisory();
+            assert!(wrong.fix.is_none());
+        }
+        for id in ["hags", "gpupref", "pagefile", "dxr", "nvprofile", "shaders", "shader-folder", "gpu"] {
+            let row = Check::new(id, "Fixture", Status::Bad, "unchanged").fix("Fix", true, true).review("Review", true, true).health_advisory();
+            assert!(row.fix.is_none() && row.review.is_none() && !row.admin && !row.reboot && !row.restore);
+        }
+    }
+
+    #[test]
+    fn only_a_mismatched_local_setting_with_authenticated_pair_offers_bundled_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let mut config = Config::default();
+        config.paths.larp_exe = base.join("install/vodka.exe");
+        assert!(bundled_shader_selection(&config, base, |_| panic!("no need to authenticate")).is_none());
+        config.paths.shader_replace = base.join("install/shader-replace");
+        assert!(bundled_shader_selection(&config, base, |_| panic!("already bundled")).is_none());
+        config.paths.shader_replace = base.join("external-sentinel");
+        fs::write(&config.paths.shader_replace, b"keep").unwrap();
+        assert!(bundled_shader_selection(&config, base, |_| false).is_none());
+        let row = bundled_shader_selection(&config, base, |exe| exe == base.join("install/vodka.exe")).unwrap();
+        assert_eq!(row.fix, Some("Use bundled shaders"));
+        assert_eq!(row.id, "shader-folder");
+        assert!(!row.admin && !row.reboot && row.review.is_none());
+        assert_eq!(fs::read(&config.paths.shader_replace).unwrap(), b"keep");
+        config.paths.larp_exe = base.join("external.exe");
+        assert!(bundled_shader_selection(&config, base, |_| panic!("external core")).is_none());
+    }
+
 
     #[test]
     #[ignore = "requires the compiled shader pack built with the release DXC"]

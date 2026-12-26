@@ -94,6 +94,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_GAME_LANGUAGE",
     "LARP_ULTRAWIDE",
     "LARP_MODS_DIR",
+    "LARP_NO_MODS",
     "LARP_NO_LETTERBOX",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
@@ -157,9 +158,18 @@ pub(super) fn prepare_command_for_gpu(
             display: None,
             nvidia_arch,
         },
+        None,
     )
 }
 
+#[cfg(all(windows, test))]
+pub(super) fn prepare_public_command_for_gpu(
+    config:&Config,root:&Path,kind:Kind,effective:&Values,nvidia_arch:fn()->Option<String>,
+)->Result<Command>{
+    build_for_adapter(&LaunchContext,config,root,kind,false,LaunchAdapter{
+        warp:None,display:None,nvidia_arch,
+    },Some(effective))
+}
 #[cfg(target_os = "linux")]
 pub(crate) fn dry_check(mut config: Config) -> Result<String> {
     config.validate()?;
@@ -201,7 +211,27 @@ pub(super) fn build(
                 (hw.vendor_id == Some(0x10de)).then_some(hw.arch)
             },
         },
+        None,
     )
+}
+
+/// Public launch uses the effective validated settings rather than a stale
+/// on-disk frame-generation choice or inherited diagnostics.
+pub(super) fn build_public(
+    ctx: &LaunchContext,
+    config: &Config,
+    root: &Path,
+    kind: Kind,
+    effective: &Values,
+    display: Option<(u32,u32)>,
+) -> Result<Command> {
+    build_for_adapter(ctx,config,root,kind,true,LaunchAdapter {
+        warp: None, display,
+        nvidia_arch: || {
+            let hw=crate::hardware::detect();
+            (hw.vendor_id==Some(0x10de)).then_some(hw.arch)
+        },
+    },Some(effective))
 }
 
 struct LaunchAdapter<'a> {
@@ -247,7 +277,9 @@ fn build_for_adapter(
     kind: Kind,
     write: bool,
     adapter: LaunchAdapter<'_>,
+    effective: Option<&Values>,
 ) -> Result<Command> {
+    let public = effective.is_some();
     let LaunchAdapter {
         warp,
         display,
@@ -402,18 +434,28 @@ fn build_for_adapter(
     if let Some(dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
     }
-    let saved_settings = if paths.data_dir.is_absolute() {
+    let saved_settings = if let Some(effective) = effective {
+        effective.clone()
+    } else if paths.data_dir.is_absolute() {
         settings::load(&paths.data_dir).unwrap_or_default()
     } else {
         Values::new()
     };
-    let choice = FrameGenChoice::resolve(|key| ctx.inherited(key), &saved_settings);
+    let choice = FrameGenChoice::resolve(|key| if public { None } else { ctx.inherited(key) }, &saved_settings);
     if kind == Kind::Play
         && let Some(rate) = choice.xess
     {
         child.env("LARP_XESS_FG", rate.to_string());
     }
-    let runtime = dlss_fg_runtime(launch, streamline_dir.is_some(), choice, nvidia_arch);
+    // The public planner only emits original selected options for real Play,
+    // never for shader preparation, inherited paths, or unsupported adapters.
+    let arch = if public && kind == Kind::Play && (launch.dlss_int8 != "off" || launch.use_mfg_unlocker) {
+        nvidia_arch()
+    } else { None };
+    let runtime = if public {
+        if kind == Kind::Play { dlss_fg_runtime(launch, streamline_dir.is_some(), choice, || arch.clone()) }
+        else { DlssFg::NoPlugin }
+    } else { dlss_fg_runtime(launch, streamline_dir.is_some(), choice, nvidia_arch) };
     let mfg = match resolve_mfg_unlocker(root, &paths.game_dir, launch, runtime) {
         Ok(path) => path,
         // A stale optional DLL path must not block offline preparation.
@@ -422,14 +464,20 @@ fn build_for_adapter(
     };
     if let Some(ref path) = mfg {
         child.env("LARP_MFG_UNLOCKER", path);
-        if write && kind == Kind::Play {
+        if public {
+            // Internal descriptor only: don't override the real F10 setting.
+            let multiplier=choice.multiplier.trim_end_matches('x');
+            child.env("REBIRTH_COMMUNITY_MFG_MULTIPLIER",multiplier);
+        } else if write && kind == Kind::Play {
             mark_mfg_menu_seen(root);
         }
-    } else if runtime == DlssFg::Int8 {
+    } else if runtime == DlssFg::Int8 && (!public || choice.starts_dlss()) {
+        // Public INT8 SR/RR does not implicitly arm an FG hook. Only the
+        // effective active DLSS request gets it; switching later needs restart.
         child.env("LARP_DLSS_INT8_FG", "1");
     }
     // Only Auto can delegate the display size and other options to uw-options.ini.
-    let ultrawide = launch.ultrawide && launch.resolution == DEFAULT;
+    let ultrawide = launch.ultrawide && launch.resolution == DEFAULT && (!public || kind == Kind::Play);
     let output = if launch.resolution != DEFAULT {
         Some(launch.resolution.as_str())
     } else if ultrawide {
@@ -445,7 +493,8 @@ fn build_for_adapter(
     }
     // The INT8 proxy and Unlocker both hook NGX. Never load them together,
     // including when the user selected INT8 upscaling with Ada 3x/4x.
-    if launch.dlss_int8 != "off" && mfg.is_none() {
+    if launch.dlss_int8 != "off" && mfg.is_none()
+        && (!public || kind == Kind::Play && matches!(arch.as_deref(),Some("turing"|"ampere"))) {
         let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
             .unwrap_or_else(|| root.join("dlss-int8"));
         child
@@ -470,10 +519,10 @@ fn build_for_adapter(
     // GPU crash diagnostics: the engine's device-removed data (DRED) switch,
     // set only when on. Not managed: a `LARP_D3D12_DRED` a user set by hand,
     // whatever its value, is a diagnostic override and reaches the game as is.
-    let user_details = ctx
-        .inherited(gpu_details::SWITCH)
-        .map(ToOwned::to_owned)
-        .or_else(|| std::env::var_os(gpu_details::SWITCH));
+    let user_details = if public { None } else {
+        ctx.inherited(gpu_details::SWITCH).map(ToOwned::to_owned)
+            .or_else(|| std::env::var_os(gpu_details::SWITCH))
+    };
     gpu_details::apply_full(&mut child, launch, user_details.as_deref());
     // Auto inherits both overrides, including a disabled HID reader. Native
     // wins over SDL in the runtime, so reset that preference when requesting
@@ -541,7 +590,7 @@ fn build_for_adapter(
     }
     if kind == Kind::Play && launch.steadier_sound {
         audio_defaults(&mut child, |key| {
-            ctx.inherited(key).is_some() || (cfg!(windows) && std::env::var_os(key).is_some())
+            !public && (ctx.inherited(key).is_some() || (cfg!(windows) && std::env::var_os(key).is_some()))
         });
     }
     if launch.weather_fix {

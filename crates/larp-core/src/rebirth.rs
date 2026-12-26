@@ -6,6 +6,8 @@ use std::{
 };
 pub const VERSION: &str = "0.0.1";
 pub const ID: &str = "app.otormund.vodkarebirth";
+#[path = "rebirth_state.rs"]
+mod alternate_state;
 
 fn rejected(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, why)
@@ -66,21 +68,9 @@ pub fn check(path: &Path) -> io::Result<()> {
 }
 
 pub fn state_path(base: &Path, kind: &str, explicit: Option<&Path>) -> io::Result<PathBuf> {
-    if !matches!(kind, "data" | "cache") {
-        return Err(rejected("Unknown Rebirth state directory"));
-    }
-    let expected = base.join(kind);
-    if explicit.is_some_and(|p| p != expected) {
-        return Err(rejected(
-            "Legacy or custom data/cache path refused. Use only the matching Rebirth directory.",
-        ));
-    }
-    check(&expected)?;
-    if expected.is_file() {
-        return Err(rejected("Rebirth state directory is a file"));
-    }
-    Ok(expected)
+    alternate_state::resolve(base, kind, explicit)
 }
+pub use alternate_state::{MARKER as STATE_MARKER, register as register_state_root, validate_pair as validate_state_pair, pin_pair as pin_state_pair, overlaps as state_paths_overlap};
 pub fn runner(base: &Path) -> io::Result<Option<PathBuf>> {
     let path = base.join("install").join("vodka.exe");
     check(&path)?;

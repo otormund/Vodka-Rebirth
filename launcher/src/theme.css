@@ -34,11 +34,25 @@
   --fg: #f5f2ee;
   --fg-muted: #a89f96;
   --fg-subtle: #736a62;
-  --accent: #f97316;
+  --accent: #ff5026;
   --accent-fg: #140900;
   --ok: #4ade80;
   --warn: #fbbf24;
   --danger: #f87171;
+}
+
+/* Non-persisted interaction tokens. Keep the existing gradient and hover
+ * derivation for every other theme and for explicitly customized accents. */
+:root {
+  --accent-gradient: linear-gradient(180deg, color-mix(in srgb, var(--accent), white 24%), var(--accent) 60%);
+  --accent-hover: color-mix(in srgb, var(--accent) 84%, #ffffff);
+  --accent-pressed: var(--accent);
+}
+
+:root:is(:not([data-theme]), [data-theme="ember"]):not([data-custom-accent]) {
+  --accent-gradient: linear-gradient(180deg, #ff6940 0%, #f94319 100%);
+  --accent-hover: #ff7048;
+  --accent-pressed: #d93612;
 }
 
 :root[data-theme="obsidian"] {

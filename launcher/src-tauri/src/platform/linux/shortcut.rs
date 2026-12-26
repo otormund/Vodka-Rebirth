@@ -43,7 +43,7 @@ fn desktop_entry(exe: &Path) -> Result<String> {
     }
     let dir = dir.replace('\\', r"\\").replace(' ', r"\s");
     Ok(format!(
-        "[Desktop Entry]\nType=Application\nName=VODKA\nExec=\"{quoted}\" {ARG}\nPath={dir}\nTerminal=false\nX-VODKA-QuickPlay=true\n"
+        "[Desktop Entry]\nType=Application\nName=Vodka Rebirth\nExec=\"{quoted}\" {ARG}\nPath={dir}\nTerminal=false\nX-VODKA-QuickPlay=true\n"
     ))
 }
 

@@ -5,16 +5,16 @@ import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 import { t } from '../src/i18n.ts'
 
-const names = ['esc', 'tx', 'renderSetup', 'renderHardware', 'renderSetupRow', 'renderRuntimeRow', 'renderRuntimes',
-  'renderRuntimeBadgeHtml', 'runtimeDot', 'runSetupAction', 'applySetupFix', 'reviewSetupChange', 'applyAllSetupFixes', 'compactGpuName', 'formatBytes', 'larpRootDir',
-  'isBulkSetupFix', 'confirmSaveImport', 'confirmUseFolder', 'confirmSaveRestore', 'slotCount', 'saveDate']
+const names = ['officialRuntimeOffer', 'esc', 'tx', 'renderSetup', 'renderHardware', 'renderSetupRow', 'renderRuntimeRow', 'renderRuntimes',
+  'renderRuntimeBadgeHtml', 'runtimeDot', 'refreshPcChecks', 'updateSetupBadge', 'runSetupAction', 'applySetupFix', 'reviewSetupChange', 'applyAllSetupFixes', 'compactGpuName', 'formatBytes', 'larpRootDir',
+  'isBulkSetupFix', 'confirmSaveImport', 'confirmSaveRestore', 'slotCount', 'saveDate']
 const functions = statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name.text))
 assert.equal(functions.length, names.length)
 const script = launcherScript(functions.map(n => n.getText().replace(/^export /, '')).join('\n'))
 
 function fixture() {
   const pkg = (id, status) => ({ id, title: id, detail: id, status, missing: [], mismatched: [] })
-  const packages = [pkg('core', 'Verified'), pkg('fx', 'Installed'), pkg('extra', 'Missing')]
+  const packages = [pkg('agility', 'Verified'), pkg('dlss', 'Installed'), pkg('streamline', 'Missing'), pkg('mfg', 'Missing')]
   const check = (status, id) => ({ status, id, title: id, detail: 'Details' })
   const s = {
     config: { paths: { larpExe: '/install/vodka.exe' } },
@@ -44,6 +44,51 @@ test('System puts failures first, keeps info visible and collapses only successf
   s.setupChecks = []
   assert.doesNotMatch(s.renderHardware(), /Example|threads|550\.12|undefined/)
   assert.match(s.renderHardware(), /Not reported/)
+})
+
+test('read-only Health recheck shows diagnostic facts without offering or invoking mutations', async () => {
+  const s = fixture()
+  const calls = []
+  const check = (status, id, title, detail) => ({
+    status, id, title, detail, fix: null, review: null, restore: false,
+    admin: false, reboot: false, pendingRestart: false, guide: null,
+  })
+  const checks = [
+    check('ok', 'memory', 'Memory', '16 GB RAM'),
+    check('info', 'driver', 'Driver', 'Not reported'),
+    check('warn', 'pagefile', 'Pagefile', 'Commit headroom is limited.'),
+    check('bad', 'gamefiles', 'Game files', 'Executable not selected.'),
+  ]
+  s.config.launch = { console: 'series-s' }
+  s.setupChecks = []
+  s.setupRevision = 0
+  s.tab = 'System'
+  s.settingValue = () => 'default'
+  s.renderPane = s.updateChrome = () => {}
+  s.el = () => null
+  s.setNotice = error => assert.fail(String(error))
+  s.invoke = async (command, args) => {
+    calls.push(command)
+    assert.equal(command, 'pc_checks')
+    assert.equal(args.config, s.config)
+    assert.equal(args.console, 'series-s')
+    assert.equal(args.texture, 'default')
+    return checks
+  }
+  s.refreshRuntimes = () => {}
+  await s.runSetupAction('setup-recheck')
+  assert.deepEqual(calls, ['pc_checks'])
+  assert.equal(s.setupLoading, false)
+  assert.equal(s.setupChecks, checks)
+  assert.equal(s.setupChecks.filter(s.isBulkSetupFix).length, 0)
+
+  const html = s.renderSetup()
+  assert.match(html, /data-status="bad"[^]*Game files[^]*Fix needed[^]*Executable not selected\./)
+  assert.match(html, /data-status="warn"[^]*Pagefile[^]*Commit headroom is limited\./)
+  assert.match(html, /data-status="info"[^]*Driver[^]*Not reported/)
+  assert.match(html, /<details id="passed-checks">[^]*1 check passed[^]*data-status="ok"[^]*Memory[^]*16 GB RAM/)
+  assert.match(html, /data-action="setup-recheck"/)
+  assert.doesNotMatch(html, /data-(?:action="setup-(?:fix|review|restore|apply-all)"|fix=)|Apply all recommended|Restore previous/)
 })
 
 test('reviewed PC Setup changes get their own Review and Restore buttons and never join bulk fixes', () => {
@@ -83,14 +128,14 @@ test('System shows the preferred adapter driver even without an NVIDIA setup che
 test('components group by plan and preserve each secondary action and inline progress', () => {
   const s = fixture()
   const html = s.renderRuntimes()
-  assert.match(html, /id="runtime-section"[^]*Recommended for your GPU[^]*package-core[^]*Optional[^]*package-fx[^]*Needs repair[^]*Repair[^]*package-extra[^]*Not installed[^]*Install/)
-  assert.doesNotMatch(html, /data-runtime="core"|data-runtime="all"|All recommended runtimes are verified/)
+  assert.match(html, /id="runtime-section"[^]*Recommended for your GPU[^]*package-agility[^]*Optional[^]*package-dlss[^]*Needs repair[^]*Repair[^]*package-streamline[^]*Not installed[^]*Install/)
+  assert.doesNotMatch(html, /data-runtime="agility"|data-runtime="all"|data-runtime="mfg"|data-runtime="import"|package-mfg|Experimental runtimes|All recommended runtimes are verified/)
   assert.equal(html.match(/data-action="refresh-runtimes"/g)?.length, 1)
   assert.match(html, /class="card-head"[^]*data-action="refresh-runtimes"[^]*Verify all runtimes[^]*Recommended for your GPU/)
-  for (const { id } of s.packages) {
+  for (const { id } of s.packages.filter(pkg => pkg.id !== 'mfg')) {
     const row = html.split('id="package-' + id + '"')[1].split('</article>')[0]
     assert.ok(row.includes('id="progress-' + id + '"'))
-    assert.match(row, /popover="auto"[^]*data-runtime="import"[^]*data-open-runtime-folder[^]*Open folder/)
+    assert.match(row, /popover="auto"[^]*data-open-runtime-folder[^]*Open folder/)
     assert.doesNotMatch(row, /refresh-runtimes|Verify again/)
   }
   s.runtimeBusy = true
@@ -112,26 +157,15 @@ test('Recheck all refreshes both inventories and never wipes a save result', asy
   assert.deepEqual(s.setupResults, { 'saves:one': 'imported' })
 })
 
-test('confirmation shows exact slot identities, age, escaping and the scope of restore', () => {
+test('copy confirmation shows escaped source and destination, never replacement or switch messaging', () => {
   const s = fixture()
-  const preview = { slots: 3, source: 'A & B', newest: 1712345000, currentNewest: 1712345500, older: true,
-    replacedSlots: [{ profile: '<user>', title: 'game', name: 'slot-2' }] }
-  const { body } = s.confirmSaveImport(preview)
-  assert.match(body, /A &amp; B[^]*3 slots[^]*older than yours[^]*&lt;user&gt; \/ game \/ slot-2/)
+  const preview={slots:3,source:'A & B',dataDir:'<destination>',newest:1712345000,older:false,replacedSlots:[]}
+  const {body}=s.confirmSaveImport(preview)
+  assert.match(body,/A &amp; B[^]*&lt;destination&gt;[^]*3 slots[^]*No current slots will be replaced/)
   assert.ok(body.includes(s.saveDate(preview.newest)))
-  assert.ok(body.includes(s.saveDate(preview.currentNewest)))
-  const fresh = s.confirmSaveImport({ ...preview, older: false, replacedSlots: [] })
-  assert.doesNotMatch(fresh.body, /older than yours/)
-  assert.match(fresh.body, /No current slots will be replaced/)
-  const restore = s.confirmSaveRestore({ slots: 1, created: 1, id: 'restore & undo' })
-  assert.match(restore.body, /1 slot[^]*restore &amp; undo[^]*replaces all current saves/)
-  const use = s.confirmUseFolder('C & D', { slots: 1, newest: 1712345500 }, { dataDir: '<other>', slots: 2, newest: 1712345000 })
-  assert.match(use.body, /In use now[^]*C &amp; D[^]*1 slot[^]*After switching[^]*&lt;other&gt;[^]*2 slots[^]*Nothing is copied or moved/)
-  assert.ok(use.body.includes(s.saveDate(1712345500)) && use.body.includes(s.saveDate(1712345000)))
-  assert.match(s.confirmUseFolder('C', undefined, { dataDir: 'D', slots: 2, newest: 1 }).body, /In use now[^]*After switching/)
-  for (const text of [body, fresh.body, restore.body]) {
-    assert.doesNotMatch(text, /<user>/)
-  }
+  assert.doesNotMatch(body,/older than yours|Slots that will be replaced|After switching/)
+  const restore=s.confirmSaveRestore({slots:1,created:1,id:'restore & undo'})
+  assert.match(restore.body,/1 slot[^]*restore &amp; undo[^]*replaces all current saves/)
 })
 
 test('PC Setup helper outcomes for a refused approval or a held lock are explained, never an unknown error', async () => {
@@ -189,7 +223,7 @@ test('the shader folder fix only clears the setting and says the old folder was 
   assert.deepEqual(calls, ['The shader folder setting was not changed. Disk full'])
 })
 
-test('PC fixes wait for automatic install cleanup only when taking the installation lock', async () => {
+test('legacy bulk OS changes are not routed; dormant reviewed preview tests preserve lock semantics', async () => {
   const s = fixture()
   const calls = []
   s.runtimeAuto = { async stop() { await Promise.resolve(); calls.push('stopped ' + s.setupBusy) }, settled() {} }
@@ -197,10 +231,9 @@ test('PC fixes wait for automatic install cleanup only when taking the installat
   s.refreshPcChecks = s.setNotice = s.updateChrome = s.el = () => {}
   s.setupChecks = ['gpupref', 'nvprofile', 'shaders', 'hags'].map(id => ({ id, fix: 'Fix' }))
   await s.runSetupAction('setup-apply-all')
-  assert.deepEqual(calls.splice(0), ['stopped gpupref', 'pc_fix gpupref', 'stopped nvprofile', 'pc_fix nvprofile',
-    'pc_fix hags'])
+  assert.deepEqual(calls.splice(0), [])
   await s.runSetupAction('setup-fix', { dataset: { fix: 'shaders' } })
-  assert.deepEqual(calls.splice(0), ['stopped shaders', 'pc_fix shaders'])
+  assert.deepEqual(calls.splice(0), [])
   s.setupOutcomeText = () => ({ text: 'Done', error: false })
   s.confirmSetupPreview = () => false
   await s.reviewSetupChange('dxr', false)
@@ -212,4 +245,35 @@ test('PC fixes wait for automatic install cleanup only when taking the installat
   }
   await s.reviewSetupChange('pagefile', false)
   assert.deepEqual(calls, ['pc_setup_preview pagefile', 'pc_setup_apply pagefile'])
+})
+test('advisories only act on explicit driver and authenticated local shader selections; reject legacy OS actions', async () => {
+  const s = fixture()
+  const calls = []
+  s.config.paths.shaderReplace = '/old/shaders'
+  s.config.activeProfile = 'Profile 1'
+  s.updateRevision = 0
+  s.setupRevision = 0
+  s.setupChecks = [{id:'driver', title:'Driver', detail:'Version 550.12.', status:'warn', fix:'Get the latest driver'}, {id:'shader-folder', title:'Shaders', detail:'Switch to the bundled shaders.', status:'bad', fix:'Use bundled shaders'}, {id:'preset', title:'VRAM', detail:'Recommended for 8 GB.', status:'warn', fix:'Apply recommended'}]
+  for (const id of ['driver','shader-folder','preset']) assert.ok(s.renderSetup().includes('data-fix="' + id + '"'))
+  assert.equal(s.setupChecks.filter(s.isBulkSetupFix).length, 0)
+  s.updateChrome = s.refreshPcChecks = s.setNotice = () => {}
+  s.invoke = async (cmd, args) => { calls.push([cmd, args]) }
+  s.changePath = async (key, value, allowed) => { assert.ok(allowed()); calls.push([key,value]); return true }
+  await s.runSetupAction('setup-fix', {dataset:{fix:'driver'}})
+  assert.equal(calls.length,1)
+  assert.equal(calls[0][0],'open_link')
+  assert.equal(calls[0][1].name,'nvidia-driver')
+  for (const id of ['hags','gpupref','pagefile','nvprofile','dxr','shaders','gpu']) {
+    assert.equal(await s.applySetupFix(id),false,id)
+  }
+  assert.equal(calls.length,1,'no legacy pc_fix or external link')
+  const before = calls.length
+  s.invoke = async (cmd, args) => { calls.push([cmd,args]); s.config.paths.shaderReplace = '/new/profile/shaders' }
+  assert.equal(await s.applySetupFix('shader-folder'),false)
+  assert.equal(calls.length,before+1,'verification must not clear another selection')
+  assert.equal(s.config.paths.shaderReplace,'/new/profile/shaders')
+  s.invoke = async (cmd,args) => { calls.push([cmd,args]) }
+  s.process = {active:true, kind:'shaders'}
+  assert.equal(await s.applySetupFix('shader-folder'),false)
+  assert.equal(calls.length,before+1,'no action while preparing shaders')
 })

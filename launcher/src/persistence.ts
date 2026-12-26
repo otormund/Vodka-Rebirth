@@ -3,8 +3,7 @@ import { flashSaved, setNotice, updateSyncPill } from './feedback'
 import { t } from './i18n'
 import { bindingKeyId, shortcutConflict } from './pages/settings/bindings'
 import { settingCopy } from './pages/settings/copy'
-import { el, formatChoiceLabel, frameGenerationOptions, isLaunchModified, settingValue } from './render'
-import { vendor } from './runtimePlan'
+import { el, formatChoiceLabel, frameGenerationOptions, frameGeneratorOptions, getFieldDimState, isLaunchModified, settingValue } from './render'
 import { state } from './state'
 import type { LaunchOptions, LinuxOptions, Values } from './types'
 import { views } from './views'
@@ -65,6 +64,9 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
       snapshot.profiles = structuredClone(state.config.profiles)
       snapshot.launch = structuredClone(state.config.launch)
     }
+    // Switching the data root resets its bindings override in the native transaction.
+    // An older queued snapshot must not restore the previous root's bindings path.
+    if (snapshot.paths.dataDir !== state.config.paths.dataDir) snapshot.paths.bindings = state.config.paths.bindings
     snapshot.paths.dataDir = state.config.paths.dataDir
     snapshot.paths.cacheDir = state.config.paths.cacheDir
     snapshot.paths.larpExe = state.config.paths.larpExe
@@ -163,6 +165,26 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
 
 function saveTitleSetting(key: string, nextValue: string, label?: string, debounceMs = 0): void {
   if (state.config?.linux && Object.hasOwn(state.config.linux.pins, key)) return
+  if ((nextValue === 'on' && ['frame_warp', 'neural_rendering'].includes(key)) ||
+      (nextValue !== 'default' && (key === 'frame_warp_reach' || key.startsWith('neural_rendering_')))) {
+    const dim = getFieldDimState(key)
+    if (dim.disabled) {
+      setNotice(dim.offHint ?? t('Activation status unavailable'), true)
+      views.drawSettingsTabContent()
+      return
+    }
+  }
+  if (key === 'frame_generation' || key === 'frame_generator') {
+    const options = key === 'frame_generation' ? frameGenerationOptions() : frameGeneratorOptions()
+    const available = options.some(o => (o.value === nextValue || o.matches?.includes(nextValue)) && !o.disabled)
+    const resetInactiveGenerator = key === 'frame_generator' && nextValue === 'default' &&
+      ['default', 'off'].includes(settingValue('frame_generation'))
+    if (!available && !resetInactiveGenerator) {
+      setNotice(t('Frame generation option unavailable for this hardware or verified runtime.'), true)
+      views.drawSettingsTabContent()
+      return
+    }
+  }
   if (nextValue !== 'default' && ['panel_key', 'menu_key', 'first_person_key'].includes(key)) {
     if (nextValue !== 'off' && (shortcutConflict(state.values, nextValue, key) ||
       (nextValue !== 'f10' && Object.values(state.bindingsState?.keys ?? {}).flat().some(k => bindingKeyId(k) === bindingKeyId(nextValue))))) {
@@ -176,14 +198,6 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   else state.values[key] = nextValue
   state.pendingSettingWrites[key] = nextValue
 
-  // An unidentified GPU may still support DLSS. Preserve its multiplier on Auto.
-  if (key === 'frame_generator' && !state.config?.linux?.pins.frame_generation && (nextValue !== 'default' || vendor(state.hardware) !== 'unknown')) {
-    const fg = settingValue('frame_generation')
-    if (frameGenerationOptions().some(opt => opt.value === fg && opt.disabled)) {
-      state.values.frame_generation = '2x'
-      state.pendingSettingWrites.frame_generation = '2x'
-    }
-  }
 
   const readable = label ?? settingCopy[key]?.label ?? state.definitions.get(key)?.label ?? key
   // A default write can mean Off, Borderless or Full depending on the control.
@@ -229,6 +243,7 @@ async function refreshSettings(report = false): Promise<void> {
     if (changed) {
       state.runtimeAuto?.changed()
       if (state.tab === 'Play') views.updateQuickGraphics()
+      else if (state.tab === 'System' && state.subTab === 'Runtimes') views.renderPane()
       else if (state.tab === 'Settings' && (state.search || state.changedOnly || state.settingsTab !== 'launcher')) views.refreshSettingsViewPreservingFocus()
     }
     if (report) setNotice(t('Reloaded settings.ini from disk.'))

@@ -982,7 +982,7 @@ mod tests {
         assert_eq!(shared["launch"]["ultimateEdition"], false);
         assert_eq!(shared["launch"]["viceCityPack"], false);
         assert_eq!(shared["launch"]["gameLanguage"], "auto");
-        assert_eq!(shared["launch"]["disableNativeMods"], false);
+        assert_eq!(shared["launch"]["disableNativeMods"], true);
         assert_eq!(shared["launch"]["autoMinimize"], true);
         assert_eq!(shared["launch"].get("steadierSound"), None);
         shared["launch"]["steadierSound"] = "ignored local value".into();

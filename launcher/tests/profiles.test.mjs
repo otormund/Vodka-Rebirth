@@ -214,7 +214,7 @@ test('mod switches queue behind saves, require delete confirmation and preserve 
     assert.equal(command, 'edit_mod_profile')
     assert.equal(active, app.mods.profiles.active)
     assert.equal(app.editingProfile, true)
-    assert.ok(!Object.hasOwn(config, 'modProfiles'))
+    assert.equal(config, undefined) // local profile commands cannot supply a configuration or folder
     app.calls.push(action.kind)
     if (action.kind === 'select' && action.name === 'Default') throw Error('rollback')
     return { launch: { disableNativeMods: action.kind !== 'delete' }, activeProfile: 'stale' }
@@ -233,6 +233,6 @@ test('mod switches queue behind saves, require delete confirmation and preserve 
   app.confirmAction = async () => true
   await app.manageProfile('mods-delete')
   assert.equal(app.calls.at(-1), 'delete')
-  assert.equal(app.config.launch.disableNativeMods, false)
+  assert.equal(app.config.launch.disableNativeMods, true) // profile selection cannot authorize executable loading
   assert.equal(app.editingProfile, false)
 })

@@ -1,12 +1,11 @@
 import { invoke } from '@tauri-apps/api/core'
 import {
-  benchmarkHistory, deleteBenchmarkRun, openBenchmarkRun, saveBenchmarkReport, startBenchmark, stopBenchmark,
+  benchmarkHistory, deleteBenchmarkRun, importBenchmarkPackage, openBenchmarkRun, saveBenchmarkReport, stopBenchmark,
   type BenchmarkOverview, type BenchmarkRun, type BenchmarkVariant,
 } from '../api/benchmark'
 import { backendText } from '../backend-text'
 import { confirmAction } from '../confirm'
 import { icons } from '../controls'
-import { flushPendingWrites } from '../flush'
 import { getLanguage, t } from '../i18n'
 import { el, formatChoiceLabel, isBusyProcess, resolutionOptions, tx } from '../render'
 import { shadersReady } from '../preparation'
@@ -67,7 +66,9 @@ const page = {
   open: undefined as number | undefined, // -1 is the current settings
   historyCacheDir: '',
   history: { active: false, cacheReady: false, virageInstalled: false, downloading: false, virageVersion: null, runs: [] } as BenchmarkOverview,
-  pending: false,
+  importing: false,
+  overviewKnown: false,
+  historyRequest: 0,
   stopping: false,
   error: '',
   selected: [] as string[],
@@ -92,41 +93,35 @@ function redraw(): void {
 }
 
 async function refresh(): Promise<void> {
+  const { cacheDir } = state.config.paths
+  const request = ++page.historyRequest
+  if (page.historyCacheDir !== cacheDir) {
+    page.historyCacheDir = cacheDir
+    page.overviewKnown = false
+    page.history.cacheReady = false
+  }
   try {
-    const { cacheDir } = state.config.paths
-    if (page.historyCacheDir !== cacheDir) {
-      page.historyCacheDir = cacheDir
-      page.history.cacheReady = false
-    }
     const history = await benchmarkHistory(cacheDir)
-    if (cacheDir !== state.config.paths.cacheDir) return
+    if (request !== page.historyRequest || cacheDir !== state.config.paths.cacheDir) return
     page.history = history
-    if (!active()) page.stopping = false
+    page.overviewKnown = typeof history.virageInstalled === 'boolean'
+    if (!page.history.active) page.stopping = false
   } catch (reason) {
+    if (request !== page.historyRequest || cacheDir !== state.config.paths.cacheDir) return
+    page.overviewKnown = false
     page.error = String(reason)
   }
   redraw()
 }
 
 function active(): boolean {
-  return page.pending || page.history.active
+  return page.importing || page.history.active
 }
 
-// VIrage must measure the game, not the shader and pipeline compilation that
-// an unprepared cache triggers during the flight.
-const SHADERS_FIRST = 'Prepare shaders before benchmarking: otherwise VIrage measures shader compilation, not the game.'
-
-function blocked(): string {
-  if (!state.config.paths.gameDir || !state.config.paths.larpExe || !state.config.paths.dataDir) {
-    return t('Choose the game, VODKA and data folders in Settings first.')
-  }
-  if (state.process?.active && state.process.kind === 'shaders') return t('Wait for shader preparation to finish.')
-  if (isBusyProcess()) return t('Close the game before starting VIrage.')
-  const cached = page.history.cacheReady && page.historyCacheDir === state.config.paths.cacheDir
-  if (!shadersReady() && !cached) return t(SHADERS_FIRST)
-  return ''
+function importUnavailable(): boolean {
+  return active() || !state.config.paths.larpExe || isBusyProcess() || !!state.updateInstalling ||
+    !!state.runtimeBusy || !!state.setupBusy || !!state.editingProfile || !!state.modsBusy
 }
-
 function number(value: number): string {
   return value.toLocaleString(getLanguage(), { maximumFractionDigits: 2 })
 }
@@ -347,7 +342,7 @@ function renderDetail(run: BenchmarkRun): string {
       </table>`
     : ''
   return `<tr class="bench-detail" id="bench-run-${esc(run.id)}"><td colspan="7"><div class="bench-detail-body">
-    <p>${esc(run.adapter ?? t('Unknown graphics card'))} · VODKA ${esc(run.vodka)} · VIrage ${esc(run.virage)}</p>
+    <p>${esc(run.adapter ?? t('Unknown graphics card'))} · Vodka Rebirth ${esc(run.vodka)} · VIrage ${esc(run.virage)}</p>
     ${run.duration !== null ? `<p>${tx('Duration: {0} s', run.duration)}</p>` : ''}
     ${run.message ? `<p class="bench-error">${esc(backendText(run.message))}</p>` : ''}
     <dl class="bench-facts">${SAVED.map(([key, label]) => `<dt>${tx(label)}</dt><dd>${run.settings[key] ? esc(displayValue(key, run.settings[key])) : '—'}</dd>`).join('')}</dl>
@@ -406,27 +401,26 @@ function renderHistory(): string {
 }
 
 /** Why the benchmark cannot start, beside the options, with the fix when there is one. */
-function renderStatus(reason: string, busy: boolean): string {
-  const blockedNote = reason && !busy
-  if (!blockedNote && !page.error) return ''
-  const shaders = blockedNote && reason === t(SHADERS_FIRST)
-  return `<section class="side-card bench-status"${shaders ? ' data-kind="shaders"' : ''}>
-    ${shaders ? `<h2>${icons.shaders}${tx('Prepare shaders')}</h2>` : ''}
-    ${blockedNote ? `<p role="status">${esc(reason)}</p>` : ''}
+function renderStatus(): string {
+  const status = page.importing ? 'Checking local VIrage package.' : page.overviewKnown && page.history.virageInstalled === true
+    ? 'VIrage package verified.' : page.overviewKnown ? 'No verified VIrage package.' : 'VIrage package status not checked.'
+  return `<section class="side-card bench-status">
+    <h2>${tx('VIrage package')}</h2>
+    <p role="status">${tx(status)}</p>
+    <p class="setting-desc">${tx('Choose the reviewed VIrage Windows x64 ZIP. Nothing is downloaded or executed.')}</p>
+    <p>${tx('Benchmark execution is not available yet. The isolated benchmark controller is pending.')}</p>
     ${page.error ? `<p class="bench-error" role="alert">${esc(backendText(page.error))}</p>` : ''}
-    ${shaders ? `<button type="button" class="btn primary" data-process="shaders">${icons.shaders}${tx('Prepare shaders')}</button>` : ''}
   </section>`
 }
 
 function renderBenchmark(): string {
   const busy = active()
-  const reason = busy ? '' : blocked()
-  const downloading = page.history.downloading || (page.pending && !page.history.virageInstalled)
-  const head = busy
-    ? `<span class="setting-desc" role="status">${tx(page.stopping ? 'Stopping…' : downloading ? 'Downloading VIrage…' : 'Running…')}</span>
+  const head = page.history.active
+    ? `<span class="setting-desc" role="status">${tx(page.stopping ? 'Stopping.' : 'Running.')}</span>
        <button type="button" class="btn" data-bench-stop${page.stopping ? ' disabled' : ''}>${icons.stop}${tx('Stop')}</button>`
-    : `<button type="button" class="btn primary" data-bench-start${reason ? ' disabled' : ''}>${icons.play}${tx('Start benchmark')}</button>`
-  const status = renderStatus(reason, busy)
+    : `<button type="button" class="btn" data-bench-import${importUnavailable() ? ' disabled' : ''}>${tx('Import local ZIP')}</button>
+       <button type="button" class="btn primary" data-bench-start disabled>${icons.play}${tx('Start benchmark')}</button>`
+  const status = renderStatus()
   const options = renderOptions(busy) + renderVariants(busy)
   const version = page.history.virageVersion
   const brand = version ? `VIrage ${esc(version)}` : 'VIrage'
@@ -436,37 +430,28 @@ function renderBenchmark(): string {
       <div><h1 id="bench-title">${tx('Benchmark')}</h1><button type="button" class="bench-link" data-bench-link>${brand} · The VIrage Team · GPLv3+</button></div>
       <div class="bench-actions">${head}</div>
     </div>
-    ${version && !busy && !page.history.virageInstalled ? `<p class="setting-desc">${tx('First run downloads VIrage (~6.4 MB) from GTA Hub.')}</p>` : ''}
-    ${status ? `<div class="page-cols"><div class="page-main bench-main">${options}</div><div class="bench-aside">${status}</div></div>` : `<div class="bench-main">${options}</div>`}
+    <div class="page-cols"><div class="page-main bench-main">${options}</div><div class="bench-aside">${status}</div></div>
     ${renderLatest()}
     ${renderHistory()}
   </div>`
 }
 
-async function start(): Promise<void> {
-  if (active() || blocked()) return
-  page.pending = true
-  page.stopping = false
+async function importLocal(): Promise<void> {
+  if (importUnavailable()) return
+  page.importing = true
   page.error = ''
   redraw()
   try {
-    await flushPendingWrites()
-    if (page.stopping) return
-    await startBenchmark(state.config, {
-      track: page.track,
-      repeats: page.repeats,
-      warmup: page.warmup,
-      uncapped: page.uncapped,
-      variants: page.variants,
-    })
+    // Only the native picker can supply the ZIP. A cancelled picker cannot
+    // establish verification, nor is a successful import enough to run.
+    await importBenchmarkPackage()
   } catch (reason) {
     page.error = String(reason)
   } finally {
-    page.pending = false
+    page.importing = false
     await refresh()
   }
 }
-
 async function generate(): Promise<void> {
   const runs = reportRuns()
   if (!runs || page.exporting) return
@@ -570,7 +555,7 @@ function onClick(event: Event): void {
   const target = (event.target as HTMLElement).closest<HTMLButtonElement>('button')
   if (!target || target.disabled) return
   const data = target.dataset
-  if ('benchStart' in data) void start()
+  if ('benchImport' in data) void importLocal()
   else if ('benchStop' in data) {
     page.stopping = true
     redraw()

@@ -61,7 +61,7 @@ struct Recovery {
 pub(crate) struct Summary {
     pub(super) active: String,
     saved: Vec<String>,
-    pending: bool,
+    pub(super) pending: bool,
 }
 
 pub(crate) fn summary(base: &Path) -> Result<Summary> {
@@ -103,10 +103,14 @@ fn store(base: &Path, profiles: &Profiles) -> Result<()> {
 // and never authorize a file operation.
 // None means a fresh profile with every switch off.
 fn plan(config: &Config, target: Option<&Selection>) -> Result<(Selection, Moves)> {
-    let list = list(config);
+    plan_mode(config, target, None)
+}
+
+fn plan_mode(config: &Config, target: Option<&Selection>, local_base: Option<&Path>) -> Result<(Selection, Moves)> {
+    let list = if let Some(base) = local_base { local::list(base) } else { list(config) };
     ensure!(list.warnings.is_empty(), "{}", list.warnings.join("\n"));
     let mut current = Selection {
-        native_off: config.launch.disable_native_mods,
+        native_off: local_base.is_some() || config.launch.disable_native_mods,
         folders: BTreeMap::new(),
         vise: BTreeMap::new(),
     };
@@ -154,7 +158,8 @@ fn plan(config: &Config, target: Option<&Selection>) -> Result<(Selection, Moves
         Ok(())
     };
     for dir in list.folders {
-        folder(&dir.path, &scan(&dir.path, None)?, true)?;
+        let entries = if local_base.is_some() { local::scan_local(&dir.path)? } else { scan(&dir.path, None)? };
+        folder(&dir.path, &entries, true)?;
     }
     if let Some(vise) = list.vise {
         folder(&vise.plugins_dir, &vise.plugins, false)?;
@@ -209,12 +214,42 @@ pub(super) fn edit(base: &Path, config: Config, action: Action) -> Result<Config
 
 pub(crate) fn edit_checked(
     base: &Path,
-    mut config: Config,
+    config: Config,
     action: Action,
     active: &str,
 ) -> Result<Config> {
+    edit_mode(base, config, action, active, false)
+}
+
+pub(crate) fn edit_local_checked(base: &Path, config: Config, action: Action, active: &str) -> Result<Config> {
+    edit_mode(base, config, action, active, true)
+}
+
+fn edit_mode(base: &Path, mut config: Config, action: Action, active: &str, local_only: bool) -> Result<Config> {
     let mut previous = load(base)?;
+    let local_base = local_only.then_some(base);
+    let _local_guard = if local_only { local::pin_dir(base)? } else { None };
+    if local_only {
+        let dir = local::dir(base)?;
+        let check = |selection: &Selection| -> Result<()> {
+            ensure!(selection.vise.is_empty() && selection.folders.keys().all(|path| path == &dir),
+                "Legacy or external mod profile paths are not managed by Rebirth");
+            Ok(())
+        };
+        for selection in previous.saved.values().chain(previous.detached.iter()) { check(selection)?; }
+        if let Some(recovery) = &previous.pending {
+            check(&recovery.outgoing)?;
+            ensure!(recovery.destinations.iter().all(|path| path.parent() == Some(dir.as_path())),
+                "External mod profile recovery is disabled");
+        }
+        config.launch.disable_native_mods = true;
+    }
     ensure!(previous.active == active, "profile-missing");
+    let plan = |config: &Config, target: Option<&Selection>| -> Result<(Selection, Moves)> {
+        let planned = plan_mode(config, target, local_base)?;
+        ensure!(!local_only || _local_guard.is_some() || planned.1.is_empty(), "The mods folder appeared during profile planning. Refresh and try again.");
+        Ok(planned)
+    };
     let before = config.launch.disable_native_mods;
     if let Some(recovery) = previous.pending.take() {
         ensure!(matches!(action, Action::Restore), "profile-recovery");
@@ -238,7 +273,7 @@ pub(crate) fn edit_checked(
             );
         }
         changes.retain(|(from, _)| recovery.destinations.contains(from));
-        config.launch.disable_native_mods = recovery.outgoing.native_off;
+        config.launch.disable_native_mods = local_only || recovery.outgoing.native_off;
         // Leave the journal in place on any failure, including another interruption.
         apply(&changes, || {
             config.save(base)?;
@@ -288,7 +323,7 @@ pub(crate) fn edit_checked(
             let target = profiles.saved.remove(&name).context("profile-missing")?;
             (outgoing, moves) = plan(&config, Some(&target))?;
             profiles.active = name;
-            config.launch.disable_native_mods = target.native_off;
+            config.launch.disable_native_mods = local_only || target.native_off;
             incoming = Some(target);
         }
     }
@@ -369,6 +404,7 @@ fn interrupted_switch_requires_explicit_recovery_after_first_or_last_move() -> R
         let temp = tempfile::tempdir()?;
         let base = temp.path();
         let mut config = Config::initial(base);
+        config.launch.disable_native_mods = false; // historical fixture, not the Rebirth default
         let install = base.join("install");
         let dir = install.join("mods");
         fs::create_dir_all(&dir)?;
@@ -418,6 +454,35 @@ fn interrupted_switch_requires_explicit_recovery_after_first_or_last_move() -> R
         }
         assert_eq!(fs::read(dir.join("new.dll"))?, b"later");
     }
+    Ok(())
+}
+
+#[test]
+fn local_only_profiles_never_restore_legacy_execution_or_vise_selection() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path();
+    let dir = base.join("install/mods");
+    fs::create_dir_all(&dir)?;
+    let mut config = Config::initial(base);
+    config.paths.larp_exe = base.join("install/vodka.exe");
+    fs::write(&config.paths.larp_exe, b"fixture")?;
+    let one = dir.join("one.asi");
+    let proxy = base.join("install/xinput1_4.dll");
+    fs::write(&one, b"local")?;
+    fs::write(&proxy, b"legacy proxy left alone")?;
+    config.launch.disable_native_mods = false;
+    let config = edit_local_checked(base, config, Action::Create("Work".into()), "Default")?;
+    assert!(config.launch.disable_native_mods && one.with_extension("asi.disabled").is_file());
+    let config = edit_local_checked(base, config, Action::Select("Default".into()), "Work")?;
+    assert!(config.launch.disable_native_mods && one.is_file());
+    assert_eq!(fs::read(proxy)?, b"legacy proxy left alone");
+    let mut saved = load(base)?;
+    saved.saved.get_mut("Work").unwrap().vise.insert(base.join("old"), true);
+    store(base, &saved)?;
+    let before = fs::read(base.join(FILE))?;
+    assert!(edit_local_checked(base, config, Action::Select("Work".into()), "Default").is_err());
+    assert_eq!(fs::read(base.join(FILE))?, before);
+    assert!(one.is_file());
     Ok(())
 }
 

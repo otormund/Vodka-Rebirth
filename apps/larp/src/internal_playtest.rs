@@ -49,5 +49,6 @@ pub(crate) fn start() -> Result<()> {
         None,
         None,
         &[],
+        None,
     )
 }

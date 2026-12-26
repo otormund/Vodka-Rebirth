@@ -445,6 +445,10 @@ pub(crate) fn refused() -> Option<Cause> {
 
 /// Explicit interposer requests must still take effect before swap-chain creation.
 pub(crate) fn preload_requested() -> bool {
+    if crate::rebirth_experimental::is_public() {
+        return std::env::var("LARP_SL_PRELOAD").as_deref().map(str::trim) == Ok("1")
+            || public_community::needs_streamline();
+    }
     std::env::var("LARP_SL_PRELOAD").as_deref().map(str::trim) == Ok("1")
         || std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|p| !p.is_empty())
         || (dlss_int8_wanted() && dlss_int8_fg())
@@ -480,10 +484,426 @@ pub(crate) fn init(device: &ID3D12Device) {
     }
 }
 
+/// The public app independently validates the paired release, explicit
+/// launch options and exact catalog files before creating this request.
+/// Keep native library and directory pins until process exit. No user path,
+/// inherited environment value or loaded-library observation grants consent.
+mod public_community {
+    use super::*;
+    use anyhow::{Context, Result, ensure};
+    use std::{ffi::OsStr, fs::{self, File}, io::{Read, Seek, SeekFrom, Write},
+        os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
+        path::{Path, PathBuf}};
+    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
+    use windows_sys::Win32::{
+        Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+        System::LibraryLoader::{GetModuleFileNameW, LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
+            LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+    };
+
+    pub enum CommunityRequest {
+        Int8 { dir: PathBuf, mode: String, fg: bool, pins: Vec<File> },
+        Mfg { path: PathBuf, multiplier: u32, pins: Vec<File> },
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Route { Int8 { fg: bool }, Mfg { multiplier: u32 } }
+    impl CommunityRequest {
+        fn route(&self) -> Route {
+            match self {
+                Self::Int8 { fg, .. } => Route::Int8 { fg: *fg },
+                Self::Mfg { multiplier, .. } => Route::Mfg { multiplier: *multiplier },
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct AdapterId(i32, u32);
+    enum Load { Fresh, Failed, Loaded { adapter: AdapterId, _mutable_pins: Vec<File> } }
+    impl Load {
+        // Once a process-wide hook is attempted, do not retry or choose
+        // another adapter, including on an error in native initialization.
+        fn begin(&mut self, adapter: AdapterId, compatible: bool) -> Result<bool> {
+            ensure!(compatible, "Community runtime is incompatible with the actual adapter or frame generation choice");
+            match self {
+                Self::Fresh => { *self = Self::Failed; Ok(true) }
+                Self::Failed => anyhow::bail!("Community runtime initialization failed; restart without it"),
+                Self::Loaded { adapter: held, .. } => {
+                    ensure!(*held == adapter, "Community runtime already bound to a different adapter");
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    struct Permit { request: CommunityRequest, load: Mutex<Load> }
+    static PUBLIC_COMMUNITY: OnceLock<Permit> = OnceLock::new();
+
+    fn exact_int8_mode(mode: &str) -> bool {
+        matches!(mode, "auto-precision" | "auto-performance" | "m-int8" | "m-perf" | "l-int8" | "l-perf")
+    }
+
+    /// Public engine only, once, after its signed-lane policy and canonical
+    /// package pins. These environment settings retain their original cache
+    /// identity but cannot authorize path discovery or loading.
+    pub fn authorize_public_community(request: CommunityRequest) -> Result<()> {
+        ensure!(crate::rebirth_experimental::is_public(), "Community runtime requires public launch authorization");
+        let exe = std::env::current_exe()?;
+        let install = exe.parent().context("Missing Rebirth installation")?;
+        ensure!(install.file_name().is_some_and(|n| n == "install"),
+            "Community runtime requires the installed Rebirth core");
+        match &request {
+            CommunityRequest::Int8 { dir, mode, fg, pins } => {
+                ensure!(dir == &install.join("dlss-int8") && pins.len() >= 9 && exact_int8_mode(mode),
+                    "Invalid pinned INT8 package or mode");
+                ensure!(std::env::var_os("LARP_DLSS_INT8").as_deref() == Some(OsStr::new(mode))
+                    && std::env::var_os("LARP_MFG_UNLOCKER").is_none(),
+                    "Unexpected community launch mode");
+                ensure!(std::env::var_os("LARP_DLSS_INT8_DIR").as_deref().is_none_or(|p| Path::new(p) == dir),
+                    "External INT8 path is not permitted");
+                let env_fg = std::env::var_os("LARP_DLSS_INT8_FG");
+                ensure!(if *fg { env_fg.as_deref() == Some(OsStr::new("1")) }
+                    else { env_fg.as_deref().is_none_or(|v| v == "0") },
+                    "Unexpected INT8 frame generation mode");
+            }
+            CommunityRequest::Mfg { path, multiplier, pins } => {
+                ensure!(path == &install.join("mfg/MFGUnlocker.dll") && !pins.is_empty()
+                    && (2..=4).contains(multiplier), "Invalid pinned MFG package or multiplier");
+                ensure!(std::env::var_os("LARP_MFG_UNLOCKER").as_deref() == Some(path.as_os_str())
+                    && ["LARP_DLSS_INT8", "LARP_DLSS_INT8_DIR", "LARP_DLSS_INT8_FG"]
+                        .iter().all(|name| std::env::var_os(name).is_none()),
+                    "Unexpected or conflicting MFG launch mode");
+            }
+        }
+        PUBLIC_COMMUNITY.set(Permit { request, load: Mutex::new(Load::Fresh) })
+            .map_err(|_| anyhow::anyhow!("Public community runtime already authorized"))
+    }
+
+    pub(crate) fn public_community_selected() -> bool { PUBLIC_COMMUNITY.get().is_some() }
+    pub(super) fn needs_streamline() -> bool {
+        PUBLIC_COMMUNITY.get().is_some_and(|p| matches!(p.request.route(),
+            Route::Mfg { .. } | Route::Int8 { fg: true }))
+    }
+
+    // Actual DXGI GeForce RTX description, not the title's emulated
+    // adapter or a broad vendor-only heuristic (for instance GTX16).
+    fn series(vendor: u32, name: &str) -> Option<u8> {
+        if vendor != crate::vendor::NVIDIA { return None; }
+        let upper = name.trim_end_matches('\0').to_ascii_uppercase();
+        let words: Vec<_> = upper.split_ascii_whitespace().collect();
+        let words = words.strip_prefix(&["NVIDIA"]).unwrap_or(&words);
+        let ["GEFORCE", "RTX", model, tail @ ..] = words else { return None; };
+        let digits = model.strip_suffix("TI").unwrap_or(model);
+        let tail = match tail {
+            [base @ .., "LAPTOP" | "MOBILE", "GPU"] | [base @ .., "LAPTOP" | "MOBILE"] => base,
+            _ => tail,
+        };
+        if !matches!(tail, [] | ["TI" | "SUPER"] | ["TI", "SUPER"]) { return None; }
+        match digits.as_bytes() {
+            [s @ b'2'..=b'4', b'0', b'1'..=b'9', b'0'..=b'9'] => Some(*s),
+            _ => None,
+        }
+    }
+    fn compatible(route: Route, series: Option<u8>, driver: Option<u32>,
+        dlss_requested: bool, multiplier: u32, xess: bool) -> bool {
+        if driver.is_none_or(|v| v == 0) { return false; }
+        match route {
+            // Original INT8 SR/RR may coexist with non-DLSS frame generation
+            // when its own FG hook is disabled. Its FG hook excludes XeSS.
+            Route::Int8 { fg } => matches!(series, Some(b'2' | b'3')) && (!fg || !xess),
+            Route::Mfg { multiplier: selected } => dlss_requested && !xess
+                && multiplier == selected && (2..=4).contains(&selected)
+                && (matches!(series, Some(b'2' | b'3')) || series == Some(b'4') && selected > 2),
+        }
+    }
+    pub(crate) fn public_community_adapter_eligible(desc: &DXGI_ADAPTER_DESC1) -> bool {
+        PUBLIC_COMMUNITY.get().is_some_and(|permit| {
+            let series = series(desc.VendorId, &String::from_utf16_lossy(&desc.Description));
+            if crate::host::on_wine() || series.is_none() { return false; }
+            compatible(permit.request.route(), series,
+                crate::dlss::driver_version(), crate::dlssfg::dlss_asked_at_start(),
+                crate::dlssfg::asked() + 1, crate::xefg::on())
+        })
+    }
+
+    #[derive(PartialEq, Eq)]
+    struct FileId(u32, u32, u32);
+    fn info(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION> {
+        // SAFETY: live file handle and correctly sized output.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        ensure!(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0,
+            "Cannot inspect community runtime file");
+        Ok(info)
+    }
+    fn check_public_config_file(file: &File) -> Result<FileId> {
+        let info = info(file)?;
+        ensure!(info.nNumberOfLinks == 1 && info.dwFileAttributes & 0x410 == 0,
+            "Community runtime files must be plain, non-linked files");
+        Ok(FileId(info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    }
+    fn pinned_file(path: &Path, pins: &[File]) -> Result<FileId> {
+        // Check the exact path against the already authenticated held handle,
+        // without trusting a reopened path or running it as a signature check.
+        let file = File::options().read(true).share_mode(1).custom_flags(0x00200000).open(path)?;
+        let id = check_public_config_file(&file)?;
+        ensure!(pins.iter().any(|held| check_public_config_file(held).is_ok_and(|x| x == id)),
+            "Community library is not the verified pinned member");
+        Ok(id)
+    }
+
+    fn load_public_library(path: &Path, pins: &[File]) -> Result<()> {
+        let id = pinned_file(path, pins)?;
+        let name = wide(path.as_os_str());
+        // SAFETY: fixed absolute path to the specifically consented pinned
+        // library; do not add a DLL search path or search the current folder.
+        let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        ensure!(!module.is_null(), "Community library could not load: {}", std::io::Error::last_os_error());
+        // This process-wide hook is intentionally retained. If the resulting
+        // module identity is unexpected, abort startup rather than retry.
+        let mut name = vec![0u16; 32768];
+        // SAFETY: live module and writable output buffer.
+        let n = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
+        ensure!(n > 0 && n < name.len(), "Cannot identify loaded community runtime");
+        let loaded = PathBuf::from(std::ffi::OsString::from_wide(&name[..n]));
+        ensure!(pinned_file(&loaded, pins)? == id, "Loaded community runtime identity differs");
+        Ok(())
+    }
+
+    fn pin_log_dir(path: &Path) -> Result<File> {
+        let dir = File::options().access_mode(0x81).share_mode(3)
+            .custom_flags(0x02200000).open(path)?;
+        let attrs = info(&dir)?.dwFileAttributes;
+        ensure!(attrs & 0x10 != 0 && attrs & 0x400 == 0,
+            "INT8 logs directory must be plain and non-linked");
+        Ok(dir)
+    }
+    fn public_log_dir(dir: &Path) -> Result<(PathBuf, File)> {
+        // Only the original plugin's nested log directory. Its parent and
+        // the package are pinned by the core before this is called.
+        let parent = dir.join("dlssg_sm86");
+        let _parent = pin_log_dir(&parent)?;
+        let logs = parent.join("logs");
+        match fs::create_dir(&logs) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+        let pin = pin_log_dir(&logs)?;
+        // Refuse linked prior log entries. Do not truncate or delete any.
+        for entry in fs::read_dir(&logs)? {
+            let path = entry?.path();
+            let file = File::options().read(true).share_mode(3).custom_flags(0x00200000).open(path)?;
+            check_public_config_file(&file)?;
+        }
+        Ok((logs, pin))
+    }
+    fn public_ini_text(mode: &str, fg: bool, logs: &Path) -> Result<String> {
+        let (sr, rr) = dlss_int8_modes(mode).ok().flatten().context("Invalid approved INT8 mode")?;
+        let logs = logs.to_str().context("Unsupported INT8 logs path encoding")?;
+        ensure!(!logs.chars().any(|c| c.is_control() || matches!(c, ';' | '#')), "Unsupported INT8 log path");
+        Ok(dlss_int8_ini(sr, rr, fg).replace("Directory=dlssg_sm86\\logs\n", &format!("Directory={logs}\n")))
+    }
+    fn known_generated_ini(text: &str, logs: &Path) -> bool {
+        ["auto-precision", "auto-performance", "m-int8", "m-perf", "l-int8", "l-perf"]
+            .into_iter().any(|mode| {
+                let (sr, rr) = dlss_int8_modes(mode).unwrap().unwrap();
+                [false, true].into_iter().any(|fg| text == dlss_int8_ini(sr, rr, fg)
+                    || public_ini_text(mode, fg, logs).is_ok_and(|expected| expected == text))
+            })
+    }
+
+    fn write_public_int8_ini(dir: &Path, mode: &str, fg: bool) -> Result<Vec<File>> {
+        let (logs, logs_pin) = public_log_dir(dir)?;
+        let path = dir.join("dlssg_sm86.ini");
+        let text = public_ini_text(mode, fg, &logs)?;
+        // Keep the original generated file format (dlss_int8_ini) with
+        // only the log destination made absolute to this exact package.
+        let mut options = File::options();
+        options.read(true).write(true).share_mode(0).custom_flags(0x00200000);
+        let mut file = match options.open(&path) {
+            Ok(mut file) => {
+                check_public_config_file(&file)?;
+                let mut old = String::new();
+                (&mut file).take(128 * 1024 + 1).read_to_string(&mut old)?;
+                ensure!(old.len() <= 128 * 1024 && known_generated_ini(&old, &logs),
+                    "INT8 configuration is not the generated file; preserve it and review the runtime");
+                file
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+                options.create_new(true).open(&path)?,
+            Err(e) => return Err(e.into()),
+        };
+        check_public_config_file(&file)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.set_len(0)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        let file = File::options().read(true).share_mode(1).custom_flags(0x00200000).open(path)?;
+        check_public_config_file(&file)?;
+        let mut actual = String::new();
+        (&file).take(128 * 1024 + 1).read_to_string(&mut actual)?;
+        ensure!(actual == text, "Generated INT8 configuration changed");
+        Ok(vec![logs_pin, file])
+    }
+
+    /// Called before the chosen D3D12 device. The host must return that
+    /// device or fail, never try another adapter after a process-wide hook.
+    pub(crate) fn preload_public_community(desc: &DXGI_ADAPTER_DESC1) -> Result<()> {
+        let permit = PUBLIC_COMMUNITY.get().context("Community runtime not authorized")?;
+        let adapter = AdapterId(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
+        let compatible = public_community_adapter_eligible(desc);
+        if !permit.load.lock().unwrap_or_else(|e| e.into_inner()).begin(adapter, compatible)? {
+            return Ok(());
+        }
+        let mutable_pins = match &permit.request {
+            CommunityRequest::Int8 { dir, mode, fg, pins } => {
+                // The package contains eight DLLs and the terms notice.
+                // Validate the actual proxy against its pin before writing
+                // any generated runtime configuration.
+                let path = dir.join("dlssg_sm86.dll");
+                pinned_file(&path, pins)?;
+                let mutable = write_public_int8_ini(dir, mode, *fg)?;
+                load_public_library(&path, pins)?;
+                DLSS_INT8_FG_LOADED.store(*fg, Relaxed);
+                tracing::info!(%mode, frame_generation=*fg, "INT8 interposer loaded; acceleration not yet verified");
+                mutable
+            }
+            CommunityRequest::Mfg { path, pins, .. } => {
+                load_public_library(path, pins)?;
+                MFG_UNLOCKER_LOADED.store(true, Relaxed);
+                tracing::info!("MFG Unlocker library loaded; actual generated frames not yet verified");
+                Vec::new()
+            }
+        };
+        *permit.load.lock().unwrap_or_else(|e| e.into_inner()) =
+            Load::Loaded { adapter, _mutable_pins: mutable_pins };
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn actual_geforce_series_and_original_community_matrix() {
+            for (name, expected) in [
+                ("NVIDIA GeForce RTX 2050 Laptop GPU", Some(b'2')),
+                ("GeForce RTX 3090 Ti", Some(b'3')),
+                ("NVIDIA GeForce RTX 4050 Laptop GPU", Some(b'4')),
+                ("GeForce RTX 5090", None), ("NVIDIA GeForce GTX 1660", None),
+                ("NVIDIA RTX A4000", None), ("NVIDIA GeForce RTX 3090 forged", None),
+            ] { assert_eq!(series(0x10de, name), expected, "{name}"); }
+            assert_eq!(series(0x1002,"NVIDIA GeForce RTX 3060"),None);
+            let driver=Some(62147);
+            for s in [Some(b'2'),Some(b'3'),Some(b'4'),None] {
+                let legacy=matches!(s,Some(b'2'|b'3'));
+                assert_eq!(compatible(Route::Int8{fg:false},s,driver,false,1,true),legacy);
+                assert_eq!(compatible(Route::Int8{fg:true},s,driver,false,1,false),legacy);
+                assert!(!compatible(Route::Int8{fg:true},s,driver,false,1,true));
+                assert!(!compatible(Route::Int8{fg:false},s,None,false,1,false));
+                for n in 2..=4 {
+                    let route=Route::Mfg{multiplier:n};
+                    assert_eq!(compatible(route,s,driver,true,n,false),legacy || s==Some(b'4') && n>2);
+                    assert!(!compatible(route,s,driver,false,n,false));
+                    assert!(!compatible(route,s,driver,true,n,true));
+                    assert!(!compatible(route,s,driver,true,n+1,false));
+                }
+            }
+        }
+        #[test]
+        fn native_hook_never_retries_or_changes_adapter() -> Result<()> {
+            let a=AdapterId(0,1);
+            let b=AdapterId(0,2);
+            let mut load=Load::Fresh;
+            assert!(load.begin(a,false).is_err());
+            assert!(matches!(load,Load::Fresh));
+            assert!(load.begin(a,true)?);
+            assert!(load.begin(a,true).is_err(), "failed/attempted hook cannot retry");
+            assert!(load.begin(b,true).is_err());
+            load=Load::Loaded{adapter:a,_mutable_pins:Vec::new()};
+            assert!(!load.begin(a,true)?);
+            assert!(load.begin(b,true).is_err());
+            Ok(())
+        }
+        #[test]
+        fn public_ini_writer_preserves_unrelated_or_linked_files() -> Result<()> {
+            struct Fixture(PathBuf);
+            impl Drop for Fixture {
+                fn drop(&mut self) {
+                    for path in ["dlssg_sm86.ini", "outside.txt", "dlssg_sm86/logs/linked.log"] {
+                        let _ = fs::remove_file(self.0.join(path));
+                    }
+                    for path in ["dlssg_sm86/logs","dlssg_sm86",""] {
+                        let _ = fs::remove_dir(self.0.join(path));
+                    }
+                }
+            }
+            let exe=std::env::current_exe()?;
+            let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+            let path=exe.parent().context("Fixture binary directory")?
+                .join(format!("rebirth-community-ini-{}-{nonce}",std::process::id()));
+            fs::create_dir(&path)?;
+            let keep=Fixture(path);
+            let dir=&keep.0;
+            fs::create_dir(dir.join("dlssg_sm86"))?;
+            let ini=dir.join("dlssg_sm86.ini");
+            fs::write(&ini,b"unrelated user file")?;
+            assert!(write_public_int8_ini(dir,"auto-precision",false).is_err());
+            assert_eq!(fs::read(&ini)?,b"unrelated user file");
+            fs::remove_file(&ini)?;
+            let held=write_public_int8_ini(dir,"auto-precision",false)?;
+            assert!(fs::write(&ini,b"tamper").is_err());
+            drop(held);
+            let held=write_public_int8_ini(dir,"l-perf",true)?;
+            drop(held);
+            let expected=fs::read(&ini)?;
+            assert!(String::from_utf8_lossy(&expected).contains("[General]\nEnabled=1\n"));
+            let outside=dir.join("outside.txt");
+            fs::write(&outside,b"preserve")?;
+            let linked=dir.join("dlssg_sm86/logs/linked.log");
+            fs::hard_link(&outside,&linked)?;
+            assert!(write_public_int8_ini(dir,"m-int8",false).is_err());
+            assert_eq!(fs::read(&outside)?,b"preserve");
+            assert_eq!(fs::read(&ini)?,expected);
+            fs::remove_file(&linked)?;
+            let extra=dir.join("dlssg_sm86/logs/linked.log");
+            fs::hard_link(&ini,&extra)?;
+            assert!(write_public_int8_ini(dir,"m-int8",false).is_err());
+            assert_eq!(fs::read(&ini)?,expected);
+            Ok(())
+        }
+
+        #[test]
+        fn int8_generated_ini_preserves_original_settings_and_isolated_log_path() -> Result<()> {
+            let logs=Path::new(r"C:\Example\install\dlss-int8\dlssg_sm86\logs");
+            for mode in ["auto-precision","auto-performance","m-int8","m-perf","l-int8","l-perf"] {
+                assert!(exact_int8_mode(mode));
+                for fg in [false,true] {
+                    let text=public_ini_text(mode,fg,logs)?;
+                    assert!(text.contains(&format!("[General]\nEnabled={}\n",u8::from(fg))));
+                    assert!(text.contains(&format!("Directory={}\n",logs.display())));
+                    assert!(known_generated_ini(&text,logs));
+                    let (sr,rr)=dlss_int8_modes(mode).unwrap().unwrap();
+                    assert!(known_generated_ini(&dlss_int8_ini(sr,rr,fg),logs));
+                    assert!(!known_generated_ini(&format!("{text}foreign"),logs));
+                }
+            }
+            assert!(!exact_int8_mode("off"));
+            assert!(!exact_int8_mode("AUTO-INT8"));
+            Ok(())
+        }
+    }
+}
+
+pub use public_community::{CommunityRequest, authorize_public_community};
+pub(crate) use public_community::{public_community_selected, public_community_adapter_eligible, preload_public_community};
+
 /// Loads the DLL requested by the user for the life of the process. Title
 /// startup calls this before creating an NVIDIA device. `init` also calls
 /// it before `slInit`.
 pub(crate) fn load_mfg_unlocker() {
+    // A public request is loaded once by select_device, never from raw env.
+    if crate::rebirth_experimental::is_public() { return; }
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
         let Some(path) = std::env::var_os("LARP_MFG_UNLOCKER").filter(|p| !p.is_empty()) else { return };
@@ -590,6 +1010,8 @@ fn dlss_int8_ini(sr_mode: &str, rr_mode: &str, fg: bool) -> String {
 
 /// The INT8 interposer must be loaded before Streamline or NGX initializes.
 pub(crate) fn load_dlss_int8() {
+    // Public mode uses only the actual-adapter checked typed request.
+    if crate::rebirth_experimental::is_public() { return; }
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
         let Some(value) = std::env::var_os("LARP_DLSS_INT8") else { return };
@@ -880,7 +1302,7 @@ fn load(device: &ID3D12Device) -> Result<Api, Refused> {
 /// Checks the Authenticode signature of `path` (`WinVerifyTrust`, no
 /// prompt, no revocation lookup).
 fn verify_signature(path: &std::path::Path) -> Result<(), String> {
-    verify(path, None)
+    verify(path, None, None)
 }
 
 /// [`verify_signature`], and that the certificate `path` is signed with is
@@ -888,10 +1310,18 @@ fn verify_signature(path: &std::path::Path) -> Result<(), String> {
 /// shows under Digital Signatures): a valid signature of anyone else's is
 /// refused.
 pub(crate) fn verify_signed_by(path: &std::path::Path, signer: &str) -> Result<(), String> {
-    verify(path, Some(signer))
+    verify(path, Some(signer), None)
 }
 
-fn verify(path: &std::path::Path, signer: Option<&str>) -> Result<(), String> {
+/// Public experimental runtime admission has already pinned the file and
+/// its ancestors. Authenticate that exact open file with the same offline
+/// trust policy, never load the module.
+pub(crate) fn verify_signed_file(path: &std::path::Path, signer: &str, held: &std::fs::File) -> Result<(), String> {
+    verify(path, Some(signer), Some(held))
+}
+
+fn verify(path: &std::path::Path, signer: Option<&str>, held: Option<&std::fs::File>) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
     #[repr(C)]
     struct FileInfo {
         size: u32,
@@ -948,7 +1378,8 @@ fn verify(path: &std::path::Path, signer: Option<&str>) -> Result<(), String> {
     const SIMPLE_DISPLAY: u32 = 4;
     const GENERIC_VERIFY_V2: Guid = Guid(0x00aac56b, 0xcd44, 0x11d0, [0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee]);
     let name = wide(path.as_os_str());
-    let mut file = FileInfo { size: size_of::<FileInfo>() as u32, path: name.as_ptr(), file: std::ptr::null_mut(), subject: std::ptr::null() };
+    let mut file = FileInfo { size: size_of::<FileInfo>() as u32, path: name.as_ptr(),
+        file: held.map_or(std::ptr::null_mut(), |f| f.as_raw_handle()), subject: std::ptr::null() };
     let mut data = TrustData {
         size: size_of::<TrustData>() as u32,
         policy_callback_data: std::ptr::null_mut(),

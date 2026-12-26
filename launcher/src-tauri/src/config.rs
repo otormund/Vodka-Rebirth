@@ -210,7 +210,7 @@ impl Default for LaunchOptions {
             auto_runtimes: false,
             game_language: "auto".into(),
             ultrawide: false,
-            disable_native_mods: false,
+            disable_native_mods: true,
             no_letterbox: false,
             allow_tearing: true,
             vsync: false,
@@ -429,11 +429,19 @@ impl Config {
     /// Read saved settings without migrating anything. Updates use this while they
     /// own settings, and window restoration uses it before bootstrap takes the lock.
     pub fn read_saved(base: &Path) -> Result<Option<Self>> {
+        let saved=Self::read_state_selection(base)?;
+        if let Some(config)=&saved {config.rebirth_layout(base)?;}
+        Ok(saved)
+    }
+
+    /// Recovery-only view. It does not authorize I/O in a missing or
+    /// unowned data/cache path, nor run migrations against it.
+    pub(crate) fn read_state_selection(base: &Path) -> Result<Option<Self>> {
         crate::rebirth::check(&base.join("launcher-config.json"))?;
         let path = base.join("launcher-config.json");
         match fs::read(&path) {
             Ok(bytes) => Self::parse_saved(&bytes)
-                .and_then(|config| { config.rebirth_layout(base)?; Ok(Some(config)) })
+                .and_then(|config| { config.rebirth_install_layout(base)?; Ok(Some(config)) })
                 .with_context(|| format!("Reading {}", path.display())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).with_context(|| format!("Opening {}", path.display())),
@@ -599,6 +607,9 @@ impl Config {
     pub fn load(base: &Path) -> Result<Self> {
         match Self::read_saved(base)? {
             Some(mut config) => {
+                // An old config saying false is not consent to load code.
+                // This intermediate release does not activate native mods.
+                config.launch.disable_native_mods = true;
                 #[cfg(target_os = "linux")]
                 crate::platform::Environment::capture().populate(&mut config)?;
                 let mut dirty = false; // Never migrate/discover an upstream core.
@@ -655,6 +666,21 @@ impl Config {
 
     pub fn save(&self, base: &Path) -> Result<()> {
         self.rebirth_layout(base)?;
+        self.write_owned_config(base)
+    }
+
+    /// Only the dedicated, confirmed state-root selector calls this. If
+    /// the other root is unavailable, persist just this repaired choice;
+    /// Play and ordinary I/O remain blocked until both roots are verified.
+    pub(crate) fn save_state_selection(&self,base:&Path,kind:&str)->Result<()>{
+        self.rebirth_install_layout(base)?;
+        let selected=match kind{"data"=>&self.paths.data_dir,"cache"=>&self.paths.cache_dir,_=>anyhow::bail!("Invalid state root kind")};
+        crate::rebirth::state_path(base,kind,Some(selected))?;
+        ensure!(!crate::rebirth::state_paths_overlap(&self.paths.data_dir,&self.paths.cache_dir),"Data and cache folders must be separate");
+        self.write_owned_config(base)
+    }
+
+    fn write_owned_config(&self,base:&Path)->Result<()>{
         crate::rebirth::check(&base.join("launcher-config.json"))?;
         self.validate()?;
         #[cfg(target_os = "linux")]
@@ -667,19 +693,27 @@ impl Config {
     }
 
     pub(crate) fn rebirth_layout(&self, base: &Path) -> Result<()> {
-        let p = &self.paths;
-        for (key, path) in [
-            ("dataDir", &p.data_dir),
-            ("cacheDir", &p.cache_dir),
+        self.rebirth_install_layout(base)?;
+        let p=&self.paths;
+        let (data,_cache)=crate::rebirth::validate_state_pair(base,&p.data_dir,&p.cache_dir,Some(&p.game_dir))?;
+        if !p.bindings.as_os_str().is_empty(){
+            ensure!(p.bindings==data.join("bindings.ini"),"Bindings must use the selected Rebirth data directory");
+            crate::rebirth::check(&p.bindings)?;
+        }
+        Ok(())
+    }
+
+    fn rebirth_install_layout(&self,base:&Path)->Result<()>{
+        let p=&self.paths;
+        ensure!(p.bindings.as_os_str().is_empty()||p.bindings==p.data_dir.join("bindings.ini"),"External bindings are not enabled");
+        for (key,path) in [
             ("larpExe", &p.larp_exe),
-            ("bindings", &p.bindings),
             ("modsDir", &p.mods_dir),
             ("shaderReplace", &p.shader_replace),
             ("mfgUnlocker", &self.launch.mfg_unlocker),
         ] {
             check_rebirth_path(base, key, path)?;
         }
-        ensure!(!self.launch.use_mfg_unlocker, "External frame-generation plugins are not enabled");
         ensure!(!self.launch.auto_runtimes, "Runtime downloads are disabled in Vodka Rebirth");
         Ok(())
     }
@@ -886,9 +920,30 @@ pub fn writable_dir(path: &Path) -> Result<PathBuf> {
     ensure!(resolved.is_dir(), "{} is a file", parent.display());
     ensure!(
         !is_in_source_tree(&resolved),
-        "Choose a folder outside the VODKA source tree"
+        "Choose a folder outside the Vodka Rebirth source tree"
     );
     Ok(path)
+}
+
+/// Compare state paths to the currently saved selection under the caller's
+/// existing settings/operation lock. An old registered root is owned but
+/// must not receive delayed writes from a stale UI or preview.
+pub(crate) fn active_paths(base:&Path)->Result<Paths>{
+    Ok(Config::read_state_selection(base)?.unwrap_or_else(||Config::initial(base)).paths)
+}
+
+pub(crate) fn require_active_paths(base:&Path,paths:&Paths)->Result<()> {
+    let active=active_paths(base)?;
+    ensure!(active.data_dir==paths.data_dir&&active.cache_dir==paths.cache_dir,
+        "Rebirth state folders changed. Refresh the launcher before continuing.");
+    Ok(())
+}
+
+pub(crate) fn active_data_dir(base:&Path,requested:&Path)->Result<PathBuf>{
+    let active=active_paths(base)?;
+    ensure!(active.data_dir==requested,"Data folder changed. Refresh the launcher before continuing.");
+    let owned=crate::rebirth::state_path(base,"data",Some(requested))?;
+    data_dir(&owned)
 }
 
 pub fn data_dir(path: &Path) -> Result<PathBuf> {
@@ -911,12 +966,12 @@ pub fn validate_runner_target(path: &Path) -> Result<()> {
 
 fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
     const LAUNCHER: &str =
-        "That is the launcher itself. Check the VODKA core in Settings → Launcher → Folders.";
+        "That is the launcher itself. Check the Vodka Rebirth core in Settings → Launcher → Folders.";
     for candidate in std::iter::once(path).chain(resolved) {
         if let Some(name) = candidate.file_name() {
             ensure!(
                 !name.eq_ignore_ascii_case(GAME_EXE),
-                "Check the VODKA core in Settings → Launcher → Folders."
+                "Check the Vodka Rebirth core in Settings → Launcher → Folders."
             );
             ensure!(
                 !name.eq_ignore_ascii_case("vodka-launcher.exe")
@@ -943,16 +998,21 @@ fn check_rebirth_path(base: &Path, key: &str, path: &Path) -> Result<()> {
             ensure!(crate::rebirth::runner(base)?.as_deref() == Some(path),
                 "Select only install/vodka.exe in the Vodka Rebirth directory");
         }
-        "bindings" | "modsDir" | "shaderReplace" if !path.as_os_str().is_empty() => {
+        "bindings" if !path.as_os_str().is_empty() => {
+            let parent=path.parent().context("Missing bindings directory")?;
+            let data=crate::rebirth::state_path(base,"data",Some(parent))?;
+            ensure!(path==data.join("bindings.ini"),"Use the selected Rebirth data directory for bindings");
+            crate::rebirth::check(path)?;
+        }
+        "modsDir" | "shaderReplace" if !path.as_os_str().is_empty() => {
             let expected = match key {
-                "bindings" => base.join("data/bindings.ini"),
                 "modsDir" => base.join("install/mods"),
                 _ => base.join("install/shader-replace"),
             };
             ensure!(path == expected, "External bindings, mods or shader paths are not enabled");
             crate::rebirth::check(path)?;
         }
-        "mfgUnlocker" => ensure!(path.as_os_str().is_empty(), "External frame-generation plugins are not enabled"),
+        "mfgUnlocker" => ensure!(path.as_os_str().is_empty(), "Use the canonical installed MFG runtime; custom DLL paths are not supported"),
         _ => (),
     }
     Ok(())
@@ -975,7 +1035,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Check the VODKA core in Settings → Launcher → Folders."
+                "Check the Vodka Rebirth core in Settings → Launcher → Folders."
             );
             validate_runner_target(path)?;
         }

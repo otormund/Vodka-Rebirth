@@ -23,7 +23,34 @@ function dismissUpdate(): void {
 }
 
 function updateBusy(): boolean {
-  return state.editingProfile || isBusyProcess() || state.runtimeBusy || state.modsBusy || !!state.setupBusy || state.updateInstalling
+  return state.editingProfile || isBusyProcess() || state.runtimeBusy || state.modsBusy ||
+    !!state.setupBusy || state.updateInstalling || !!state.experimentalImportPending || !!state.experimentalActivationPending || !!state.runtimeAuto?.active
+}
+
+function updateCheckConfigured(): boolean {
+  return state.boot?.platform?.updateMode === 'automatic' && state.boot.platform.updateConfigured === true
+}
+
+function updateInstallationReady(): boolean {
+  return updateCheckConfigured() && state.boot.platform?.updateInstallReady === true
+}
+
+/** The native verifier supplies both fields only after authenticating a stable release. */
+function hasSignedUpdateMetadata(info: UpdateInfo | null | undefined): info is UpdateInfo & { tag: string; manifestSha256: string } {
+  return !!info && typeof info.latestVersion === 'string' && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(info.latestVersion) &&
+    info.tag === 'v' + info.latestVersion && typeof info.manifestSha256 === 'string' &&
+    /^[a-f0-9]{64}$/i.test(info.manifestSha256) && typeof info.notes === 'string' &&
+    typeof info.releaseName === 'string' && typeof info.updateAvailable === 'boolean'
+}
+
+type UpdateIdentity = { tag: string; manifestSha256: string }
+
+function currentUpdateCandidate(reviewed: UpdateInfo | undefined, identity: UpdateIdentity | undefined): boolean {
+  const candidate = state.updateInfo
+  return updateInstallationReady() && !state.updateChecking && candidate === reviewed &&
+    hasSignedUpdateMetadata(candidate) && candidate.currentVersion === state.boot.appVersion &&
+    candidate.updateAvailable && identity !== undefined && candidate.tag === identity.tag &&
+    candidate.manifestSha256 === identity.manifestSha256
 }
 
 function releaseSummary(info: UpdateInfo): string {
@@ -34,16 +61,16 @@ function releaseSummary(info: UpdateInfo): string {
 
 function updateMenu(): string {
   return `<button type="button" class="rail-update-btn" id="rail-update-btn" popovertarget="update-menu"
-      aria-label="${tx('VODKA version')}"></button>
-    <div class="action-menu" popover id="update-menu" role="group" aria-label="${tx('VODKA update')}">
+      aria-label="${tx('Vodka Rebirth version')}"></button>
+    <div class="action-menu" popover id="update-menu" role="group" aria-label="${tx('Vodka Rebirth updates')}">
       <p>${tx('Installed v{0}', state.boot.appVersion)}</p>
-      ${state.boot.platform?.updateMode === 'manual' ? `
-      <p>${tx('Download {0} and extract it into a new folder.', state.boot.platform.archive)}</p>
-      <button type="button" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>` : `
+      ${updateCheckConfigured() ? `
       <button type="button" data-action="review-update" id="menu-update" hidden></button>
       <button type="button" data-action="check-update" id="menu-check">${icons.refresh}${tx('Check for updates')}</button>
       <button type="button" data-action="previous-versions" id="menu-versions">${icons.revert}${tx('Other versions')}</button>
-      <p role="status" id="update-result" hidden></p>`}
+      <p role="status" id="update-result" hidden></p>` : `
+      <p role="status" id="update-result">${tx('Signed update checks are not configured in this build.')}</p>`}
+      <button type="button" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>
     </div>`
 }
 
@@ -67,23 +94,24 @@ function drawUpdateUi(): void {
   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
   if (close) close.disabled = updateLocksClose()
   const info = state.updateInfo
-  const available = state.boot.platform?.updateMode !== 'manual' && info?.updateAvailable ? info : null
+  const canInstall = updateInstallationReady()
+  const available = updateCheckConfigured() && hasSignedUpdateMetadata(info) && info.currentVersion === state.boot.appVersion && info.updateAvailable ? info : null
   const version = state.boot.appVersion
   const rail = el<HTMLButtonElement>('rail-update-btn')
   if (rail) {
     rail.disabled = state.updateInstalling
     rail.classList.toggle('has-update', !!available && !state.updateInstalling)
     const label = state.updateInstalling ? t('Updating…') : state.updateChecking ? t('Checking…')
-      : available ? t('Update v{0}', available.latestVersion) : state.boot.platform?.updateMode === 'manual' ? t('Updates') : t('Check for updates')
+      : available ? t(canInstall ? 'Update v{0}' : 'Release v{0}', available.latestVersion) : updateCheckConfigured() ? t('Check for updates') : t('Updates')
     rail.innerHTML = `<bdi dir="ltr" class="rail-update-ver">v${esc(version)}</bdi><span class="rail-update-label">${esc(label)}</span>`
-    rail.title = `VODKA v${version} · ${label}`
+    rail.title = `Vodka Rebirth v${version} · ${label}`
     rail.setAttribute('aria-label', rail.title)
   }
   const review = el<HTMLButtonElement>('menu-update')
   if (review) {
     review.hidden = !available
     review.disabled = updateBusy() || state.updateChecking
-    if (available) review.innerHTML = icons.download + tx('Update v{0}', available.latestVersion)
+    if (available) review.innerHTML = icons.download + tx(canInstall ? 'Update v{0}' : 'View release v{0}', available.latestVersion)
   }
   const check = el<HTMLButtonElement>('menu-check')
   if (check) check.setAttribute('aria-disabled', String(state.updateChecking || state.updateInstalling))
@@ -99,18 +127,20 @@ function drawUpdateUi(): void {
   banner.hidden = !available || !state.ready || !!state.process?.active || state.updateInstalling ||
     available.latestVersion === state.dismissedVersion
   if (!available || banner.hidden) return
-  if (banner.dataset.version !== available.latestVersion) {
+  const identity = `${available.tag}:${available.manifestSha256}:${canInstall}`
+  if (banner.dataset.identity !== identity) {
+    banner.dataset.identity = identity
     banner.dataset.version = available.latestVersion
     banner.innerHTML = `
       <div class="update-banner-head">
         ${icons.download}
         <div class="update-banner-copy">
-          <strong>${tx('VODKA {0} is available', available.latestVersion)}</strong>
+          <strong>${tx('Vodka Rebirth {0} is available', available.latestVersion)}</strong>
           <small>${esc(releaseSummary(available))}</small>
         </div>
         <div class="update-banner-actions">
           <button type="button" class="btn sm ghost" data-action="dismiss-update">${tx('Later')}</button>
-          <button type="button" class="btn sm primary" data-action="review-update">${tx('Update')}</button>
+          <button type="button" class="btn sm primary" data-action="review-update">${tx(canInstall ? 'Update' : 'View release')}</button>
         </div>
       </div>`
   }
@@ -150,21 +180,30 @@ function showCheckResult(text: string, error = false, pending = false): void {
 }
 
 async function checkForUpdates(manual: boolean): Promise<void> {
-  if (state.boot?.platform?.updateMode === 'manual') return
-  if (state.updateChecking || state.updateInstalling || (!manual && state.updateInfo)) return
+  if (!updateCheckConfigured()) {
+    state.updateInfo = undefined
+    if (manual) showCheckResult(t('Signed update checks are not configured in this build.'))
+    return
+  }
+  if (state.updateChecking || state.updateInstalling || (!manual && (state.updateAutoChecked || state.updateInfo))) return
+  if (!manual) state.updateAutoChecked = true
   state.updateChecking = true
+  state.updateInfo = undefined
   if (manual) showCheckResult(t('Checking…'), false, true)
   drawUpdateUi()
   try {
     const info = await invoke<UpdateInfo>('check_update')
+    if (!hasSignedUpdateMetadata(info) || info.currentVersion !== state.boot.appVersion) throw new Error(t('The signed update manifest could not be verified.'))
     state.updateInfo = info
     if (!state.dismissedVersion) {
       try { state.dismissedVersion = localStorage.getItem(laterKey) ?? '' } catch { /* session only */ }
     }
     if (manual) showCheckResult(info.updateAvailable
-      ? t('VODKA {0} is available', info.latestVersion)
+      ? t('Vodka Rebirth {0} is available', info.latestVersion)
       : t("You're up to date"))
   } catch (error) {
+    // A failed check cannot keep a prior candidate looking currently verified.
+    state.updateInfo = undefined
     if (manual) showCheckResult(backendText(String(error)), true)
   } finally {
     state.updateChecking = false
@@ -177,31 +216,34 @@ function guardRepeat(event: KeyboardEvent): void {
 }
 
 function showUpdate(): void {
-  if (state.boot?.platform?.updateMode === 'manual') return
+  if (!updateCheckConfigured()) return
   const info = state.updateInfo
-  if (!info?.updateAvailable || state.updateChecking || updateBusy() || document.querySelector('dialog.version-picker')) return
+  if (!hasSignedUpdateMetadata(info) || info.currentVersion !== state.boot.appVersion || !info.updateAvailable || state.updateChecking || updateBusy() || document.querySelector('dialog.version-picker')) return
+  const canInstall = updateInstallationReady()
+  const identity = { tag: info.tag, manifestSha256: info.manifestSha256 }
   const dialog = document.createElement('dialog')
   dialog.className = 'version-picker'
   dialog.setAttribute('aria-labelledby', 'version-title')
   const size = info.assetSize ? ` · ${formatBytes(info.assetSize)}` : ''
   dialog.innerHTML = `
-    <h2 id="version-title">${tx('VODKA {0} is available', info.latestVersion)}${esc(size)}</h2>
+    <h2 id="version-title">${tx('Vodka Rebirth {0} is available', info.latestVersion)}${esc(size)}</h2>
     <p>${tx('Installed v{0}', info.currentVersion)}</p>
-    <p>${tx('VODKA will verify the download against the SHA-256 checksum from {0}.', info.source ?? 'git.gtahub.st')}</p>
+    <p>${tx('The release manifest and expected package identity were authenticated with the trusted signing key. GitHub release notes are not signed.')}</p>
     <div class="release-notes" tabindex="0" dir="auto">${esc(info.notes.trim() || info.releaseName)}</div>
-    <p>${tx('Your settings, saves and shader cache are kept.')}</p>
+    <p>${tx(canInstall ? 'Your settings, saves and shader cache are kept.' : 'Update installation is not available in this build.')}</p>
     <div class="version-actions">
-      <button class="btn" type="button" autofocus>${tx('Cancel')}</button>
-      <button class="btn primary" type="button">${tx('Update & Restart')}</button>
+      <button class="btn" type="button" autofocus>${tx(canInstall ? 'Cancel' : 'Close')}</button>
+      ${canInstall ? `<button class="btn primary" type="button">${tx('Update & Restart')}</button>` :
+        `<button class="btn" type="button" data-action="open-link" data-link="releases">${tx('Open releases')}</button>`}
     </div>`
   const [cancel, next] = dialog.querySelectorAll('button')
   dialog.onkeydown = guardRepeat
   dialog.onclose = () => dialog.remove()
   cancel.onclick = () => dialog.close()
-  next.onclick = event => {
-    if (!dialog.open || event.detail > 1 || info.latestVersion !== state.updateInfo?.latestVersion) return
+  if (canInstall) next.onclick = event => {
+    if (!dialog.open || event.detail > 1) return
     dialog.close()
-    void installUpdate()
+    void installUpdate(info, identity)
   }
   document.querySelector('#app')!.append(dialog)
   dialog.showModal()
@@ -231,7 +273,7 @@ function updateLocksClose(): boolean {
 // Fetch only on request. Keep the selected tag local to this dialog, separate
 // from the latest-version banner and any in-flight startup update check.
 async function showPreviousVersions(): Promise<void> {
-  if (state.boot?.platform?.updateMode === 'manual') return
+  if (!updateCheckConfigured()) return
   if (updateBusy() || document.querySelector('dialog.version-picker')) return
   const dialog = document.createElement('dialog')
   dialog.className = 'version-picker'
@@ -243,14 +285,17 @@ async function showPreviousVersions(): Promise<void> {
       <select class="select-native" aria-label="${tx('Choose a version')}"></select>
       <span class="select-chevron">${icons.chevron}</span>
     </div>
+    <div id="history-notes" class="release-notes" tabindex="0" dir="auto" hidden></div>
+    <p id="history-verification" hidden>${tx('The release manifest and expected package identity were authenticated with the trusted signing key. GitHub release notes are not signed.')}</p>
+    <p>${tx('Previous releases are for reference only. Installation from history is not available.')}</p>
     <div class="version-actions">
-      <button class="btn" type="button" autofocus>${tx('Cancel')}</button>
-      <button class="btn primary" type="button" hidden disabled>${tx('Roll back')}</button>
+      <button class="btn" type="button" autofocus>${tx('Close')}</button>
+      <button class="btn" type="button" data-action="open-link" data-link="releases">${tx('Open releases')}</button>
     </div>`
-  const title = dialog.querySelector('h2')!
   const status = dialog.querySelector('p')!
   const picker = dialog.querySelector('select')!
-  const [cancel, next] = dialog.querySelectorAll('button')
+  const notes = dialog.querySelector<HTMLElement>('#history-notes')!
+  const [cancel] = dialog.querySelectorAll('button')
   dialog.onkeydown = guardRepeat
   cancel.onclick = () => dialog.close()
   dialog.onclose = () => {
@@ -262,6 +307,10 @@ async function showPreviousVersions(): Promise<void> {
   try {
     const versions = await invoke<UpdateInfo[]>('previous_releases')
     if (!dialog.open) return
+    if (!Array.isArray(versions) || !versions.every(hasSignedUpdateMetadata)) {
+      status.textContent = t('The signed update manifest could not be verified.')
+      return
+    }
     if (!versions.length) {
       status.textContent = t('No older versions available.')
       return
@@ -274,35 +323,30 @@ async function showPreviousVersions(): Promise<void> {
       option.dir = 'ltr'
       picker.add(option)
     }
-    picker.parentElement!.hidden = next.hidden = false
-    picker.onchange = () => { next.disabled = !picker.value }
+    picker.parentElement!.hidden = false
+    const verification = dialog.querySelector<HTMLElement>('#history-verification')
+    if (verification) verification.hidden = false
+    picker.onchange = () => {
+      const release = versions.find(v => v.latestVersion === picker.value)
+      notes.hidden = !release
+      notes.textContent = release ? release.notes.trim() || release.releaseName : ''
+    }
     syncDropdowns(picker)
     dropdownTarget(picker)?.focus()
-    next.onclick = () => {
-      const version = picker.value
-      if (!versions.some(v => v.latestVersion === version)) return
-      title.textContent = t('Install VODKA v{0}?', version)
-      status.textContent = t('This replaces VODKA and its launcher. Your game and saves stay in place. Older versions may ignore newer settings.')
-      closeDropdown(dialog)
-      picker.parentElement!.hidden = true
-      next.textContent = t('Install and restart')
-      cancel.focus()
-      next.onclick = event => {
-        // A double-click on Roll back must not approve the replacement.
-        if (!dialog.open || event.detail > 1) return
-        dialog.close()
-        void installUpdate('v' + version)
-      }
-    }
   } catch {
     status.textContent = t('Could not load previous versions. Check your connection and try again.')
   }
 }
 
-async function installUpdate(version?: string): Promise<void> {
-  if (state.boot?.platform?.updateMode === 'manual') return
-  if (state.updateInstalling) return
-  if (state.editingProfile || state.modsBusy || state.setupBusy) {
+async function installUpdate(reviewed?: UpdateInfo, identity?: UpdateIdentity): Promise<void> {
+  // The dialog is the only caller. The native worker authenticates the same
+  // reviewed identity again; a tag alone is never an installation request.
+  if (!updateInstallationReady() || state.updateInstalling) return
+  if (!identity || !currentUpdateCandidate(reviewed, identity)) {
+    setNotice(t('Something changed since the preview, so nothing was changed. Review it again.'), true)
+    return
+  }
+  if (state.editingProfile || state.modsBusy || state.setupBusy || state.experimentalImportPending || state.experimentalActivationPending || state.runtimeAuto?.active) {
     setNotice(t('Wait for the current task to finish before updating.'), true)
     return
   }
@@ -315,13 +359,24 @@ async function installUpdate(version?: string): Promise<void> {
     return
   }
   setUpdateEditingLocked(true)
-  state.updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null }
+  state.updateProgress = { stage: 'checking', message: 'Preparing update…', bytes: 0, total: null }
   views.updateChrome()
   try {
-    if (state.runtimeAuto?.active) await state.runtimeAuto.stop()
     await flushPendingWrites()
-    await invoke<UpdateInfo>('install_update', { larpExe: state.config.paths.larpExe, version: version ?? null })
+    if (!currentUpdateCandidate(reviewed, identity)) {
+      throw new Error(t('Something changed since the preview, so nothing was changed. Review it again.'))
+    }
+    if (isBusyProcess() || state.editingProfile || state.modsBusy || state.setupBusy || state.runtimeBusy ||
+        state.experimentalImportPending || state.experimentalActivationPending || state.runtimeAuto?.active) {
+      throw new Error(t('Wait for the current task to finish before updating.'))
+    }
+    await invoke<void>('install_update', { tag: identity.tag, manifestSha256: identity.manifestSha256 })
+    // Acceptance only starts the native helper handoff. Keep the UI locked
+    // until the old process exits; never claim the replacement already happened.
+    state.updateProgress = { stage: 'restarting', message: 'Restarting to complete update…', bytes: 0, total: null }
+    views.updateChrome()
   } catch (error) {
+    state.updateInfo = undefined
     setUpdateEditingLocked(false)
     state.updateProgress = undefined
     setNotice(error, true)

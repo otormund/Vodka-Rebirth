@@ -11,7 +11,7 @@ import {
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, hdrSliderFields, autoPadLayoutControl, pathsReady,
   gasRampChoices, nearestGasRamp,
 } from '../src/controls.ts'
-import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
+import { getLanguage, LAUNCHER_LANGUAGES, messageCatalogKey, setLanguage, systemLocale, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
 import { bindingConflicts } from '../src/pages/settings/bindings.ts'
 import { settingCopy } from '../src/pages/settings/copy.ts'
@@ -126,7 +126,7 @@ test('the driver cache row is translated in every locale', async () => {
   ]
   const rust = read('../src-tauri/src/platform/windows/driver_cache.rs')
   for (const line of lines) {
-    for (const part of line.split(/17\.3|"/)) assert.ok(rust.includes(part), part)
+    for (const part of line.split(/17\.3|"/)) assert.ok(rust.includes(part) || rust.includes(part.replaceAll('VODKA', 'Vodka Rebirth')), part)
   }
   for (const lang of languages) {
     await setLanguage(lang, null)
@@ -134,6 +134,8 @@ test('the driver cache row is translated in every locale', async () => {
       const text = backendText(line)
       assert.notEqual(text, line, lang)
       if (line.includes('17.3')) assert.ok(text.includes('17.3'), lang + ' ' + text)
+      assert.equal(backendText(line.replaceAll('VODKA', 'Vodka Rebirth')), text, lang)
+      if (line.includes('VODKA')) assert.match(text, /Vodka Rebirth/, lang)
     }
   }
   await setLanguage('en', null)
@@ -658,22 +660,24 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
   const values = { upscaler: 'fsr', frame_generation: '2x' }
   const value = key => values[key] ?? 'default'
   const state = {
-    config: { launch: {} }, isNvidiaGpu: () => true, settingValue: value, displayChoice: value,
+    config: { launch: {} }, boot: { platform: { experimentalRuntimeImport: true } },
+    experimentalActivation: { available: true, selected: 'dlss-latewarp', reviewRequired: false, lanes: [{ id: 'dlss-latewarp', eligible: true, reason: 'ready' }] },
+    isNvidiaGpu: () => true, settingValue: value, displayChoice: value,
     isTitleModified: () => false, isBinarySwitchDef: () => false, percentageKeys: new Set(),
     titleSwitchOff, segmentedTitleControls, friendlyDescriptions, hdrSliderFields, TITLE_CASE: {}, icons: {},
     t, esc, tx: (...args) => esc(t(...args)), renderSwitch,
   }
   runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
-  const hint = 'Frame Warp with Frame Generation requires DLSS Frame Generation.'
+  const hint = 'Frame Generation must be Off for this experimental component.'
   for (const code of languages) {
     await setLanguage(code, null)
-    values.frame_generator = 'xess'
+    Object.assign(values, { frame_generator: 'xess', frame_generation: '2x' })
     const blocked = state.renderTitleSettingRow(warp)
     assert.match(blocked, /data-title-switch="frame_warp"[^>]* disabled>/, code)
     assert.notEqual(t(hint), hint, code)
-    assert.ok(blocked.includes(esc(t(hint))) && t(hint).includes('DLSS'), code)
+    assert.ok(blocked.includes(esc(t(hint))), code)
 
-    values.frame_generator = 'dlss'
+    Object.assign(values, { frame_generator: 'dlss', frame_generation: 'off' })
     const enabled = state.renderTitleSettingRow(warp)
     assert.doesNotMatch(enabled, /data-title-switch="frame_warp"[^>]* disabled>/, code)
     const description = t(friendlyDescriptions.frame_warp)
@@ -691,8 +695,8 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
     for (const choice of reach.choices) assert.ok(row.includes('<option value="' + choice + '">'), code)
 
     // A saved preference stays on and switchable and says when upscaling pauses it.
-    // The generator conflict is warned on the Frame Generation row, so this row keeps its description.
-    const paused = 'Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.'
+    // With FG off the saved choice remains clearable; TAAU pauses it.
+    const paused = 'Choose DLSS, FSR or XeSS to adjust this.'
     assert.notEqual(t(paused), paused, code)
     for (const [generator, upscaler, reason] of [['xess', 'off', paused], ['dlss', 'off', paused], ['xess', 'fsr']]) {
       Object.assign(values, { frame_generator: generator, upscaler })
@@ -927,7 +931,7 @@ function requiredMessages() {
     "Another launcher operation is in progress",
     "Stop the current operation before importing saves.",
     "The data folder in use already has saves. Nothing was imported.",
-    "Choose a save folder separate from the current VODKA saves.",
+    "Choose a save folder separate from the current Vodka Rebirth saves.",
     "Backup already exists. Please retry the import.",
     "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.",
     "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.",
@@ -1188,17 +1192,21 @@ test('save import results and option changes render localized, escaped labels', 
   const config = { paths: { dataDir: 'F:/Current' }, launch: {} }
   let notice
   const { renderSaves, setLaunchOptionValue } = runInNewContext(launcherScript(source), {
-    config, launchFields, getLanguage, t, esc, backendText, selectedFrameGenProvider: () => 'none', tx: (...args) => esc(t(...args)),
-    icons: {}, saveSources: [{ label: 'Backup', dataDir: path, slots: 1 }], setupResults, setupBusy: false,
-    saveConfig: async text => { notice = text }, refreshSettingsViewPreservingFocus() {},
+    config, launchFields, getLanguage, t, esc, backendText, getFieldDimState: () => ({ disabled: true, offHint: t('Not supported on this GPU.') }), selectedFrameGenProvider: () => 'none', tx: (...args) => esc(t(...args)),
+    icons: {}, saveSources: [{ label: 'Backup', dataDir: path, slots: 1, chosen: true, checked: true, importable: true }], setupResults, setupBusy: false,
+    saveConfig: async text => { notice = text }, setNotice: text => { notice = text }, refreshSettingsViewPreservingFocus() {},
   })
   const field = launchFields.find(f => f.key === 'dlssInt8')
-  const preset = field.choices.find(([id]) => id === 'm-perf')[1]
+  const off = field.choices.find(([id]) => id === 'off')[1]
   for (const code of languages) {
     await setLanguage(code, null)
+    config.launch.dlssInt8 = 'm-perf'
+    setLaunchOptionValue('dlssInt8', 'off')
+    assert.equal(config.launch.dlssInt8, 'off')
+    assert.equal(notice, t(field.label) + ': ' + t(off), code)
     setLaunchOptionValue('dlssInt8', 'm-perf')
-    assert.equal(config.launch.dlssInt8, 'm-perf')
-    assert.equal(notice, t(field.label) + ': ' + t(preset), code)
+    assert.equal(config.launch.dlssInt8, 'off')
+    assert.equal(notice, t('Not supported on this GPU.'), code)
     const imported = t('Imported {0} save files.', '3')
     for (const [raw, expected] of [
       ['Imported 3 save files.', imported],
@@ -1394,12 +1402,13 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
   const tokens = text => (text.match(/\{\d+\}|<\/?[a-z]+>/gi) ?? []).sort()
   for (const code of languages) {
     const catalog = (await import('../src/locales/' + code + '.ts')).default
-    assert.deepEqual(required.filter(key => !Object.hasOwn(catalog, key) || !catalog[key].trim()), [], code)
+    assert.deepEqual(required.filter(key => !((catalog[key] ?? catalog[messageCatalogKey(key)])?.trim())), [], code)
     assert.equal(catalog.VODKA, 'VODKA', code)
-    const websiteTitle = 'Open the official VODKA website (vodka.build)'
-    assert.notEqual(catalog['Official website'], 'Official website', code)
+    const websiteTitle = 'Open the official Vodka Rebirth repository on GitHub'
+    assert.notEqual(catalog['Official repo'], 'Official repo', code)
     assert.notEqual(catalog[websiteTitle], websiteTitle, code)
-    assert.match(catalog[websiteTitle], /\bvodka\.build\b/, code)
+    assert.match(catalog[websiteTitle], /\bGitHub\b|GitHub/, code)
+    assert.match(catalog[websiteTitle], /Vodka Rebirth/, code)
     for (const { tagline } of PALETTE_PRESETS) {
       assert.notEqual(catalog[tagline], tagline, code + ' untranslated ' + tagline)
     }
@@ -1527,9 +1536,10 @@ test('Play: the first shader scan line is not shown as raw tool output', async (
 })
 
 test('Updater: a failed download is not shown as a download in progress', async () => {
-  // main.rs formats the context chain as "outer: cause" in its IPC reply.
-  const contexts = [...read('../src-tauri/src/updater.rs').matchAll(/\.context\("(Downloading [^"]+)"\)/g)].map(match => match[1])
-  assert.ok(contexts.includes('Downloading SHA256SUMS.txt') && contexts.includes('Downloading vodka-win64.zip'))
+  // Phase A no longer downloads an archive. Keep the existing translator
+  // contract covered with historical fixtures, without requiring old URLs.
+  const contexts = ['Downloading SHA256SUMS.txt', 'Downloading vodka-win64.zip']
+  assert.doesNotMatch(read('../src-tauri/src/updater.rs'), /\.context\("Downloading (?:SHA256SUMS\.txt|vodka-win64\.zip)"\)/)
   const cause = 'error sending request for url (https://example.invalid/file)'
   for (const code of languages) {
     await setLanguage(code, null)
@@ -1566,17 +1576,19 @@ test('key capture records the virtual key of punctuation on any layout', () => {
   ]) assert.equal(token({ code, key, keyCode }), expected, layout + ' ' + code)
 })
 
-// The updater's progress lines reach the update banner as English text over IPC.
-// Read them from the native source so a pattern here cannot drift from what is sent.
+// Phase A only authenticates release metadata: no native install/download
+// progress events. Preserve the dormant banner's existing translation tests
+// with the exact historical progress strings instead of requiring those paths.
 function updaterProgress() {
   const updater = read('../src-tauri/src/updater.rs')
-  const lines = [...updater.matchAll(/emit_progress\(\s*app,\s*"(\w+)",\s*(?:format!\(\s*)?"([^"]+)"/g)]
-    .map(([, stage, message]) => ({ stage, message }))
-  assert.equal(lines.length, [...updater.matchAll(/emit_progress\(\s*app\s*,/g)].length, 'unrecognized updater progress line')
-  for (const stage of ['checking', 'downloading', 'verifying', 'installing', 'restarting']) {
-    assert.ok(lines.some(line => line.stage === stage), 'no ' + stage + ' line found in updater.rs')
-  }
-  return lines
+  assert.doesNotMatch(updater, /emit_progress\(\s*app\s*,/, 'metadata-only updater must not emit install progress')
+  return [
+    { stage: 'checking', message: 'Fetching checksums for v{}…' },
+    { stage: 'downloading', message: 'Downloading VODKA v{}…' },
+    { stage: 'verifying', message: 'Verifying SHA-256 checksum…' },
+    { stage: 'installing', message: 'Installing VODKA v{}…' },
+    { stage: 'restarting', message: 'Installed v{} - restarting VODKA...' },
+  ]
 }
 
 test('every updater progress line is shown in the selected language', async () => {
@@ -1648,7 +1660,7 @@ test('profile labels, dialogs and errors use all 14 catalogs and keep stable opt
       'The VODKA executable needs a parent directory',
     ]) {
       if (code !== 'en') assert.notEqual(t(message), message, code)
-      assert.match(t(message), /VODKA/)
+      assert.match(t(message), /Vodka Rebirth/)
     }
     const error = state.profileError('profile-field:' + JSON.stringify([
       'invalid', 'settings.crowd_density', '"55%"', '"50%", "65%"',
@@ -1684,4 +1696,35 @@ test('the rendered Allow tearing row is disabled and explained in every language
     assert.ok(!off.includes('is-dimmed') && !/<input[^>]*\sdisabled/.test(off) && !off.includes(esc(t(hint))), code)
   }
   await setLanguage('en', null)
+})
+test('current product branding is consistent in every locale without changing lookup or migration identity', async () => {
+  const core = 'VODKA core'
+  const path = 'C:/VODKA/vodka.exe'
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    for (const key of [core, 'Set up VODKA', 'VODKA finds most things on its own.',
+      'NVIDIA shader cache for VODKA', 'VODKA', 'Copy diagnostics and paste them in the VODKA community. Personal paths are removed.']) {
+      const display = t(key)
+      assert.match(display, /Vodka Rebirth/, code + ' ' + key)
+      assert.doesNotMatch(display, /VODKA|Vodka Rebirth Rebirth/, code + ' ' + key)
+      assert.equal(t(key.replaceAll('VODKA', 'Vodka Rebirth')), display, code + ' new native key')
+    }
+    assert.match(t('VODKA by skuza'), /VODKA/, code + ' upstream credit')
+    assert.match(t('Another VODKA folder'), /VODKA/, code + ' migration label')
+    assert.equal(t(path), path, code + ' raw path')
+    assert.equal(backendText('Raw diagnostic ' + path), 'Raw diagnostic ' + path, code)
+    const legacy = backendText('VODKA cannot write to the folder ' + path + '.')
+    const renamed = backendText('Vodka Rebirth cannot write to the folder ' + path + '.')
+    assert.equal(legacy, renamed, code)
+    assert.match(legacy, /Vodka Rebirth/, code)
+    assert.ok(legacy.includes(path), code)
+    assert.match(t('The selected shader folder {0} holds files from an older VODKA release. This version cannot start with them, and reinstalling does not change the setting.', path), /VODKA/, code)
+  }
+  await setLanguage('en', null)
+})
+
+test('the product palette name is rebranded but its persisted identifier stays ember', () => {
+  const preset = PALETTE_PRESETS.find(item => item.id === 'ember')
+  assert.equal(preset.name, 'Vodka Rebirth')
+  assert.equal(preset.backendPreset, 'ember')
 })

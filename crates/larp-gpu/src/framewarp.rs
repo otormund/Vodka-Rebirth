@@ -254,6 +254,7 @@ fn backend_blocker(dll_present: bool, failed: bool) -> Option<WarpState> {
 
 /// The reason with the conditions that hold regardless of the last frame.
 fn current_state() -> WarpState {
+    if crate::rebirth_experimental::fg_conflict() { return WarpState::BlockedByFg; }
     if let Some(reason) = backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)) {
         return reason;
     }
@@ -299,7 +300,7 @@ fn camera_tuning() -> &'static CameraTuning {
     ENV_INIT.get_or_init(|| {
         TRACE.store(std::env::var("LARP_FRAME_WARP_TRACE").as_deref() == Ok("1"), Ordering::Relaxed);
         let with_fg = std::env::var("LARP_FRAME_WARP_WITH_FG").ok();
-        WITH_FG.store(switch(with_fg.as_deref(), true), Ordering::Relaxed);
+        WITH_FG.store(!crate::rebirth_experimental::is_public() && switch(with_fg.as_deref(), true), Ordering::Relaxed);
         if let Ok(v) = std::env::var("LARP_FRAME_WARP_MAX_DEG")
             && let Ok(deg) = v.trim().parse::<f32>()
             && deg.is_finite()
@@ -331,10 +332,15 @@ fn camera_tuning() -> &'static CameraTuning {
 
 /// Selected only by the manual frame_warp entry in settings.ini.
 pub fn set_mode(mode: Mode) {
+    let mode = if crate::rebirth_experimental::latewarp_permitted() { mode } else {
+        if mode != Mode::Off { tracing::warn!("Frame Warp requires explicit signed runtime consent before Play"); }
+        Mode::Off
+    };
     init_from_env();
     let _publication = TIMING_PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
     let prev = MODE.swap(mode as u8, Ordering::AcqRel);
     if prev != mode as u8 {
+        crate::rebirth_experimental::invalidate_proof(Some(crate::rebirth_experimental::SignedLane::Latewarp));
         GENERATION.fetch_add(1, Ordering::AcqRel);
         tracing::info!(mode = mode.label(), "frame warp: mode changed");
         // Each frame states its own reason again; sticky failures stay.
@@ -367,7 +373,8 @@ pub fn active() -> bool {
 /// Whether `dlssfg::dispatched` should capture depth + camera inputs for Frame Warp.
 #[inline]
 pub(crate) fn wants_inputs() -> bool {
-    active() && backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)).is_none()
+    active() && !crate::rebirth_experimental::fg_conflict()
+        && backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)).is_none()
 }
 
 /// Whether Frame Warp should also warp the HUDless frame when DLSS FG / MFG is on.
@@ -464,6 +471,9 @@ impl OverlayStats {
         match self.state {
             WarpState::MissingDll => "nvngx_latewarp.dll missing (Launcher -> Get Runtimes or copy to dlss/)".to_owned(),
             WarpState::NgxFailed => "NVIDIA Reflex 2 unavailable: NGX feature 15 failed (see log)".to_owned(),
+            WarpState::BlockedByFg if crate::rebirth_experimental::is_public() => {
+                "Paused: Frame Warp requires frame generation off".to_owned()
+            }
             WarpState::BlockedByFg if !self.with_fg => {
                 "Paused: frame generation is on and LARP_FRAME_WARP_WITH_FG=0".to_owned()
             }
@@ -490,6 +500,9 @@ pub(crate) fn overlay_stats() -> Option<OverlayStats> {
 
 /// Live status string for the in-game F10 menu.
 pub fn status() -> String {
+    if !crate::rebirth_experimental::latewarp_permitted() {
+        return "Frame Warp requires signed runtime consent before Play".to_owned();
+    }
     overlay_stats().map(|s| s.status()).unwrap_or_default()
 }
 
@@ -1418,6 +1431,10 @@ pub fn latewarp_dll_path() -> Option<PathBuf> {
 }
 
 fn latewarp_dll() -> Option<&'static Path> {
+    // No implicit local, inherited or OTA discovery in the public core.
+    if crate::rebirth_experimental::is_public() {
+        return crate::rebirth_experimental::latewarp_path();
+    }
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOUND
         .get_or_init(|| {
@@ -1514,6 +1531,9 @@ impl NgxLatewarpState {
     }
 
     fn allocate(dll: &Path) -> Option<Self> {
+        if crate::rebirth_experimental::is_public() && !crate::dlss::has_experimental_model_dir(dll) {
+            return None;
+        }
         let ngx = crate::dlss::ngx()?;
         let _guard = crate::dlss::lock();
         let mut params = std::ptr::null_mut();
@@ -2158,7 +2178,11 @@ pub(crate) fn record_warp(
     if mode() == Mode::Off {
         return None;
     }
-    if path != WarpPath::Direct && !WITH_FG.load(Ordering::Relaxed) {
+    if !crate::rebirth_experimental::host_allowed(host, crate::rebirth_experimental::SignedLane::Latewarp) {
+        note(WarpState::NgxFailed);
+        return None;
+    }
+    if crate::rebirth_experimental::fg_conflict() || (path != WarpPath::Direct && !WITH_FG.load(Ordering::Relaxed)) {
         SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
         note(WarpState::BlockedByFg);
         return None;

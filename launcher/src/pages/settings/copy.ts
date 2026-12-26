@@ -154,7 +154,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   resolution: { label: 'Resolution', impact: { GPU: 3, VRAM: 2 } },
   ultrawide: {
     label: 'Ultrawide options (uw-options.ini)',
-    description: 'Native display size with FOV/HUD options from uw-options.ini. Applies with Resolution set to Auto.',
+    description: 'Ultrawide mode is unavailable in this build. Turn it off to continue.',
   },
   noLetterbox: {
     label: 'Remove letterboxing',

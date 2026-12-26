@@ -11,7 +11,7 @@ import { state } from '../state'
 import { esc } from '../ui'
 import { views } from '../views'
 import { refineFailureNotice } from './logs'
-import { importSaveSource, refreshSaveSources, useSaveSource } from './saves'
+import { importSaveSource, refreshSaveSources, runSaveAction } from './saves'
 import { saveDate, slotCount } from './saves/confirm'
 import './first-run.css'
 
@@ -20,7 +20,7 @@ type Step = 'done' | 'now' | 'later'
 type PickPath = (key: SetupPath) => Promise<boolean | undefined>
 type Prepare = (kind: 'shaders') => Promise<void>
 
-let saves: { destination: string; result: ImportResult | null; used?: boolean } | undefined
+let saves: { destination: string; result: ImportResult | null } | undefined
 let pathError: { key: SetupPath; message: string } | undefined
 let importError: { destination: string; message: string } | undefined
 let prepareError: string | undefined
@@ -144,17 +144,16 @@ function savesStep(): string {
     const result = saves.result
     const summary = result
       ? tx('Imported {0}.', slotCount(result.slots)) + (result.backupId ? ' ' + tx('A backup was kept.') : '')
-      : saves.used ? tx('Using the saves in {0}.', dataDir) : tx('Skipped.')
+      : tx('Skipped.')
     return step(3, 'done', title, `<small role="status">${summary}</small>`)
   }
-  const sources = state.saveSources?.filter(src => src.slots && src.dataDir !== dataDir) ?? []
+  const sources = state.saveSources?.filter(src => src.chosen && src.slots && src.dataDir !== dataDir) ?? []
   const disabled = setupBlocked('import') ? ' disabled' : ''
   const skip = `<button type="button" class="btn sm ghost" id="setup-skip" data-onboard="skip"${setupBlocked('skip') ? ' disabled' : ''}>${tx('Skip')}</button>`
   const importing = state.setupBusy === 'saves-preview' || state.setupBusy === 'saves-import'
-  const use = !!sources.length && !sources[0].importable
   const error = importError?.destination === dataDir ? importError.message : state.saveSourcesNotice?.text
   let detail = ''
-  let actions = skip
+  let actions = skip + `<button type="button" class="btn sm" id="setup-browse-saves" data-onboard="browse-saves"${disabled}>${icons.folder}${tx('Pick folder')}</button>`
   if (importing) {
     detail = `<small role="status" id="setup-import-status">${state.setupBusy === 'saves-preview' ? tx('Checking…') : tx('Importing saves…')}</small>`
   } else if (sources.length) {
@@ -166,15 +165,16 @@ function savesStep(): string {
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
-    if (use) detail += `<small>${tx('Import is only possible while the folder in use has no saves. You can use the other folder instead.')}</small>`
-    actions += `<button type="button" class="btn sm primary" id="setup-import" data-onboard="${use ? 'use' : 'import'}" data-destination="${esc(dataDir)}"
-      data-source="${esc(sources[0].dataDir)}"${disabled}>${use ? tx('Use this folder') : tx('Import…')}</button>`
+    const chosen = sources.find(src => src.dataDir === selectedSource) ?? sources[0]
+    if (!chosen.importable) detail += `<small>${tx('Import is only possible while the folder in use has no saves.')}</small>`
+    if (sources.some(src => src.importable)) actions += `<button type="button" class="btn sm primary" id="setup-import" data-onboard="import" data-destination="${esc(dataDir)}"
+      data-source="${esc(chosen.dataDir)}"${disabled}>${tx('Import…')}</button>`
   } else if (state.saveSources === null) {
     detail = `<small role="status">${tx('Looking for saves…')}</small>`
   } else if (error) {
     actions += `<button type="button" class="btn sm" data-onboard="retry"${disabled}>${tx('Try again')}</button>`
   } else {
-    detail = `<small>${tx('No other saves found.')}</small>`
+    detail = `<small>${tx('Pick folder')}</small>`
   }
   return step(3, 'now', title, detail + (error ? errorLine(error) : ''), actions)
 }
@@ -292,20 +292,17 @@ export async function runFirstRunAction(button: HTMLButtonElement, pick: PickPat
     importError = undefined
     await refreshSaveSources()
     redrawSetup('setup-import')
-  } else if ((action === 'import' || action === 'use') && button.dataset.destination === destination) {
+  } else if (action === 'browse-saves') {
+    importError = undefined
+    await runSaveAction('saves-browse')
+    redrawSetup('setup-browse-saves')
+  } else if (action === 'import' && button.dataset.destination === destination) {
     const source = el<HTMLSelectElement>('setup-source')?.value ?? button.dataset.source
     const src = state.saveSources?.find(item => item.dataDir === source)
-    if (!src) return
+    if (!src?.chosen || !src.checked || !src.importable) return
     selectedSource = source
     importError = undefined
     const before = state.notice
-    if (action === 'use') {
-      const used = await useSaveSource(src)
-      const message = used ? undefined : takeStepError(before)
-      if (used) saves = { destination: src.dataDir, result: null, used }
-      else if (message) importError = { destination, message }
-      return redrawSetup(used ? 'setup-prepare' : 'setup-import')
-    }
     const result = await importSaveSource(src)
     if (destination !== state.config.paths.dataDir) return
     if (result) saves = { destination, result }

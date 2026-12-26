@@ -16,6 +16,11 @@ name = "vodka-playtest"
 path = "src/playtest_main.rs"
 required-features = ["rebirth-playtest"]
 
+[[bin]]
+name = "vodka-qa"
+path = "src/qa_main.rs"
+required-features = ["rebirth-local-qa"]
+
 [dependencies]
 rebirth-playgate = { path = "../../crates/rebirth-playgate", optional = true }
 larp-core.workspace = true
@@ -30,14 +35,18 @@ mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
+serde_json = "1"
 clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
 tracing.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_Shell"] }
 [features]
 rebirth-playtest = ["dep:rebirth-playgate", "larp-gpu/rebirth-present"]
+rebirth-local-qa = []
 replay = ["larp-gpu/replay"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.

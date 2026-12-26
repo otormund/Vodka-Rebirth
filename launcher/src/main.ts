@@ -5,6 +5,7 @@ import { fovSetting, hdrSliderFields, percentageKeys, titleSwitchOff } from './c
 import { refreshDisplays } from './displays'
 import { dropdownTarget, installDropdowns } from './dropdown'
 import { setNotice } from './feedback'
+import { refreshExperimentalActivation } from './experimental-runtime'
 import { setLanguage, t } from './i18n'
 import { type ModChange } from './mods'
 import { firstRunProcessChanged, runFirstRunAction } from './pages/first-run'
@@ -66,6 +67,7 @@ import { applyUiScale, writeUiScale } from './scale'
 import {
   app,
   applyTokenColorChange,
+  checkForUpdates,
   changeLanguage,
   drawPaletteDrawer,
   drawUpdateUi,
@@ -101,6 +103,7 @@ import {
 } from './types'
 import { navigationIndex } from './ui'
 import { invoke } from '@tauri-apps/api/core'
+import { HEALTH_MARKER, runHealthFrontend } from './update-health'
 import { listen } from '@tauri-apps/api/event'
 import './mods.css'
 import './theme.css'
@@ -133,7 +136,7 @@ function wireEvents(): void {
       }
       if (!button && !target.closest('label, input, select, .picker')) row.querySelector<HTMLButtonElement>('.sub-link')?.click()
     }
-    if (!button || (state.updateInstalling && !button.closest('.win-controls'))) return
+    if (!button || ((state.updateInstalling || state.stateRootChanging) && !button.closest('.win-controls'))) return
 
     try {
       if (button.dataset.rowReset !== undefined) document.querySelector<HTMLButtonElement>('.focused .revert-btn, .focused [data-clear-path]')?.click()
@@ -263,7 +266,7 @@ function wireEvents(): void {
   })
 
   app.addEventListener('change', event => {
-    if (state.updateInstalling) return
+    if (state.updateInstalling || state.stateRootChanging) return
     const target = event.target as HTMLInputElement | HTMLSelectElement
     if (target.dataset.profileSelect !== undefined) {
       const form = el('new-profile')
@@ -327,7 +330,7 @@ function wireEvents(): void {
   })
 
   app.addEventListener('input', event => {
-    if (state.updateInstalling) return
+    if (state.updateInstalling || state.stateRootChanging) return
     const target = event.target as HTMLInputElement
 
     if (target.dataset.path === 'cacheDir') {
@@ -389,7 +392,7 @@ function wireEvents(): void {
     'keydown',
     event => {
       state.capturedButton = null
-      if (state.updateInstalling || (event.target instanceof Element && event.target.closest('dialog'))) return
+      if (state.updateInstalling || state.stateRootChanging || (event.target instanceof Element && event.target.closest('dialog'))) return
       if (state.capturingBind) {
         if (event.key !== 'Escape' && event.target instanceof Element && event.target.closest('#notice button')) return
         event.preventDefault()
@@ -552,8 +555,12 @@ async function refreshSetup(): Promise<void> {
 }
 
 function handleProcessStatus(payload: DiagnosticStatus): void {
-  const wasActive = !!state.process?.active
+  const previous = state.process
+  const wasActive = !!previous?.active
   state.process = payload
+  if (state.tab === 'System' && state.subTab === 'Runtimes' &&
+      (wasActive !== payload.active || previous?.kind !== payload.kind ||
+       previous?.workingExperimentalRuntime !== payload.workingExperimentalRuntime)) renderPane()
   if (state.tab === 'Mods' && wasActive !== state.process.active) renderPane()
   if (state.process.active && !wasActive) {
     resetLiveMetrics(state.process.kind)
@@ -645,7 +652,9 @@ async function main(): Promise<void> {
   void refreshSettings()
   void refreshBindings()
   if (state.config.paths.larpExe) void refreshRuntimes(false)
+  if (state.boot.platform?.experimentalRuntimeImport === true) void refreshExperimentalActivation(false)
   drawUpdateUi()
+  if (state.boot.platform?.updateConfigured === true) void checkForUpdates(false)
 
   // Keep the Play checklist visible while recommendations load in the background.
   // Legacy PC setup changed global driver profiles; no automatic probe in Rebirth.
@@ -671,7 +680,18 @@ async function detectHardware(): Promise<void> {
   }
 }
 
-void main().catch(error => {
+// Only the isolated native health window injects this marker. Never fall
+// back to ordinary bootstrap, hardware/runtime checks or QuickPlay on error.
+if (Object.hasOwn(globalThis, HEALTH_MARKER)) {
+  const marker = (globalThis as unknown as Record<string, unknown>)[HEALTH_MARKER]
+  void runHealthFrontend(marker, {
+    document,
+    locationHref: window.location.href,
+    cssValue: name => getComputedStyle(document.documentElement).getPropertyValue(name),
+    invoke,
+  }).catch(error => console.error('Private update health frontend failed', error))
+} else {
+  void main().catch(error => {
   if (el('notice')) setNotice(error, true)
   else {
     // Bootstrap can fail before the config needed by mountShell exists.
@@ -687,4 +707,5 @@ void main().catch(error => {
     app.replaceChildren(notice)
   }
   playBrandIntro()
-})
+  })
+}

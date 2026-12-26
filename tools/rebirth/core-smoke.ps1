@@ -21,7 +21,9 @@ function Get-CoreSmokeCases([string]$Exe,[string]$Absent) {
 }
 function Assert-CoreSmokeResult([string]$Name,[int]$ExitCode,[string]$Output,[string]$State,[string]$Exe){
     if($Name -in 'run-blocked','prepare-blocked'){
-        if($ExitCode -eq 0 -or $Output -notmatch 'Rebirth 0\.0\.1 permits only offline inspection\.'){throw "Did not observe the foundation deny gate: $Name ($ExitCode)."}
+        # Unsigned development builds have no trust key; signed release smoke
+        # deliberately uses a disposable profile, not the real token root.
+        if($ExitCode -eq 0 -or $Output -notmatch '(No authenticated Rebirth release is configured; use its paired launcher|Public launch requires the canonical Rebirth state root)'){throw "Did not observe the public-launch deny gate: $Name ($ExitCode)."}
         return
     }
     if($ExitCode -ne 0){throw "Inspection failed: $Name ($ExitCode)."}

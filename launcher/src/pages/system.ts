@@ -1,5 +1,6 @@
 import { renderRunnerSetup, setupReport } from '../runner-settings'
 import { backendText } from '../backend-text'
+import { confirmAction } from '../confirm'
 import { icons } from '../controls'
 import { setNotice } from '../feedback'
 import { applyPresetSettings, consoleProfileEdit } from '../graphics-presets'
@@ -24,8 +25,10 @@ import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { clearTrimUndo } from '../vram-fit'
 import { confirmSetupPreview, renderSetupGuide, setupOutcomeText } from './setup-review'
+import { nvProfileBody, nvProfileOutcome, type NvProfilePreview, type NvProfileOutcome } from './nvprofile-review'
 import { invoke } from '@tauri-apps/api/core'
-import { open } from '@tauri-apps/plugin-dialog'
+import { officialRuntimeOffer } from '../official-runtime'
+import { renderExperimentalRuntimes } from '../experimental-runtime'
 
 import './system.css'
 
@@ -43,6 +46,7 @@ function runtimeDot(status: string): string {
 
 function renderRuntimeRow(pkg: Package): string {
   const id = esc(pkg.id)
+  const offer = officialRuntimeOffer(pkg.id)
   const status = state.runtimeProgress?.id === pkg.id ? 'Downloading' : pkg.status
   const unavailable = !state.config.paths.larpExe || state.runtimeLoading
   return `
@@ -53,17 +57,17 @@ function renderRuntimeRow(pkg: Package): string {
           <h3 class="runtime-title" id="package-${id}">${tx(pkg.title)}</h3>
         </div>
         ${pkg.detail && pkg.detail !== pkg.title ? `<p class="runtime-detail">${tx(pkg.detail)}</p>` : ''}
+        ${offer ? '' : `<p class="runtime-files-note">${tx('This component is not offered for download in this build.')}</p>`}
         ${pkg.missing.length ? `<p class="runtime-files-note">${tx('Missing: {0}', pkg.missing.join(', '))}</p>` : ''}
         ${pkg.mismatched.length ? `<p class="runtime-files-note">${tx('SHA-256 differs: {0}', pkg.mismatched.join(', '))}</p>` : ''}
       </div>
       <div class="runtime-actions" role="group" aria-labelledby="package-${id}">
         <span class="component-status" id="badge-${id}" data-status="${esc(status)}">${renderRuntimeBadgeHtml(status)}</span>
-        ${pkg.status !== 'Verified' ? `<button type="button" class="btn sm ${pkg.status === 'Installed' ? 'primary' : ''}" data-runtime="${id}" data-unavailable="${unavailable}">
+        ${offer && pkg.status !== 'Verified' ? `<button type="button" class="btn sm ${pkg.status === 'Installed' ? 'primary' : ''}" data-runtime="${id}" data-unavailable="${unavailable}">
           ${pkg.status === 'Installed' ? tx('Repair') : icons.download + tx('Install')}
         </button>` : ''}
         <button type="button" class="btn sm ghost icon-only component-more" id="more-${id}" popovertarget="actions-${id}" aria-label="${tx('More actions for {0}', t(pkg.title))}">⋯</button>
         <div popover="auto" id="actions-${id}" class="component-menu" role="group" aria-labelledby="package-${id}">
-          <button type="button" class="btn sm ghost" data-runtime="import" data-package="${id}" data-unavailable="${unavailable}">${icons.upload}${tx('Import file…')}</button>
           <button type="button" class="btn sm ghost" data-open-runtime-folder="${id}"${!larpRootDir() ? ' disabled' : ''}>${icons.folder}${tx('Open folder')}</button>
         </div>
       </div>
@@ -81,18 +85,24 @@ function renderRuntimeRow(pkg: Package): string {
 
 function renderRuntimes(): string {
   const root = larpRootDir()
-  const { recommended, optional, pending, verified } = selectedRuntimes()
+  const plan = selectedRuntimes()
+  const recommended = plan.recommended.filter(pkg => !!officialRuntimeOffer(pkg.id))
+  const optional = plan.optional.filter(pkg => !!officialRuntimeOffer(pkg.id))
+  const pending = recommended.filter(pkg => pkg.status !== 'Verified')
+  const verified = recommended.length - pending.length
   const ready = !!root && state.runtimesChecked && !state.runtimeLoading
   return `<div id="runtime-section" class="runtimes-stack">
     <div class="card-head">
       <h2 class="card-title">${tx('Runtimes')}</h2>
       <button type="button" class="btn sm" id="verify-runtimes" data-action="refresh-runtimes"${!root || state.runtimeBusy || !!state.runtimeAuto?.active || state.runtimeLoading ? ' disabled' : ''}>${icons.shieldCheck}${tx('Verify all runtimes')}</button>
     </div>
+    <p class="runtime-detail">${state.boot?.platform?.experimentalRuntimeImport === true
+      ? tx('Install audited components individually. Automatic downloads are not available.')
+      : tx('Install audited components individually. Automatic downloads and file import are not available.')}</p>
     ${recommended.length ? `<section aria-labelledby="recommended-heading">
       <div class="card-head">
         <h2 class="card-title" id="recommended-heading">${tx('Recommended for your GPU')}</h2>
         <span class="component-status" data-status="${!pending.length && ready ? 'Verified' : ''}">${state.runtimeLoading ? tx('Checking…') : tx('{0}/{1} Verified', verified, recommended.length)}</span>
-        ${pending.length && ready ? `<button type="button" class="btn sm" data-runtime="all">${icons.download}${tx('Install recommended')}</button>` : ''}
       </div>
       ${recommended.map(renderRuntimeRow).join('')}
     </section>` : ''}
@@ -102,6 +112,7 @@ function renderRuntimes(): string {
     </section>` : ''}
     ${!state.packages.length ? `<div class="empty-state">${state.runtimeLoading ? tx('Verifying local runtime SHA-256 digests…')
       : root ? tx('No components found. Recheck all to try again.') : tx('Check the VODKA core in Settings → Launcher → Folders first.')}</div>` : ''}
+    ${state.boot?.platform?.experimentalRuntimeImport === true ? renderExperimentalRuntimes() : ''}
     ${root ? `<div class="runtimes-dir">
       <bdi dir="ltr" class="runtimes-dir-text" title="${esc(root)}">${esc(root)}</bdi>
       <button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="${tx('Copy runtime folder path')}" aria-label="${tx('Copy runtime folder path')}">${icons.copy}</button>
@@ -146,25 +157,35 @@ function drawRuntimeProgress(): void {
   }
   const verify = el<HTMLButtonElement>('verify-runtimes')
   if (verify) verify.disabled = state.runtimeBusy || !!state.runtimeAuto?.active || state.runtimeLoading || !larpRootDir()
-  for (const pkg of state.packages) {
-    const slot = el('progress-' + pkg.id)
-    const badge = el('badge-' + pkg.id)
-    const dot = el('rt-dot-' + pkg.id)
+  // Experimental files occupy separate rows and have their own staged state.
+  // Reuse this exact progress presentation, but never read their legacy install
+  // inventory as proof that a staged component is loaded or functioning.
+  const rows = [
+    ...state.packages.map(pkg => ({ id: pkg.id, domId: pkg.id, status: pkg.status, experimental: false })),
+    ...(state.experimentalImports ?? []).map(row => ({
+      id: row.id, domId: 'experimental-' + row.id, status: '', experimental: true,
+    })),
+  ]
+  for (const pkg of rows) {
+    const slot = el('progress-' + pkg.domId)
+    const badge = el('badge-' + pkg.domId)
+    const dot = el('rt-dot-' + pkg.domId)
     if (!slot || !badge) continue
 
     const update = state.runtimeProgress
-    const action = badge.parentElement?.querySelector<HTMLButtonElement>(':scope > [data-runtime]')
+    const action = badge.parentElement?.querySelector<HTMLButtonElement>(pkg.experimental
+      ? ':scope > [data-action="download-experimental-runtime"]' : ':scope > [data-runtime]')
     if (action) action.hidden = pkg.status === 'Verified' || (update?.id === pkg.id)
-    if (update?.id === pkg.id) {
+    if (update?.id === pkg.id && (!pkg.experimental || state.experimentalImportPending && state.runtimeBusy)) {
       slot.hidden = false
       badge.dataset.status = 'Downloading'
-      badge.innerHTML = renderRuntimeBadgeHtml('Downloading')
+      badge.innerHTML = pkg.experimental ? tx('Downloading') : renderRuntimeBadgeHtml('Downloading')
       if (dot) dot.className = 'dot live'
 
-      const labelEl = el('progress-label-' + pkg.id)
-      const pctEl = el('progress-pct-' + pkg.id)
-      const track = el('progress-track-' + pkg.id)
-      const fill = el('progress-fill-' + pkg.id)
+      const labelEl = el('progress-label-' + pkg.domId)
+      const pctEl = el('progress-pct-' + pkg.domId)
+      const track = el('progress-track-' + pkg.domId)
+      const fill = el('progress-fill-' + pkg.domId)
 
       const sizeText = update.total
         ? `${formatBytes(update.bytes)} / ${formatBytes(update.total)}`
@@ -183,6 +204,8 @@ function drawRuntimeProgress(): void {
       }
     } else {
       slot.hidden = true
+      // Experimental idle labels are computed by their staged/status renderer.
+      if (pkg.experimental) continue
       badge.dataset.status = pkg.status
       badge.innerHTML = renderRuntimeBadgeHtml(pkg.status)
       if (dot) {
@@ -282,39 +305,63 @@ async function installRuntimeIds(ids: string[], trigger?: import('../runtime-aut
   }
 }
 
-async function runRuntimeAction(act: string, id?: string): Promise<void> {
+async function runRuntimeAction(act: string, _id?: string): Promise<void> {
   if (state.runtimeBusy || state.runtimeAuto?.active || state.setupBusy || state.updateInstalling || isBusyProcess() || !state.config.paths.larpExe) return
-  if (act !== 'import') {
-    await installRuntimeIds(act === 'all' ? selectedRuntimes().pending.map(pkg => pkg.id) : [act])
+  const offer = officialRuntimeOffer(act)
+  if (!offer) {
+    setNotice(t(act === 'all' || act === 'import'
+      ? state.boot?.platform?.experimentalRuntimeImport === true
+        ? 'Install audited components individually. Automatic downloads are not available.'
+        : 'Install audited components individually. Automatic downloads and file import are not available.'
+      : 'This component is not offered for download in this build.'), true)
     return
   }
-  const larpExe = state.config.paths.larpExe
-  const selection = await open({
-    title: t('Import runtime files'),
-    multiple: true,
-    filters: [{ name: t('Runtime files'), extensions: ['dll', 'zip', 'nupkg', 'txt'] }],
-  })
-  const files = Array.isArray(selection) ? selection : selection ? [selection] : []
-  if (!id || !files.length || state.runtimeBusy || state.runtimeAuto?.active || state.setupBusy || state.updateInstalling || isBusyProcess() ||
-      larpExe !== state.config.paths.larpExe) return
 
-  state.runtimeAuto?.retry([id])
+  // Each explicit click reviews the fixed vendor terms; no batch or automatic
+  // path enters here, and the IPC only accepts the exact audited package ID.
+  const larpExe = state.config.paths.larpExe
+  const reviewedRequest = state.runtimeRequest
+  const body = act === 'dlss' ? `
+    <p>${tx('Review the NVIDIA RTX SDKs License before continuing.')}</p>
+    <button type="button" class="link-btn" data-link="dlss-license">${tx('Read the NVIDIA RTX SDKs License')}</button>
+    <p role="alert"></p>
+    <p>${tx('Download the official DLSS Super Resolution runtime (about 56 MiB), verify its checksums and install it beside this Rebirth core only:')}</p>` : `
+    <p>${tx('Review the official license terms before continuing.')}</p>
+    ${offer.links.map(([alias, name]) => `<p><button type="button" class="link-btn" data-link="${esc(alias)}">${alias === 'streamline-release'
+      ? tx('Read the official release and SDK notices') : tx('Read license: {0}', name)}</button></p>`).join('')}
+    <p role="alert"></p>
+    ${act === 'streamline' ? `<p>${tx('Review the accompanying DLSS, Reflex and third-party SDK licenses.')}</p>` : ''}
+    <p>${tx('Download the official runtime (about {0} MB), verify its pinned checksums and install it beside this Rebirth core only:', offer.sizeMB)}</p>`
+  const accepted = await confirmAction(offer.product, body + `<p><bdi dir="ltr">${esc(larpExe)}</bdi></p>`, t('Accept license and install'))
+  if (!accepted) return
+  if (larpExe !== state.config.paths.larpExe || reviewedRequest !== state.runtimeRequest ||
+      state.runtimeBusy || state.runtimeAuto?.active || state.setupBusy || state.updateInstalling || isBusyProcess()) {
+    setNotice(t('Something changed since the preview, so nothing was changed. Review it again.'), true)
+    return
+  }
+
   state.runtimeBusy = true
   const request = ++state.runtimeRequest
   state.runtimeLoading = false
-  state.runtimeProgress = { id, message: 'Preparing…', bytes: 0, total: null }
-  views.updateChrome()
-  drawRuntimeProgress()
+  state.runtimeProgress = { id: act, message: t('Installing {0}…', t(state.packages.find(p => p.id === act)?.title ?? offer.product)), bytes: 0, total: null }
   setNotice()
   try {
-    const packages = await invoke<Package[]>('import_runtime', { larpExe, id, files })
+    if (state.tab === 'Settings' && (state.settingsTab === 'graphics' || state.search || state.changedOnly)) {
+      views.refreshSettingsViewPreservingFocus()
+    } else views.updateChrome()
+    drawRuntimeProgress()
+    const packages = act === 'dlss'
+      ? await invoke<Package[]>('install_dlss_sr', { larpExe, licenseAccepted: true })
+      : await invoke<Package[]>('install_official_runtime', { larpExe, runtimeId: act, licenseAccepted: true })
     if (request !== state.runtimeRequest || larpExe !== state.config.paths.larpExe) return
     state.packages = packages
     state.runtimesChecked = true
-    setNotice(t('Verified and imported runtime files.'))
+    setNotice(t('Runtime installation complete.'))
   } catch (error) {
-    setNotice(error, true)
-    if (request === state.runtimeRequest) await refreshRuntimes(false)
+    if (request === state.runtimeRequest && larpExe === state.config.paths.larpExe) {
+      await refreshRuntimes(false)
+      setNotice(error, true)
+    }
   } finally {
     finishRuntimeInstall()
   }
@@ -381,12 +428,23 @@ function updateSetupBadge(): void {
 }
 
 async function applySetupFix(id: string): Promise<boolean> {
+  // These actions are an explicit user click, not an OS or driver repair.
+  if (!['preset', 'driver', 'shader-folder'].includes(id)) {
+    state.setupResults[id] = t('Status unavailable')
+    return false
+  }
+  if (state.setupBusy || state.setupLoading || state.updateInstalling || state.editingProfile || state.runtimeBusy || state.starting || state.process?.active) {
+    state.setupResults[id] = t('Stop the game or shader preparation before changing PC settings.')
+    return false
+  }
+  delete state.setupResults[id]
   state.setupBusy = id
   if (state.tab === 'System') views.renderPane()
   try {
     if (id === 'preset') {
       const preset = recommendedPreset()
-      if (preset) {
+      if (!preset) { state.setupResults[id] = t('Status unavailable'); return false }
+      {
         const { launch, settings } = consoleProfileEdit(preset.console)
         const previousConsole = state.config.launch.console
         const changedConsole = previousConsole !== preset.console
@@ -420,19 +478,27 @@ async function applySetupFix(id: string): Promise<boolean> {
     } else if (id === 'shader-folder') {
       // Only the setting changes. The old folder may be a mod someone still wants.
       delete state.setupResults[id]
-      await invoke<void>('check_bundled_shaders', { larpExe: state.config.paths.larpExe })
-      if (!await views.changePath('shaderReplace', '')) {
+      const larpExe = state.config.paths.larpExe
+      const shaderReplace = state.config.paths.shaderReplace
+      const profile = state.config.activeProfile
+      const revision = state.updateRevision
+      const setupRevision = state.setupRevision
+      const stillCurrent = () => state.config.paths.larpExe === larpExe && state.config.paths.shaderReplace === shaderReplace &&
+        state.config.activeProfile === profile && state.updateRevision === revision && state.setupRevision === setupRevision &&
+        state.setupBusy === id && !state.updateInstalling && !state.editingProfile && !state.runtimeBusy && !state.starting && !state.process?.active
+      await invoke<void>('check_bundled_shaders', { larpExe })
+      if (!stillCurrent()) {
+        state.setupResults[id] = t('Something changed since the preview, so nothing was changed. Review it again.')
+        return false
+      }
+      if (!await views.changePath('shaderReplace', '', stillCurrent)) {
         state.setupResults[id] = t('The shader folder setting was not changed. {0}', state.notice?.text ?? '')
         return false
       }
       state.setupResults[id] = t('VODKA now uses its bundled shaders. The old folder was kept.')
-    } else if (id === 'gpu') {
-      await invoke<void>('open_link', { name: 'larpcity-releases' })
     } else if (id === 'driver') {
+      // Open the fixed vendor page; do not download or install the driver.
       await invoke<void>('open_link', { name: 'nvidia-driver' })
-    } else {
-      if (['nvprofile', 'gpupref', 'shaders'].includes(id)) await state.runtimeAuto?.stop()
-      state.setupResults[id] = await invoke<string>('pc_fix', { config: state.config, id })
     }
     return true
   } catch (error) {
@@ -504,8 +570,66 @@ async function reviewSetupChange(id: string, restore: boolean): Promise<void> {
   setNotice(message.text, message.error)
 }
 
+/** Manual review, never a Health scan or bulk fix. */
+async function reviewNvProfile(): Promise<void> {
+  const id = 'nvprofile'
+  const blocked = () => !!(state.setupBusy || state.setupLoading || state.runtimeBusy || state.starting ||
+    state.updateInstalling || state.editingProfile || isBusyProcess())
+  if (blocked() || !state.config.paths.larpExe) return
+  const core = state.config.paths.larpExe
+  const revision = state.setupRevision
+  const updateRevision = state.updateRevision
+  const stillCurrent = () => core === state.config.paths.larpExe && revision === state.setupRevision &&
+    updateRevision === state.updateRevision && !blocked()
+  const busy = (value: string | null) => {
+    state.setupBusy = value
+    if (!value) state.runtimeAuto?.settled()
+    if (state.tab === 'System') views.renderPane()
+    else views.updateChrome()
+  }
+  let preview: NvProfilePreview
+  busy(id)
+  try {
+    preview = await invoke<NvProfilePreview>('nv_profile_preview', {})
+  } catch (error) {
+    state.setupResults[id] = String(error)
+    setNotice(backendText(String(error)), true)
+    return
+  } finally {
+    busy(null)
+  }
+  if (!stillCurrent()) {
+    setNotice(t('Something changed since the preview, so nothing was changed. Review it again.'), true)
+    return
+  }
+  if (!preview.needsChange) {
+    const message = t('The NVIDIA shader heap profile is already set. No change was needed.')
+    state.setupResults[id] = message
+    if (state.tab === 'System') views.renderPane()
+    setNotice(message)
+    return
+  }
+  if (!await confirmAction(t('Apply NVIDIA profile'), nvProfileBody(preview), t('Apply NVIDIA profile'))) return
+  if (!stillCurrent()) {
+    setNotice(t('Something changed since the preview, so nothing was changed. Review it again.'), true)
+    return
+  }
+  busy(id)
+  try {
+    const outcome = await invoke<NvProfileOutcome>('nv_profile_apply', { token: preview.token, acceptedRisk: true })
+    const message = nvProfileOutcome(outcome)
+    state.setupResults[id] = message.text
+    setNotice(message.text, message.error)
+  } catch (error) {
+    state.setupResults[id] = String(error)
+    setNotice(backendText(String(error)), true)
+  } finally {
+    busy(null)
+  }
+}
 async function applyAllSetupFixes(): Promise<void> {
   const fixable = state.setupChecks.filter(isBulkSetupFix)
+  if (!fixable.length) return
   const errors: string[] = []
   for (const check of fixable) {
     if (!await applySetupFix(check.id)) errors.push(backendText(state.setupResults[check.id]))
@@ -541,14 +665,16 @@ function renderSetupRow(check: SetupCheck): string {
   const busy = state.setupBusy === check.id
   const result = state.setupResults[check.id]
   const flags = [check.admin ? t('Admin') : '', check.reboot ? t('Restart') : ''].filter(Boolean)
-  const locked = state.setupBusy || state.setupLoading || state.runtimeBusy || state.starting ? ' disabled' : ''
+  const locked = state.setupBusy || state.setupLoading || state.runtimeBusy || state.starting || state.process?.active || state.updateInstalling || state.editingProfile ? ' disabled' : ''
   const id = esc(check.id)
+  // NVIDIA's explicit review is neither a generic fix nor a bulk operation.
+  const review = check.id === 'nvprofile' && state.config.paths.larpExe ? 'Apply NVIDIA profile' : check.review
   const actions = [
     check.fix ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${id}"${locked}>
           ${busy ? icons.refresh : ''}<span>${busy ? tx('Applying…') : tx(check.fix)}</span>
         </button>` : '',
-    check.review ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" id="setup-review-${id}" data-action="setup-review" data-fix="${id}"${locked}>
-          ${busy ? icons.refresh : icons.search}<span>${busy ? tx('Checking…') : tx(check.review)}</span>
+    review ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" id="setup-review-${id}" data-action="setup-review" data-fix="${id}"${locked}>
+          ${busy ? icons.refresh : icons.search}<span>${busy ? tx('Checking…') : tx(review)}</span>
         </button>` : '',
     check.restore ? `<button type="button" class="btn sm ghost" id="setup-restore-${id}" data-action="setup-restore" data-fix="${id}"${locked}>
           ${icons.revert}<span>${tx('Restore previous')}</span>
@@ -646,14 +772,16 @@ async function runSetupAction(name: string, triggerBtn?: HTMLButtonElement): Pro
     case 'setup-review':
     case 'setup-restore': {
       const id = triggerBtn?.dataset.fix ?? ''
-      if (id === 'pagefile' || id === 'dxr') await reviewSetupChange(id, name === 'setup-restore')
+      if (id === 'nvprofile' && name === 'setup-review' && state.setupChecks.some(c => c.id === 'nvprofile')) {
+        await reviewNvProfile()
+      } else if (id === 'pagefile' || id === 'dxr') await reviewSetupChange(id, name === 'setup-restore')
       break
     }
     case 'setup-shader-folder':
     case 'setup-fix': {
       // Notices offer the shader folder fix without a row of their own.
       const id = name === 'setup-shader-folder' ? 'shader-folder' : triggerBtn?.dataset.fix ?? ''
-      if (id) {
+      if (id === 'shader-folder' || (id === 'preset' || id === 'driver') && state.setupChecks.some(check => check.id === id && check.fix)) {
         const ok = await applySetupFix(id)
         await refreshPcChecks()
         if (state.setupResults[id] && (!ok || id === 'shader-folder' || state.setupChecks.some(c => c.id === id && c.status === 'ok'))) {

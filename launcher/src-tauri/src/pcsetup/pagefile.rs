@@ -821,7 +821,7 @@ pub(crate) fn pagefile_check(snapshot: &Snapshot) -> Check {
             "pagefile",
             TITLE,
             Status::Info,
-            "Set up in a way VODKA does not change automatically. Check it in the Windows Virtual memory settings.",
+            "Set up in a way Vodka Rebirth does not change automatically. Check it in the Windows Virtual memory settings.",
         )
         .guide("pagefile-manual"),
     };

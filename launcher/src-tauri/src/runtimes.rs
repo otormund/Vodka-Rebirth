@@ -13,6 +13,26 @@ use tauri::{AppHandle, Emitter};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
+#[cfg(windows)]
+pub(crate) mod rebirth_dlss;
+#[cfg(windows)]
+pub(crate) use rebirth_dlss::official as rebirth_official;
+
+#[cfg(windows)]
+pub(crate) use rebirth_dlss::experimental as rebirth_experimental;
+
+pub(crate) const EXPERIMENTAL_IDS: &[&str] = &["dlss-latewarp", "dlss-nr", "dlss-nr-compat", "dlss-int8", "mfg"];
+pub(crate) fn experimental_id(id: &str) -> bool { EXPERIMENTAL_IDS.contains(&id) }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExperimentalStatus {
+    pub id: &'static str,
+    pub state: &'static str,
+    pub files: Vec<&'static str>,
+}
+
+
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 const MAX_MEMBER: u64 = 192 * 1024 * 1024;
 const NR_DLL: &str = "nvngx_dlssnr.dll";
@@ -26,10 +46,32 @@ const NR_ARCHIVE: Source = Source::Archive {
     pin: Some("ccdaeed76f8a1cf4247909b11635b79aa23a727012a7baf867c8b4796f7488e4"),
 };
 
+#[derive(Clone, Copy)]
 struct Member {
     name: &'static str,
     in_archive: &'static str,
     sha256: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct InspectionMember {
+    member: Member,
+    max_bytes: u64,
+    exact_bytes: Option<u64>,
+}
+
+fn legacy_members(package: &Package) -> Vec<InspectionMember> {
+    package.members.iter().map(|member| InspectionMember {
+        member: *member, max_bytes: member.size_limit(), exact_bytes: None,
+    }).collect()
+}
+
+fn display_members(package: &Package) -> Vec<InspectionMember> {
+    #[cfg(windows)]
+    if let Some(approved) = rebirth_dlss::display_members(package.id) {
+        return approved;
+    }
+    legacy_members(package)
 }
 
 impl Member {
@@ -461,21 +503,32 @@ fn verify(actual: &str, expected: &str, file: &str) -> Result<()> {
 }
 
 fn status(root: &Path, package: &Package) -> Status {
+    status_with_members(root, package, &legacy_members(package))
+}
+
+fn status_with_members(root: &Path, package: &Package, members: &[InspectionMember]) -> Status {
+    #[cfg(windows)]
+    let (missing, mismatched) = rebirth_dlss::inspect_members(root, package.folder, members);
+    #[cfg(not(windows))]
+    let (missing, mismatched) = {
     let dir = root.join(package.folder);
     let mut missing = Vec::new();
     let mut mismatched = Vec::new();
-    for member in package.members {
+    for spec in members {
+        let member = &spec.member;
         let file = dir.join(member.name);
         if !file.is_file() {
             missing.push(member.name);
         } else if !File::open(file)
             .ok()
-            .and_then(|file| hash(file, member.size_limit()).ok())
+            .and_then(|file| hash(file, spec.max_bytes).ok())
             .is_some_and(|actual| actual.eq_ignore_ascii_case(member.sha256))
         {
             mismatched.push(member.name);
         }
     }
+        (missing, mismatched)
+    };
     let status = if !missing.is_empty() {
         State::Missing
     } else if !mismatched.is_empty() {
@@ -494,13 +547,32 @@ fn status(root: &Path, package: &Package) -> Status {
     }
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeIntegrity { Missing, Verified, Unverified }
+
+/// A pinned binary/manifest inventory result only; never a claim of live GPU
+/// feature support. Community packages are not accepted by this launch check.
+/// Partial installs and inaccessible/linked files are unverified, not absent.
+#[cfg(windows)]
+pub(crate) fn runtime_integrity(root: &Path, id: &str) -> Result<RuntimeIntegrity> {
+    ensure!(id == "dlss" || rebirth_official::allowed_id(id), "Runtime is outside the official Rebirth allowlist");
+    ensure!(root == crate::rebirth::root()?.join("install"), "Only the local Rebirth install is allowed");
+    let package = lookup(id)?;
+    let result = status(root, package);
+    Ok(if result.status == State::Verified { RuntimeIntegrity::Verified }
+        else if result.missing.len() == package.members.len() && result.mismatched.is_empty() { RuntimeIntegrity::Missing }
+        else { RuntimeIntegrity::Unverified })
+}
+
 pub fn list(root: Option<&Path>) -> Vec<Status> {
     PACKAGES
         .iter()
         .filter(|p| crate::platform::runtime_allowed(p.id))
         .map(|package| {
+            let members = display_members(package);
             if let Some(root) = root {
-                status(root, package)
+                status_with_members(root, package, &members)
             } else {
                 Status {
                     id: package.id,
@@ -508,7 +580,7 @@ pub fn list(root: Option<&Path>) -> Vec<Status> {
                     detail: package.detail,
                     folder: package.folder,
                     status: State::Missing,
-                    missing: package.members.iter().map(|file| file.name).collect(),
+                    missing: members.iter().map(|file| file.member.name).collect(),
                     mismatched: Vec::new(),
                 }
             }

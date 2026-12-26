@@ -78,6 +78,27 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VODKA_SOURCE_COMMIT");
     let commit = env::var("VODKA_SOURCE_COMMIT").unwrap_or_else(|_| "dev".into());
     println!("cargo:rustc-env=VODKA_SOURCE_COMMIT={commit}");
+    // Local developer QA is a distinct explicit Debug feature; ordinary
+    // Release builds cannot carry a private core pin or QA build marker.
+    for name in ["VODKA_LOCAL_QA_ID","VODKA_LOCAL_QA_CORE_SHA256","VODKA_LOCAL_QA_SOURCE_STATE"] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    if env::var_os("CARGO_FEATURE_REBIRTH_LOCAL_QA").is_some() {
+        assert_eq!(env::var("PROFILE").as_deref(),Ok("debug"),"Local QA launcher must use the Debug profile");
+        assert!(id.as_deref().unwrap_or("dev")=="dev","Local QA cannot carry a public release build ID");
+        assert!(include_str!("src/updater/update-public-key.hex").trim().is_empty(),"Local QA must not use the production update key");
+        let qa_id=env::var("VODKA_LOCAL_QA_ID").expect("Explicit local QA ID required");
+        let (commit,time)=qa_id.strip_prefix("qa-").and_then(|s|s.split_once('-')).expect("Invalid local QA ID");
+        assert!(commit.len()==12&&commit.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c))
+            &&time.len()==14&&time.bytes().all(|c|c.is_ascii_digit()),"Invalid local QA ID");
+        for name in ["VODKA_LOCAL_QA_CORE_SHA256","VODKA_LOCAL_QA_SOURCE_STATE"] {
+            let value=env::var(name).expect("Explicit reviewed local QA build digest required");
+            assert!(value.len()==64&&value.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
+                "Invalid local QA build digest");
+            println!("cargo:rustc-env={name}={value}");
+        }
+        println!("cargo:rustc-env=VODKA_LOCAL_QA_ID={qa_id}");
+    }
     emit_shipped_shaders();
     limit_imports_to_system32();
     tauri_build::build();

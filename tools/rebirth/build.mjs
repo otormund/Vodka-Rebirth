@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { readFileSync as read, writeFileSync, existsSync, readdirSync, lstatSync, statSync, realpathSync, mkdirSync, mkdtempSync, rmdirSync, unlinkSync, statfsSync } from 'node:fs';
-import { dirname, join, resolve, relative, sep, isAbsolute, basename } from 'node:path';
+import { dirname, join, resolve, relative, sep, isAbsolute, basename, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 
@@ -12,7 +12,7 @@ const triple = 'x86_64-pc-windows-msvc', registry = 'registry+https://github.com
 const sha = v => createHash('sha256').update(v).digest('hex');
 const pins = {
   'launcher/pnpm-lock.yaml': '444c52825af68011cfe584f4c5e2cbc206bcc7fb9ae8e98a3574c6395479cf28',
-  'launcher/src-tauri/Cargo.lock': '9283b3b176baa5dcbefebed08acfb51454523dfb16e7e3e5e85b797a392216da',
+  'launcher/src-tauri/Cargo.lock': '85898c1a5a407e151ee58161777b3b4bfd69f1355f815c9fce21d6b0c632435c',
   'launcher/pnpm-workspace.yaml': '350185a64bb8ab056eb53bc6fc6aa65280f573b5ce35e4b5ae8544eb3ec2afd7',
 };
 const insist = (ok, message) => { if (!ok) throw Error(message); };
@@ -22,17 +22,53 @@ function call(exe,args,{cwd=root,env=process.env,display=false}={}) {
   insist(p.status===0, basename(exe)+' '+args[0]+' failed ('+p.status+'): '+(p.stderr||'').slice(-1200));
   return (p.stdout||'').trimEnd();
 }
+// The engine intentionally embeds its compiled-workspace path in runtime
+// isolation checks. Require a predictable non-personal author release root
+// on the Windows system drive rather than claiming a path-free executable.
+export function requireNeutralCheckoutPath(checkoutRoot,systemRoot){
+  insist(typeof checkoutRoot==='string'&&typeof systemRoot==='string','Missing neutral release checkout path');
+  const drive=win32.parse(systemRoot).root;
+  insist(/^[A-Za-z]:\\$/.test(drive),'Expected a local Windows system drive');
+  const expected=win32.join(drive,'RebirthRelease','Vodka-Rebirth');
+  const given=checkoutRoot.replaceAll('/','\\').replace(/\\+$/,'');
+  insist(given.toLowerCase()===expected.toLowerCase()&&win32.resolve(given).toLowerCase()===expected.toLowerCase(),
+    'Public release requires the neutral checkout '+expected+'; no files were moved');
+  return expected;
+}
+
+export function validBuildId(id) {
+  if(typeof id!=='string' || !/^[0-9a-f]{12}-[0-9]{14}$/.test(id))return false;
+  const t=id.slice(13);
+  const iso=t.slice(0,4)+'-'+t.slice(4,6)+'-'+t.slice(6,8)+'T'+t.slice(8,10)+':'+t.slice(10,12)+':'+t.slice(12,14)+'Z';
+  const d=new Date(iso);
+  return Number.isFinite(d.getTime()) && d.toISOString().replace(/\D/g,'').slice(0,14)===t;
+}
 export function parseArgs(argv) {
-  const [mode,...rest]=argv;let clean=false, pnpm;
+  const [mode,...rest]=argv;let clean=false, pnpm, buildId;
   insist(['check','debug','release'].includes(mode),'Select check, debug or release');
   while(rest.length){
     const arg=rest.shift();
     if(arg==='--clean' && mode!=='check' && !clean){clean=true;continue}
     if(arg==='--pnpm' && !pnpm && rest[0] && !rest[0].startsWith('--')){pnpm=rest.shift();continue}
+    if(arg==='--build-id' && mode==='release' && !buildId && validBuildId(rest[0])){buildId=rest.shift();continue}
     throw Error('Unknown or duplicate build argument: '+arg);
   }
-  return {mode, clean, pnpm:pnpm||process.env.REBIRTH_PNPM_JS};
+  if(mode==='release')insist(buildId,'Release requires an explicit paired --build-id');
+  return {mode, clean, pnpm:pnpm||process.env.REBIRTH_PNPM_JS, buildId};
 }
+export function releaseBuildId(mode,buildId,source,pin) {
+  if(mode!=='release'){insist(!buildId,'Only a release can carry a public build ID');return 'dev'}
+  insist(!source.dirty,'Release requires a clean committed checkout');
+  insist(validBuildId(buildId) && /^[0-9a-f]{40,64}$/.test(source.commit) && buildId.slice(0,12)===source.commit.slice(0,12),'Release build ID must match the source commit');
+  const key=pin.replace(/\r?\n$/,'');
+  insist(/^[0-9a-f]{64}$/.test(key) && !/^0{64}$/.test(key),'Release requires the configured signing public key');
+  return buildId;
+}
+export function verifyReleaseStamp(bytes,buildId) {
+  const ids=[...bytes.toString('latin1').matchAll(/VODKA-BUILD-ID:([a-fA-F0-9]{12}-[0-9]{14});/g)].map(m=>m[1]);
+  insist(ids.length>0 && ids.every(id=>id===buildId),'Missing or conflicting paired build stamp');
+}
+
 export function readPins(files) {
   const entries=Object.entries(pins).map(([p,expected])=>{
     insist(files[p],'Missing pinned input '+p);
@@ -110,12 +146,13 @@ export function checkPE(b) {
   insist(o>=64 && o+6<=b.length && b.readUInt32LE(o)===0x4550 && b.readUInt16LE(o+4)===0x8664,'Not a Windows x64 PE');
 }
 export const stateId=v=>sha(JSON.stringify(v));
-function sourceState() {
+export function sourceState() {
   const git=(...args)=>call('git',args);
   const status=git('status','--porcelain=v1','--untracked-files=all','-z');
   // Only code and documentation suitable for the checkout may be untracked during a dev build.
   const untracked=git('ls-files','--others','--exclude-standard','-z').split('\0').filter(Boolean).map(p=>{
-    insist(/^(?:tools\/rebirth\/|scripts\/rebirth\/|docs\/rebirth\/|launcher\/)/.test(p),'Untracked path outside reviewed build scope: '+p);
+    insist(/^(?:tools\/rebirth\/|scripts\/rebirth\/|docs\/rebirth\/|launcher\/)/.test(p)
+      || ['apps/larp/src/public_launch.rs','apps/larp/src/qa_main.rs','apps/larp/src/local_qa.rs','crates/larp-core/src/rebirth_local_qa_policy.rs','crates/larp-game/src/title_identity.rs','crates/larp-core/src/rebirth_native_mod_policy.rs','crates/larp-core/src/rebirth_native_mod_policy_tests.rs','crates/larp-core/src/rebirth_update_start_policy.rs','crates/larp-core/src/rebirth_experimental_int8.rs','crates/larp-core/src/rebirth_experimental_policy.rs','crates/larp-core/src/rebirth_community_policy.rs','crates/larp-core/src/rebirth_experimental_policy_tests.rs','crates/larp-gpu/src/rebirth_experimental.rs','crates/larp-hle/src/modules/gameinput/xinput.rs','crates/larp-hle/src/modules/gameinput/xinput_selection.rs'].includes(p),'Untracked path outside reviewed build scope: '+p);
     const abs=verifyChild(root,join(root,p));noRedirect(abs);
     insist(lstatSync(abs).isFile() && statSync(abs).size<=16*1024*1024,'Unexpected untracked build input: '+p);
     return [p,sha(read(abs))];
@@ -124,15 +161,15 @@ function sourceState() {
   const diff=sha(git('diff','--no-ext-diff','--no-textconv','--binary','HEAD'));
   return {commit,dirty:!!status,stateSha256:stateId({commit,status,diff,untracked})};
 }
-function strictEnvironment(){
+export function strictEnvironment(){
   const env={...process.env};
   for(const k of Object.keys(env)){
-    if(/^(TAURI_CONFIG|TAURI_ENV_.*|RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_TARGET_DIR|CARGO_BUILD_.*|CARGO_TARGET_.*|CARGO_PROFILE_.*|ESBUILD_BINARY_PATH|NODE_OPTIONS|NODE_PATH|VITE_.*|VODKA_BUILD_ID|VODKA_SOURCE_COMMIT|NPM_CONFIG_.*|PNPM_.*)$/i.test(k))delete env[k];
+    if(/^(TAURI_CONFIG|TAURI_ENV_.*|RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_TARGET_DIR|CARGO_BUILD_.*|CARGO_TARGET_.*|CARGO_PROFILE_.*|ESBUILD_BINARY_PATH|NODE_OPTIONS|NODE_PATH|VITE_.*|VODKA_BUILD_ID|VODKA_SOURCE_COMMIT|VODKA_LOCAL_QA_.*|NPM_CONFIG_.*|PNPM_.*)$/i.test(k))delete env[k];
   }
   return {...env,CI:'true',CARGO_NET_OFFLINE:'true',CARGO_TARGET_DIR:target,CARGO_PROFILE_DEV_DEBUG:'0',CARGO_PROFILE_TEST_DEBUG:'0',RUSTUP_AUTO_INSTALL:'0',COREPACK_ENABLE_NETWORK:'0',
     npm_config_offline:'true',npm_config_ignore_scripts:'true',NO_UPDATE_NOTIFIER:'1',NODE_DISABLE_COMPILE_CACHE:'1',VITE_CJS_IGNORE_WARNING:'true'};
 }
-function pinTools(pnpm,env) {
+export function pinTools(pnpm,env) {
   insist(process.platform==='win32' && process.arch==='x64' && process.versions.node==='26.5.0','Requires pinned Node 26.5.0 on x64 Windows');
   insist(pnpm && isAbsolute(pnpm),'Set REBIRTH_PNPM_JS or --pnpm to a local absolute path');
   const bund=basename(dirname(pnpm))==='dist'?resolve(pnpm):resolve(dirname(pnpm),'../dist/pnpm.mjs');
@@ -192,14 +229,24 @@ function treeHash(dir) {
   }}walk(dir);insist(files.some(([p])=>p==='index.html'),'Missing frontend index.html');
   return {count:files.length,sha256:stateId(files)};
 }
-function run({mode,clean,pnpm}) {
+function run({mode,clean,pnpm,buildId,localQa}) {
+  if(mode==='release')requireNeutralCheckoutPath(root,process.env.SystemRoot||process.env.SYSTEMROOT);
   noRedirect(launcher);noRedirect(native); if(!existsSync(target))mkdirSync(target); noRedirect(target);
   const env=strictEnvironment(), tools=pinTools(pnpm,env);
   const pinsNow=()=>readPins(Object.fromEntries(Object.keys(pins).map(p=>[p,read(join(root,p))])));
   const lock=pinsNow(), npmEntries=scanNpmLock(read(join(launcher,'pnpm-lock.yaml'),'utf8'));
   const metadata=JSON.parse(call(tools.cargo,['metadata','--locked','--offline','--format-version','1','--filter-platform',triple],{cwd:native,env}));
   const crates=inspectCrates(read(join(native,'Cargo.lock'),'utf8'),metadata.packages,join(env.CARGO_HOME||join(homedir(),'.cargo'),'registry','cache'));
-  const source=sourceState(), input=frontendInputs(root);if(mode==='release')insist(!source.dirty,'Release requires a clean committed checkout');
+  const source=sourceState(), input=frontendInputs(root);const pinPath=join(native,'src/updater/update-public-key.hex');
+  if(localQa){
+    noRedirect(pinPath);
+    insist(mode==='qa'&&!clean&&validBuildId(localQa.id?.slice(3))&&localQa.id==='qa-'+localQa.id.slice(3)&&
+      localQa.id.slice(3,15)===source.commit.slice(0,12)&&source.stateSha256===localQa.sourceStateSha256&&
+      /^[0-9a-f]{64}$/.test(localQa.coreSha256)&&!read(pinPath,'utf8').trim(),
+      'Local QA must match the actual developer source, core bytes and blank public pin');
+  }
+  if(mode==='release')noRedirect(pinPath);
+  const pairedId=releaseBuildId(mode,buildId,source,mode==='release'?read(pinPath,'utf8'):'');
   const store=join(launcher,'.pnpm-store');noRedirect(store);
   let nativeTarget=target;
   if(clean){
@@ -217,17 +264,22 @@ function run({mode,clean,pnpm}) {
     const installed=JSON.parse(read(join(stage,'node_modules','.modules.yaml'),'utf8'));
     insist(installed.packageManager==='pnpm@11.21.0' && installed.nodeLinker==='hoisted','Unexpected pnpm install metadata');
     const npmInstalled=Object.keys(installed.hoistedLocations||{});insist(npmInstalled.includes('@esbuild/win32-x64@0.28.2') && npmInstalled.includes('vite@7.3.8') && npmInstalled.includes('typescript@5.9.3'),'Incomplete Windows frontend dependency closure');
-    const manifest={schema:1,product:'Vodka Rebirth Launcher',mode,cleanNativeTarget:!!clean,source,tools:tools.record,locks:lock,crates,
+    const manifest={schema:1,product:'Vodka Rebirth Launcher',mode,buildId:pairedId,cleanNativeTarget:!!clean,source,tools:tools.record,locks:lock,crates,
       cargoProfile:{devDebug:0,testDebug:0,release:'Cargo release defaults'},frontend:{lockEntries:npmEntries,installedCount:npmInstalled.length,inputCount:input.files.length,inputSha256:input.sha256,install:'fresh, offline, frozen, lifecycle scripts disabled'}};
     if(mode!=='check'){
       call(process.execPath,[join(stage,'node_modules/typescript/bin/tsc'),'--noEmit'],{cwd:stage,env,display:true});
       call(process.execPath,[join(stage,'node_modules/vite/bin/vite.js'),'build'],{cwd:stage,env,display:true});
       const dist=join(stage,'dist');manifest.frontend.dist=treeHash(dist);
-      const out=join(nativeTarget,mode);if(existsSync(out))noRedirect(out);
-      const buildEnv={...env,TAURI_CONFIG:JSON.stringify({build:{frontendDist:relative(native,dist).split(sep).join('/')}}),VODKA_BUILD_ID:'dev',
+      const out=join(nativeTarget,mode==='qa'?'debug':mode);if(existsSync(out))noRedirect(out);
+      const buildEnv={...env,TAURI_CONFIG:JSON.stringify({build:{frontendDist:relative(native,dist).split(sep).join('/')}}),VODKA_BUILD_ID:pairedId,
         VODKA_SOURCE_COMMIT:source.commit+(source.dirty?'-dirty':''),SOURCE_DATE_EPOCH:call('git',['show','-s','--format=%ct','HEAD'])};
-      call(tools.cargo,profileArgs(mode),{cwd:native,env:buildEnv,display:true});
-      const exe=join(out,'vodka-rebirth-launcher.exe');noRedirect(exe);const bytes=read(exe);checkPE(bytes);
+      if(localQa){
+        Object.assign(buildEnv,{VODKA_LOCAL_QA_ID:localQa.id,VODKA_LOCAL_QA_SOURCE_STATE:localQa.sourceStateSha256,
+          VODKA_LOCAL_QA_CORE_SHA256:localQa.coreSha256});
+        manifest.localQa={id:localQa.id,sourceStateSha256:localQa.sourceStateSha256,coreSha256:localQa.coreSha256};
+      }
+      call(tools.cargo,mode==='qa'?[...profileArgs('debug'),'--features','rebirth-local-qa','-j','3']:profileArgs(mode),{cwd:native,env:buildEnv,display:true});
+      const exe=join(out,'vodka-rebirth-launcher.exe');noRedirect(exe);const bytes=read(exe);checkPE(bytes); if(mode==='release')verifyReleaseStamp(bytes,pairedId);
       manifest.binary={path:relative(root,exe).split(sep).join('/'),bytes:bytes.length,sha256:sha(bytes)};
     }
     insist(stateId(pinsNow())===stateId(lock),'Dependency inputs changed during verification');
@@ -238,9 +290,14 @@ function run({mode,clean,pnpm}) {
     writeFileSync(filename,JSON.stringify(manifest,null,2)+'\n',{flag:'wx'});
     console.log('PASS '+mode+' | '+crates.verified+'/'+crates.locked+' cached Rust archives; '+crates.nativePackages+' required | '+npmInstalled.length+' frontend packages | '+relative(root,filename));
     if(manifest.binary)console.log(manifest.binary.sha256+'  '+manifest.binary.path);
+    return manifest;
   } finally {
     cleanupStage(target,stage);
   }
+}
+/** Internal entry used only by the explicit local source-pair builder. */
+export function buildLocalQaLauncher({pnpm,id,sourceStateSha256,coreSha256}){
+  return run({mode:'qa',clean:false,pnpm,localQa:{id,sourceStateSha256,coreSha256}});
 }
 if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   try{run(parseArgs(process.argv.slice(2)))}catch(e){console.error('BUILD CHECK FAILED: '+e.message);process.exitCode=1}

@@ -875,8 +875,8 @@ html[dir="rtl"] .console-empty {
   border-radius: var(--radius-pill);
   background: linear-gradient(
     to right,
-    var(--accent) 0%,
-    var(--accent) var(--fill, 0%),
+    var(--slider-accent, var(--accent)) 0%,
+    var(--slider-accent, var(--accent)) var(--fill, 0%),
     var(--border-strong) var(--fill, 0%),
     var(--border-strong) 100%
   );

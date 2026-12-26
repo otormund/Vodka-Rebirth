@@ -15,7 +15,7 @@ use std::{
 /// The game's list, in the shader cache folder: a creation time and a name
 /// each line.
 const LIST: &str = "pipelines/driver-cache-files.txt";
-const TITLE: &str = "NVIDIA shader cache for VODKA";
+const TITLE: &str = "NVIDIA shader cache for Vodka Rebirth";
 
 fn folder() -> Option<PathBuf> {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);

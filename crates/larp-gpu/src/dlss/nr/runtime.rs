@@ -428,6 +428,24 @@ fn select(
     })
 }
 
+// Public signed NR never uses the direct-call alias or compatibility DLL,
+// even if a private legacy path could fall back on that GPU.
+fn select_public_signed(card: Card, signed: bool, driver: Option<u32>, caps: Capabilities) -> Result<Route,&'static str> {
+    if card != Card::Blackwell || !signed { return Err("Requires the consented NVIDIA-signed RTX 50 model"); }
+    if driver.is_none_or(|v|v<MIN_DRIVER) || caps.needs_update() { return Err(UPDATE); }
+    if caps.init_result.is_some_and(|result|!succeeded(result)) { return Err("NGX reported a DLSS 5 initialization error"); }
+    if caps.available!=Some(1) { return Err("NGX did not offer signed DLSS 5 on this device"); }
+    Ok(Route::SignedNgx)
+}
+
+// Explicitly selected openNR follows the original supported direct route,
+// never switches to another installed DLL or vendor NGX feature.
+fn select_public_open_nr(card:Card,driver:Option<u32>,caps:Capabilities)->Result<Route,&'static str> {
+    if !matches!(card,Card::Legacy|Card::Ada) { return Err("openNR requires a supported RTX 20/30/40 adapter"); }
+    if driver.is_none_or(|v|v<MIN_DRIVER) || caps.needs_update() { return Err(UPDATE); }
+    Ok(Route::OpenNrDirect)
+}
+
 // NGX owns all parameter maps, including those passed to openNR. Never
 // destroy one through a feature DLL. Each map has a single owner.
 struct Parameters {
@@ -563,6 +581,23 @@ fn signed_copies<T>(
 }
 
 fn discover(host: &Host) -> Result<Selection, &'static str> {
+    let public=crate::rebirth_experimental::is_public();
+    let requested=crate::rebirth_experimental::signed_nr_path();
+    let requested_open=crate::rebirth_experimental::open_nr_path();
+    if public {
+        if let Some(model)=requested {
+            if !crate::rebirth_experimental::host_allowed(host,crate::rebirth_experimental::SignedLane::SignedNr)
+                || !crate::dlss::has_experimental_model_dir(model) {
+                return Err("Signed NR requires a supported RTX 50 adapter, driver and exact local model");
+            }
+        }else if requested_open.is_some() {
+            if !crate::rebirth_experimental::host_allowed(host,crate::rebirth_experimental::SignedLane::OpenNr) {
+                return Err("openNR requires a supported RTX 20/30/40 adapter and driver");
+            }
+        }else {
+            return Err("Explicit neural rendering runtime consent is required");
+        }
+    }
     let desc = host
         .nr_adapter()
         .ok_or("Cannot identify the selected GPU")?;
@@ -587,6 +622,12 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
             }))
         },
     )?;
+    // The only public local copy must be the consented file. Never
+    // silently substitute a signed-but-different or compatibility runtime.
+    if let Some(requested)=requested
+        && (copies.len()!=1 || copies[0].path!=requested) {
+        return Err("The signed local NR model differs from the consented package");
+    }
     let driver = crate::dlss::driver_version();
     if driver.is_some_and(|v| v < MIN_DRIVER) {
         return Err(UPDATE);
@@ -601,10 +642,24 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
         feature_init_result = ?caps.init_result.map(|v| format!("{v:#x}")),
         "DLSS neural rendering: NGX capability probe"
     );
-    let route = select(card, !copies.is_empty(), driver, caps)?;
+    let route=if public && requested_open.is_some() {select_public_open_nr(card,driver,caps)?}
+        else if public {select_public_signed(card,!copies.is_empty(),driver,caps)?}
+        else {select(card,!copies.is_empty(),driver,caps)?};
     let compat = match route {
         Route::SignedNgx => None,
-        Route::OpenNrDirect => Some(compatibility(program)?),
+        Route::OpenNrDirect => {
+            // Original compatibility() path independently hashes and pins
+            // the installed model; bind it to the held consented file too.
+            let compat=compatibility(program)?;
+            if let Some(requested)=requested_open {
+                let held=crate::rebirth_experimental::open_nr_file().ok_or(UNVERIFIED)?;
+                if !same_location(requested,&compat.path)
+                    || file_id(&compat.copy.model)?!=file_id(held)? {
+                    return Err(UNVERIFIED);
+                }
+            }
+            Some(compat)
+        },
         // Reuse the first verified handle in NGX search order. Every other
         // copy stays pinned too, including across subsequent F10 toggles.
         Route::SignedDirect => Some(copies.remove(0)),
@@ -662,6 +717,7 @@ impl<Owner> Backend<Owner> {
 impl Backend {
     // A change of FG while arming the marker is a reversible pause.
     pub(super) fn open(host: &Host) -> Result<Option<Self>, String> {
+        if crate::rebirth_experimental::fg_conflict() { return Ok(None); }
         let selection = selection(host)?;
         let ngx = selection.ngx;
         let signed_ngx = || Self::SignedNgx(Calls {
@@ -1198,6 +1254,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn public_open_nr_only_uses_direct_on_supported_actual_card_and_driver() {
+        for card in [Card::Legacy,Card::Ada] {
+            for available in [None,Some(0),Some(1)] {
+                let caps=Capabilities{available,..Capabilities::default()};
+                assert_eq!(select_public_open_nr(card,Some(MIN_DRIVER),caps),Ok(Route::OpenNrDirect));
+                assert!(select_public_open_nr(card,None,caps).is_err());
+                assert!(select_public_open_nr(card,Some(MIN_DRIVER-1),caps).is_err());
+                assert!(select_public_open_nr(Card::Blackwell,Some(MIN_DRIVER),caps).is_err());
+            }
+            let unavailable=Capabilities{needs_driver:Some(1),..Capabilities::default()};
+            assert!(select_public_open_nr(card,Some(MIN_DRIVER),unavailable).is_err());
+        }
+    }
+
+    #[test]
+    fn public_signed_nr_never_selects_direct_or_compatibility_alias() {
+        let available=Capabilities{available:Some(1),..Capabilities::default()};
+        assert_eq!(select_public_signed(Card::Blackwell,true,Some(MIN_DRIVER),available),Ok(Route::SignedNgx));
+        for (card,signed,driver,caps) in [
+            (Card::Ada,true,Some(MIN_DRIVER),available),
+            (Card::Legacy,true,Some(MIN_DRIVER),available),
+            (Card::Blackwell,false,Some(MIN_DRIVER),available),
+            (Card::Blackwell,true,None,available),
+            (Card::Blackwell,true,Some(MIN_DRIVER-1),available),
+            (Card::Blackwell,true,Some(MIN_DRIVER),Capabilities::default()),
+            (Card::Blackwell,true,Some(MIN_DRIVER),Capabilities{needs_driver:Some(1),..available}),
+            (Card::Blackwell,true,Some(MIN_DRIVER),Capabilities{init_result:Some(OUT_OF_DATE),..available}),
+        ] { assert!(select_public_signed(card,signed,driver,caps).is_err()); }
     }
 
     #[test]

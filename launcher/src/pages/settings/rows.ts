@@ -3,7 +3,7 @@ import { renderPins } from '../../runner-settings'
 import { advancedGroup, advancedGroups, controllerGroups, gameTabPathKeys, hdrSliderFields, icons, padActionOf, remapFieldsOf } from '../../controls'
 import { renderSubviewLink } from './links'
 import { groups } from './sections'
-import { settingValue, unlockerRelevant } from '../../render'
+import { settingValue } from '../../render'
 import { LAUNCHER_LANGUAGES, t } from '../../i18n'
 import {
   PALETTE_PRESETS, detectActivePreset, getPreset, hasCustomTokenOverrides, resolveEffectiveTokens,
@@ -102,7 +102,7 @@ function fields(keys: string[], filtering = false): string {
     if (!filtering) {
       if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') return ''
       if (key === 'panel_scale' && ['default', 'off'].includes(settingValue('perf_overlay'))) return ''
-      if (key === 'useMfgUnlocker' && !unlockerRelevant()) return ''
+      if (key === 'useMfgUnlocker' && !state.config.launch.useMfgUnlocker && !['ada', 'rtx40', 'ampere', 'rtx30', 'turing', 'rtx20'].includes(state.hardware?.arch ?? '')) return ''
     }
     if (key.startsWith('pad:')) {
       const action = padActionOf(key)
@@ -114,7 +114,7 @@ function fields(keys: string[], filtering = false): string {
       case 'experimental': return renderSubviewLink('experimental')
       case 'buttons': return renderSubviewLink('buttons')
       case 'shaderReplace': return renderPathSettingRow('shaderReplace')
-      case 'driverProfile': return state.boot?.platform?.profile !== false && isNvidiaGpu() ? `<div class="setting-row" data-row-key="driverProfile">
+      case 'driverProfile': return state.boot?.platform?.profile === true && isNvidiaGpu() ? `<div class="setting-row" data-row-key="driverProfile">
         <div class="setting-info">
           <div class="setting-label-row">
             <span class="setting-label">${tx('NVIDIA Driver Shader Profile')}</span>
@@ -153,7 +153,9 @@ export function renderSection(section: Section, filtering: boolean): string {
     case 'version':
       return filtering ? '' : `<div class="version-view">
         <h2>${tx('Installed v{0}', state.boot.appVersion)}</h2>
-        <p>Offline foundation. Updates and component downloads are disabled.</p>
+        <p>${tx(state.boot.platform?.updateConfigured === true && state.boot.platform.updateMode === 'automatic'
+          ? 'Signed release checks are available.' : 'Signed update checks are not configured in this build.')}</p>
+        ${state.boot.platform?.updateInstallReady === true ? '' : `<p>${tx('Update installation is not available in this build.')}</p>`}
       </div>`
     case 'experimental': {
       const count = experimentalOverrides().length

@@ -3,7 +3,7 @@ import { parents, settingsSections } from './settings/sections'
 import { profileLabel, renderProfileControls } from '../profiles'
 import { settingCopy } from './settings/copy'
 import { pinKeys } from '../runner-settings'
-import { int8Advice, presetAdvice, suggestInt8 } from '../budget'
+import { presetAdvice } from '../budget'
 import { fitBadges, icons, launchFields, resolutionChoices, resolutionForAspect, settingsTabs } from '../controls'
 import { currentFit, renderFitBar } from '../vram-fit'
 import { chosenDisplay, gameDisplayOptions, refreshDisplays } from '../displays'
@@ -11,8 +11,8 @@ import { setNotice, updateSyncPill } from '../feedback'
 import { t } from '../i18n'
 import { saveConfig, saveTitleSetting } from '../persistence'
 import {
-  el, focusPath, formatChoiceLabel, formatSliderReadout, launchChoiceLabel, neuralRenderingWarning,
-  replaceContent, runtimeNote, selectedFrameGenProvider, settingValue, tx,
+  el, focusPath, formatChoiceLabel, formatSliderReadout, getFieldDimState, launchChoiceLabel, neuralRenderingWarning,
+  replaceContent, runtimeNote, settingValue, tx,
 } from '../render'
 import { state } from '../state'
 import type { LaunchOptions, SettingsTab } from '../types'
@@ -61,28 +61,30 @@ function refreshSettingsViewPreservingFocus(): void {
   drawSettingsTabContent()
 }
 
-// A manual multiplier/generator change selects its provider. Leave an explicit
-// unlocker opt-out alone when the player changes unrelated settings. Off, FSR
-// and XeSS need no provider and keep the choice for the next switch to DLSS.
+// The persistence guard checks the proposed FG pair before writing it.
+// Changing multiplier or generator must never auto-enable a launch hook.
 function saveSegmentedSetting(key: string, value: string): void {
   saveTitleSetting(key, value)
-  if (key !== 'frame_generation' && key !== 'frame_generator') return
-  if (state.hardwarePending || !state.hardware || state.hardware.arch === 'unknown') return
-  const provider = selectedFrameGenProvider()
-  if (provider === 'none') return
-  const unlock = provider === 'unlocker'
-  if (state.config.launch.useMfgUnlocker === unlock) return
-  state.config.launch.useMfgUnlocker = unlock
-  void saveConfig().catch(() => undefined)
 }
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
-  const before = key === 'dlssInt8' ? selectedFrameGenProvider() : undefined
-  Object.assign(state.config.launch, { [key]: value })
-  if (before) {
-    const after = selectedFrameGenProvider()
-    if (before !== after && after !== 'none') state.config.launch.useMfgUnlocker = after === 'unlocker'
+  if (key === 'ultrawide' && value !== false && state.config.launch.resolution !== 'default') {
+    setNotice(t('An explicit resolution sets aspect and UI itself.'), true)
+    refreshSettingsViewPreservingFocus()
+    return
   }
+  if ((key === 'useMfgUnlocker' && value !== false) || (key === 'dlssInt8' && value !== 'off') ||
+      (key === 'mfgUnlocker' && value !== '')) {
+    const dim = getFieldDimState(key)
+    const valid = key === 'useMfgUnlocker' ? value === true : key === 'dlssInt8' &&
+      launchFields.find(field => field.key === key)?.choices?.some(([choice]) => choice === value)
+    if (!valid || dim.disabled || dim.offHint) {
+      setNotice(dim.offHint ?? t('Activation status unavailable'), true)
+      refreshSettingsViewPreservingFocus()
+      return
+    }
+  }
+  Object.assign(state.config.launch, { [key]: value })
   if (key === 'gameDisplay') {
     state.config.launch.gameDisplayName = chosenDisplay()?.name ?? ''
     void refreshDisplays()
@@ -356,15 +358,10 @@ function drawSettingsTabContent(): void {
       for (const badge of badges.includes('Heavy VRAM') ? ['Heavy VRAM'] : badges) {
         row.querySelector('.setting-label-row')?.insertAdjacentHTML('beforeend', `<span class="fit-badge">${tx(badge)}</span>`)
       }
-      if ((key === 'dlssPreset' || key === 'dlssInt8') && flagged) {
+      if (key === 'dlssPreset' && flagged) {
         const advice = fit.reasons.find(reason => reason.key === presetAdvice)
         if (advice) row.querySelector('.setting-info')?.insertAdjacentHTML('beforeend',
           `<p class="setting-desc">${tx(advice.key, ...advice.params)}</p>`)
-      }
-      if ((key === 'ray_reconstruction' || key === 'dlssInt8') && !row.classList.contains('is-dimmed')
-          && suggestInt8(state.config.launch, state.hardware, settingValue('ray_reconstruction'), !!state.config.linux)) {
-        row.querySelector('.setting-info')?.insertAdjacentHTML('beforeend',
-          `<p class="setting-desc">${tx(int8Advice, t('Auto · Precision (INT8)'))}</p>`)
       }
       decorateRow(row, key)
     }

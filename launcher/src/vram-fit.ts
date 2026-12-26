@@ -2,9 +2,10 @@ import { evaluateConfigFit, fitHardware, fitSignature, trimEdits, type ConfigFit
 import { icons } from './controls'
 import {
   activeConsoleProfile, applyPreset, clearPresetHistory, consoleProfileEdit,
-  graphicsPresets, matchesPreset, presetUndo, type GraphicsPreset,
+  graphicsPresets, matchesPreset, presetFrameGenerationAllowed, presetUndo, type GraphicsPreset,
 } from './graphics-presets'
-import { getLanguage } from './i18n'
+import { getLanguage, t } from './i18n'
+import { setNotice } from './feedback'
 import { tx } from './render'
 import { state } from './state'
 import { views } from './views'
@@ -162,8 +163,18 @@ export function handleFitAction(action: 'trim-fit' | 'undo-fit') {
   if (!state.settingsLoaded || state.hardwarePending || !state.hardware || state.editingProfile) return
   const fit = currentFit()
   if (action === 'undo-fit' && lastTrim) {
-    applyPreset(lastTrim.undo)
+    const undo = { settings: { ...lastTrim.undo.settings }, launch: { ...lastTrim.undo.launch } }
+    const unsupportedInt8 = undo.launch.dlssInt8 !== undefined && undo.launch.dlssInt8 !== 'off'
+    if (unsupportedInt8) delete undo.launch.dlssInt8
+    const unsupportedFg = !presetFrameGenerationAllowed(undo.settings, false)
+    if (unsupportedFg) {
+      delete undo.settings.frame_generator
+      delete undo.settings.frame_generation
+    }
+    // Keep the rest of the player's Undo, but never revive a blocked override.
+    applyPreset(undo)
     lastTrim = undefined
+    if (unsupportedInt8 || unsupportedFg) setNotice(t('Unavailable settings were not restored by Undo.'), true)
   } else if (action === 'trim-fit' && canTrim(fit)) {
     const tier = lowerTier(fit)
     clearPresetHistory()

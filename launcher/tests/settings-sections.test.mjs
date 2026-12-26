@@ -60,11 +60,13 @@ test('Resolution fallback matches the native catalog and prefers the live defini
 test('Aspect edits persist only resolution, keep the toggle and update grouped choices and hints', () => {
   const launch = { console: 'series-x', resolution: 'default', ultrawide: true }
   const saves = []
+  const notices = []
   const app = {
     ...controls, config: { launch }, hardware: { displayWidth: 3440, displayHeight: 1440 },
     definitions: new Map(), settingValue: () => 'default', isNvidiaGpu: () => true,
     t, tx: t, esc: String, formatChoiceLabel: String, HTMLInputElement: class {},
     saveConfig: async () => saves.push({ ...launch }), refreshSettingsViewPreservingFocus() {},
+    setNotice: (notice) => notices.push(notice),
   }
   runHandlers(app, 'handleLaunchInput', 'setLaunchOptionValue', 'getFieldDimState', 'renderAspectRatioRow',
     'renderResolutionSelectHtml', 'defaultResolutionLabel', 'resolutionHints', 'resolutionOptions')
@@ -76,7 +78,7 @@ test('Aspect edits persist only resolution, keep the toggle and update grouped c
   assert.equal(app.getFieldDimState('ultrawide').disabled, false)
   change('16:9')
   assert.deepEqual(saves[0], { console: 'series-x', resolution: '2560x1440', ultrawide: true })
-  assert.equal(app.getFieldDimState('ultrawide').disabled, true)
+  assert.equal(app.getFieldDimState('ultrawide').disabled, false, 'saved override can be turned off even at explicit resolution')
   assert.match(app.renderAspectRatioRow(), /value="16:9" selected/)
   assert.doesNotMatch(select(), /optgroup|3440x1440|default/)
   assert.equal(select().match(/<option /g).length, 6)
@@ -107,6 +109,48 @@ test('Aspect edits persist only resolution, keep the toggle and update grouped c
   change('3:2')
   assert.equal(launch.resolution, '2880x1920')
   assert.equal(app.resolutionHints(launch.resolution), '')
+  assert.equal(launch.ultrawide, true, 'resolution edits never silently change the saved override')
+  app.setLaunchOptionValue('ultrawide', false)
+  assert.deepEqual(saves.at(-1), { console: 'series-x', resolution: '2880x1920', ultrawide: false })
+  assert.equal(app.getFieldDimState('ultrawide').disabled, true)
+  assert.match(app.getFieldDimState('ultrawide').offHint, /explicit resolution/i)
+  const before = saves.length
+  app.setLaunchOptionValue('ultrawide', true)
+  assert.equal(saves.length, before)
+  assert.equal(launch.ultrawide, false)
+  assert.match(notices.at(-1), /explicit resolution/i)
+  change('21:9')
+  assert.equal(controls.resolutionAspect(launch.resolution), '21:9', 'normal widescreen aspect remains available')
+  change('3440x1440', 'resolution')
+  assert.equal(launch.resolution, '3440x1440')
+  assert.equal(launch.ultrawide, false)
+  change('default')
+  assert.equal(app.getFieldDimState('ultrawide').disabled, false)
+  app.setLaunchOptionValue('ultrawide', true)
+  assert.deepEqual(saves.at(-1), { console: 'series-x', resolution: 'default', ultrawide: true })
+  change('3440x1440', 'resolution')
+  assert.equal(launch.ultrawide, true, 'explicit size does not rewrite the saved toggle')
+  assert.equal(app.getFieldDimState('ultrawide').disabled, false, 'an existing override can be turned off')
+  assert.match(app.getFieldDimState('ultrawide').offHint, /explicit resolution/i)
+  app.setLaunchOptionValue('ultrawide', false)
+  assert.deepEqual(saves.at(-1), { console: 'series-x', resolution: '3440x1440', ultrawide: false })
+  assert.match(controls.launchFields.find(field => field.key === 'ultrawide').description, /Resolution set to Auto/)
+})
+
+test('Public launcher allows the original Ultrawide selection only on Play without explicit resolution', () => {
+  const source = rust('../src-tauri/src/process/public_launch.rs')
+  const validate = source.split('fn validate_launch(')[1].split('fn sanitize_command(')[0]
+  assert.doesNotMatch(validate, /ensure!\(\s*!config\.launch\.ultrawide/)
+  assert.match(validate, /verify_title\(/)
+  const sanitize = source.split('fn sanitize_command(')[1].split('#[cfg(all(test, windows))]')[0]
+  assert.match(sanitize, /upper\s*==\s*"LARP_ULTRAWIDE"/)
+  assert.match(sanitize, /name\s*==\s*"LARP_ULTRAWIDE"/)
+  assert.match(sanitize, /matches!\(value\.to_str\(\),\s*Some\("0"\s*\|\s*"1"\)\)/)
+  assert.match(sanitize, /ultrawide\s*=\s*kind\s*==\s*Kind::Play\s*&&\s*!explicit_resolution/)
+  assert.match(sanitize, /\.env\("LARP_ULTRAWIDE",\s*if ultrawide\s*\{\s*"1"\s*\}\s*else\s*\{\s*"0"\s*\}\)/)
+  const planner = rust('../src-tauri/src/process/environment.rs')
+  assert.match(planner, /let ultrawide = launch\.ultrawide && launch\.resolution == DEFAULT && \(!public \|\| kind == Kind::Play\)/)
+  assert.match(planner, /if launch\.resolution != DEFAULT\s*\{\s*Some\(launch\.resolution\.as_str\(\)\)/)
 })
 
 test('Arabic VRAM ranges isolate both ends together while each value stays isolated', async () => {
@@ -138,7 +182,7 @@ test('each editable launcher, title, path and binding setting has exactly one se
   const actions = [...bindings.match(/const ACTION_KEYS:[^=]+= &(\[[^;]+\]);/)[1].matchAll(/"(\w+)"/g)].map(m => m[1])
   const expected = [
     // The buttons' options are set through the actions of Controller buttons.
-    ...[...launchFields, ...pathFields, ...definitions].map(f => f.key).filter(key => !key.startsWith('controller_remap_')),
+    ...[...launchFields, ...pathFields, ...definitions].map(f => f.key).filter(key => !key.startsWith('controller_remap_') && key !== 'autoRuntimes'),
     ...padActions.map((_, at) => padKey(at)),
     ...actions, ...Object.keys(bindingDefaults),
     'theme', 'palette', 'language', 'uiScale', 'version', 'experimental', 'keybinds', 'buttons', 'preset', 'driverProfile',
@@ -551,7 +595,7 @@ test('section reset requires confirmation, cannot run through filters and only r
   assert.equal(state.config.launch.console, 'series-s')
 })
 
-test('the six settings tabs link to distinct subviews and expose automatic runtime installation', () => {
+test('the six settings tabs link to distinct subviews without exposing dormant automatic runtime installation', () => {
   const sections = settingsSections(definitions)
   assert.deepEqual(sections.filter(s => !parents[s.id]).map(s => s.label),
     ['Graphics', 'Display', 'Controls', 'Game', 'Launcher', 'Advanced'])
@@ -560,7 +604,7 @@ test('the six settings tabs link to distinct subviews and expose automatic runti
     assert.ok(sections.find(s => s.id === parent).keys.includes(link))
   }
   const launcher = sections.find(s => s.id === 'launcher')
-  assert.ok(launcher.keys.includes('autoRuntimes'))
+  assert.ok(!launcher.keys.includes('autoRuntimes'))
   const field = launchFields.find(field => field.key === 'autoRuntimes')
   assert.equal(field.label, 'Install runtimes automatically')
   assert.match(field.description, /before you play/)
@@ -834,7 +878,8 @@ test('frame generation disclaimers render in the right inspector instead of inli
     settingValue: key => values[key] ?? 'default',
     isNvidiaGpu: () => true,
     isIntelGpu: () => false,
-    selectedFrameGenProvider: () => 'none',
+    config: { launch: { useMfgUnlocker: false, dlssInt8: 'off' } },
+    frameGenerationOptions: () => [{ value: '3x', disabled: true }],
     t: String, esc: String, tx: String,
     defaultText: () => 'Auto', choices: () => [{ textContent: 'FSR' }], checked: () => true,
   }
@@ -847,26 +892,28 @@ test('frame generation disclaimers render in the right inspector instead of inli
   })
   s.showRow(makeRow())
   assert.match(info.innerHTML, /FSR Frame Generation supports 2× only\./)
-  assert.match(info.innerHTML, /Frame Warp with Frame Generation requires DLSS Frame Generation\./)
+  assert.match(info.innerHTML, /Frame Generation must be Off for this experimental component\./)
 
   values.frame_generator = 'xess'
   s.showRow(makeRow())
   assert.match(info.innerHTML, /Intel XeSS Frame Generation runs at 2× on NVIDIA\/AMD GPUs/)
 
   values.frame_generator = 'dlss'
-  s.selectedFrameGenProvider = () => 'unlocker'
+  s.config.launch.useMfgUnlocker = true
   s.showRow(makeRow())
-  assert.match(info.innerHTML, /Unlocker note\./)
+  assert.match(info.innerHTML, /Frame generation option unavailable for this hardware or verified runtime/)
   assert.doesNotMatch(info.innerHTML, /FSR Frame Generation supports 2× only\./)
-
-  s.selectedFrameGenProvider = () => 'int8'
+  s.config.launch.useMfgUnlocker = false
+  s.config.launch.dlssInt8 = 'm-int8'
   s.showRow(makeRow())
-  assert.match(info.innerHTML, /INT8 note\./)
+  assert.match(info.innerHTML, /Frame Generation must be Off for this experimental component/)
   values.frame_generation = 'off'
-  s.selectedFrameGenProvider = (rate, gen) => rate === '2x' && gen === 'dlss' ? 'unlocker' : 'none'
-  assert.match(s.frameGeneratorNotes('frame_generation').info.join(' '), /game restart/)
-  s.selectedFrameGenProvider = () => 'native'
-  assert.deepEqual([...s.frameGeneratorNotes('frame_generation').info], [])
+  assert.deepEqual([...s.frameGeneratorNotes('frame_generation').warn], [])
+  s.config.launch.mfgUnlocker = 'C:/custom.dll'
+  assert.match(s.frameGeneratorNotes('frame_generation').warn.join(' '), /Clear any custom DLL override/)
+  s.config.launch.mfgUnlocker = ''
+  s.config.launch.dlssInt8 = 'off'
+  assert.deepEqual([...s.frameGeneratorNotes('frame_generation').warn], [])
 })
 
 test('renderInspectorNotes shows frame generation warnings and runtime callouts on the right panel', () => {

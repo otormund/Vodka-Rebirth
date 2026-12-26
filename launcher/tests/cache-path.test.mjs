@@ -314,13 +314,18 @@ test('a cache error that arrives before the launch click stays visible and the n
   }
 })
 
-test('Apply NV Profile needs only the executable even after a rejected cache edit', async () => {
-  const s = fixture()
-  s.press('bad')
-  s.checks[0].reject('invalid path')
-  await tick()
-  await s.launchProcess('profile')
-  assert.equal(s.started.length, 1)
+test('Apply NV Profile cannot bypass the public capability gate after a rejected cache edit', async () => {
+  for (const platform of [{}, { profile: false }]) {
+    const s = fixture()
+    s.boot = { platform }
+    s.press('bad')
+    s.checks[0].reject('invalid path')
+    await tick()
+    await s.launchProcess('profile')
+    assert.deepEqual(s.started, [])
+    assert.equal(s.notice, 'invalid path')
+    assert.equal(s.starting, false)
+  }
 })
 
 test('a delayed file picker cannot replace a path saved while it was open', async () => {

@@ -31,7 +31,10 @@ export function buildDiagnostics(config: Config, linesPerSource = 40): Promise<s
 
 /** Call from Copy diagnostics or Copy report. Surface clipboard failures to the user. */
 export async function copyDiagnostics(config: Config, linesPerSource = 40): Promise<void> {
-  await navigator.clipboard.writeText(await buildDiagnostics(config, linesPerSource))
+  // Windows copies through the native command, independent of WebView focus.
+  // Other platforms retain the existing redacted text clipboard fallback.
+  const fallback = await invoke<string | null>('copy_diagnostics', { config, linesPerSource })
+  if (fallback !== null) await navigator.clipboard.writeText(fallback)
 }
 
 export function reportIssue(): Promise<void> {

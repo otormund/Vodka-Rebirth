@@ -17,11 +17,65 @@ These are development goals, not a list of features guaranteed to work in the cu
 
 ## v0.0.1 development status
 
-**This is development source, not a general-purpose playable release.** Rebirth has its own versioning, application identity, local build tools and an isolated internal playtest path. The normal core and launcher still gate game execution and shader preparation; there is no supported public installer or automatic update channel.
+**v0.0.1 is in development and has not been released.** Rebirth has its own versioning, application identity and isolated installation. A local paired QA build has started Play and shader preparation on an RTX 4050 Laptop GPU; final in-world gameplay, shutdown, warm-start, package and update validation are still pending. Public Play and shader preparation require an authenticated paired launcher/core installation and matching replacement-shader inventory. Development builds are not public release packages.
 
-The foundation includes offline build and inspection contracts, local launcher and native-core builds, regression testing and controlled internal playtest tooling. A successful compilation or synthetic test does not establish gameplay compatibility, a particular FPS gain or a lower VRAM requirement. Hardware and visual validation are separate release criteria. See the [changelog](CHANGELOG.md) for the changes planned for v0.0.1.
+The launcher has a separate Blood Orange visual identity, Rebirth repository and community links, runtime management, local save import and diagnostics. A local paired QA build with the restored Mods/VISE controls has been deployed for testing; native-mod permission availability was confirmed after the launcher returned to idle. This is not evidence that a mod works in the game. The installed VISE QA candidate passed 561 frontend and 856 native tests. A subsequent source-only full frontend suite passed 565 tests. Subsequent scoped regression suites cover the Mods status fix, restored built-in Ultrawide, manual NV Profile review, dedicated data/cache folders and local benchmark package verification. These latest source changes still require an integrated build and real-use checks. Automated and synthetic tests are not proof of gameplay compatibility, FPS gains, a lower VRAM minimum or physical controller support. See the [changelog](CHANGELOG.md) for implemented changes and remaining validation.
 
 VODKA documented Windows 10/11 x64, an x86-64-v3 CPU with AVX2, and a Direct3D 12 GPU (NVIDIA RTX or AMD RDNA 2 and newer) with at least 8 GB of VRAM. These are **upstream requirements**, not a Rebirth compatibility guarantee. GPUs with 6 GB of VRAM are a profiling target, not a supported minimum.
+
+## Intended public release workflow
+
+Once v0.0.1 is validated and published, use Rebirth's own authenticated release package from its repository. A clean Rebirth installation will use its own application data, settings, profiles, saves and caches, rather than replacing another VODKA/LMB installation. The verified updater will use Rebirth's own GitHub Releases, not the legacy VODKA update feed; the owner-interactive encrypted-key preparation and offline signer are implemented, but the production key and real signed release/update validation are still pending.
+
+The current launcher implements the following workflow for a paired installation:
+
+1. Select your own legitimate compatible game installation in the launcher. Game assets are not supplied.
+2. Open **System > Runtimes** and use **Install** or **Repair** on individual components as needed. Official and experimental runtimes are separate; each transfer is manually confirmed after reviewing the source and license. Experimental packages can also be imported from an explicitly selected local folder. No runtime is downloaded automatically.
+3. Use **Verify all runtimes** to recheck the installed files. **Verified** means the installed files match the pinned catalog, not that a graphics feature is active, supported by the GPU, safe to execute or proven to work in gameplay. **Checking...** is a verification in progress, not a successful result. Installation alone does not change graphics settings.
+4. Select supported graphics settings; optional experimental activation is a separate choice (see below). Prepare shaders as needed and then use **Play**. Initial shader preparation can take time; compatible caches are retained, but new builds can require some recompilation.
+5. Use the local save import flow if migrating a save. It copies the chosen source without overwriting the original. Review a crash report before sharing it; **Copy report** uses the native Windows clipboard.
+
+### Experimental runtime choices
+
+These are implemented compatibility paths, not hardware certifications:
+
+| Component | Intended eligibility and activation |
+| --- | --- |
+| NVIDIA Reflex 2 Frame Warp | GeForce RTX 20/30/40/50, with a recognized driver and a supported SDK path; Frame Generation must be off. Select Enable after installation and review the settings. |
+| NVIDIA-signed DLSS 5 Neural Rendering | GeForce RTX 50, NVIDIA driver 610.88 or newer; Frame Generation must be off. |
+| Community openNR | Unsigned model for GeForce RTX 20/30/40, NVIDIA driver 610.88 or newer; Frame Generation must be off, and NVIDIA does not support this community path. |
+| DLSS INT8 Accelerator | Community acceleration option for GeForce RTX 20/30. Select the original DLSS INT8 acceleration option; the optional FG hook is only requested for compatible DLSS Frame Generation. |
+| Universal MFG-Unlocker | Community frame-generation option for GeForce RTX 20/30 (2x/3x/4x) or RTX 40 (3x/4x); native RTX 40 2x does not require it. Select the original Unlock frame generation option and compatible DLSS FG settings. |
+
+Frame Warp and Neural Rendering use explicit activation consent in the experimental component's actions menu, bound to a compatible paired build and exact runtime. INT8 and MFG retain their explicit original launch options and cannot hook together. Runtime and actual adapter checks still apply at Play; selection is not proof of success. Community DLLs execute native code with the user's privileges and are not NVIDIA-certified; pinned hashes identify the reviewed bytes but do not guarantee their safety.
+
+### Local mods and VISE
+
+Native mod execution is a separate opt-in and is disabled by default. The **Mods** tab manages the locally installed VISE proxy, plugin and script selections, local folders and ordinary native DLL/ASI mods, including ViceHook. The local package remains user-installed; third-party mod files are not bundled or automatically downloaded. File selection does not authorize execution: review the exact local inventory and current paired build using the Native mods control before Play. Review is required again if the approved selection changes. Shader preparation does not load the selected mods or VISE proxy.
+
+If the permission status is temporarily unavailable during an operation, wait until the launcher is idle and use **Refresh**. The updated source distinguishes a failed status read from a genuinely unsupported build, discards stale permission snapshots during refresh and makes at most one deferred idle retry. This improves diagnosis; it does not authorize mods automatically. In-game plugin/script behavior remains to be validated.
+
+### Built-in Ultrawide and PC Setup
+
+The latest source restores the built-in VI-Ultrawide library by outcome, not an external DLL download. The Ultrawide option in the display settings uses the local `ultrawide/uw-options.ini` beside the Rebirth core when Resolution is Auto; an explicit resolution wins and does not silently change the saved toggle. The public path is in-memory only during Play, does not overwrite an existing options file, and does not restore or change the game's executable. Shader preparation does not activate Ultrawide.
+
+PC Setup's Health scan remains read-only. The restored advisory actions are manual: Apply recommended graphics settings, open NVIDIA's driver download page, and switch to the authenticated bundled shader pack when appropriate without deleting the previous folder.
+
+The source also restores **Apply NV Profile** as a separate, explicitly reviewed NVIDIA shader-heap profile operation. The preview shows the paired core, existing or planned application association, profile and before/after value, including the risk that other applications or VODKA forks share the profile. After explicit confirmation the launcher verifies the paired build and current profile again, applies only the original shader-heap bit if needed, and checks the result using a fresh driver session. Nothing is applied automatically on Play, at startup or by the Health scan. The launcher does not request elevation itself; if the driver requires administrator rights, it advises reopening the launcher as administrator to review and retry, then reopening normally before Play.
+
+These source-level changes have automated fixture coverage, but the latest integrated compilation and real-use checks remain pending. No live NVIDIA driver-profile write has been tested as part of this restoration. Other system-wide setup changes are not claimed as validated here.
+
+### Dedicated data and shader-cache folders
+
+The current development source restores individual **Saves and settings** and **Shader cache** folder selection in the launcher. Browse to or enter a dedicated new/empty folder on an eligible fixed local drive, or select a folder previously registered for this Rebirth installation, then confirm the change. Rebirth checks the folder's role and ownership before using it; overlapping, redirected, old-port, game, system and install locations are not adopted. The signed launcher/core/shader installation stays separate.
+
+Switching folders does not move, copy, merge or delete any existing settings, saves or caches. A newly selected data folder starts fresh and a new cache folder may need shader preparation. The former folders remain intact and can be selected again; each folder can also be reset to its Rebirth default. Key bindings follow the selected data folder. Copy-only save import remains a separate action. The folder-selection source and regression fixtures are ready for consolidated-build and real-path testing; this is not a claim that the previously installed QA candidate contains this feature.
+
+### Benchmark package preparation
+
+The development source includes a manual import path for the exact reviewed **VIrage 1.0.0 Windows x64** local ZIP. The archive, manifest and expected member hashes are verified before staging the package in Rebirth's local benchmark tools area. Verification of the reviewed ZIP matched all 77 manifest-listed files, as well as the pinned manifest itself. This checks package identity, not successful installation on another PC or runtime functionality.
+
+There is no automatic download, legacy-host fetch or execution at import. A verified package does not enable a benchmark run. The **Start benchmark** control remains unavailable until the dedicated isolated controller and VIrage 1.0.0 report-format validation are completed. Benchmarking and in-game results are therefore not yet release-validated.
 
 ## Building from source (Windows x64)
 
@@ -60,7 +114,7 @@ cargo fetch --locked --target x86_64-pc-windows-msvc
 cargo fetch --locked --target x86_64-pc-windows-msvc --manifest-path launcher/src-tauri/Cargo.toml
 ~~~
 
-For the launcher, also provide the approved local `launcher/.pnpm-store` (store v11) corresponding to its pinned [pnpm lockfile](launcher/pnpm-lock.yaml), using the reviewed pinned pnpm CLI with dependency lifecycle scripts disabled. The launcher recipe does not bootstrap npm, silently fetch missing packages or install tools; its check reports missing or mismatched inputs. The pinned bundle hash, supported versions and checks are defined in the [launcher build recipe](tools/rebirth/build.mjs).
+For the launcher, also provide the approved local `launcher/.pnpm-store` (store v11) corresponding to its pinned [pnpm lockfile](launcher/pnpm-lock.yaml), using the reviewed pinned pnpm CLI with dependency lifecycle scripts disabled. The launcher recipe does not bootstrap npm, silently fetch missing packages or install tools; its check reports missing or mismatched inputs.
 
 ### 3. Compile the native core
 
@@ -77,6 +131,17 @@ cargo build --locked --offline --release -j 3 -p larp --bin vodka
 
 The executable is `target/release/vodka.exe`. Here `--release` selects the optimized Cargo profile; it does not create or publish a Rebirth release. For a debug build, omit `--release` (output: `target/debug/vodka.exe`).
 
+For the future signed public release, the author-only core recipe is separate. It has passed offline synthetic tests, but has not yet produced a public release. The reviewed author checkout must be clean, at the neutral path `C:\RebirthRelease\Vodka-Rebirth` on the Windows system drive, and contain the configured public signing key. The author supplies the exact reviewed full commit and the same paired build ID as the launcher. The read-only preflight is:
+
+~~~powershell
+$reviewedCommit = (git rev-parse HEAD).Trim()
+$pairedBuildId = 'REPLACE_WITH_REVIEWED_PAIRED_BUILD_ID'
+node tools/rebirth/core-build.mjs preflight --reviewed-commit $reviewedCommit --build-id $pairedBuildId
+node --test tools/rebirth/core-build.test.mjs
+~~~
+
+The preflight neither compiles a release nor issues a release receipt. The actual author release build requires separate authorization, fresh isolated output, at least 32 GiB free, reviewed signing trust and a fresh exact replacement shader inventory with per-file and aggregate hashes independently checked by the packager before signing. A development executable or an old shader pack is not a substitute for that verification.
+
 The core build script automatically compiles tracked HLSL replacements under `shaders/replace/` with DXC, writes the generated pack to `target/shader-replace/` and stages it for the appropriate executable layout. Pay attention to shader compilation failures: a copied pack from another version is not a substitute for the outputs of your source build. This is **not** precompilation of the game's entire shader cache.
 
 You can record and inspect your own known build without opening the game:
@@ -87,7 +152,7 @@ Get-FileHash -Algorithm SHA256 .\target\release\vodka.exe
 powershell.exe -NoProfile -File .\tools\rebirth\core-smoke.ps1 -Action Plan
 ~~~
 
-The [core inspection tool](tools/rebirth/core-smoke.ps1) also supports a verified StageOnly action with a supplied SHA-256 and a separate HostOffline CLI smoke that checks the inspection-only contract in a temporary profile. The normal executable intentionally rejects gameplay and shader-preparation commands at this stage. See [developer checks](docs/development/testing.md) for focused regression tests; upstream integrated provisioning instructions do not apply to this development checkpoint.
+See the [developer checks](docs/development/testing.md) for regression tests. A dev-stamped executable is for inspection and cannot substitute for an authenticated public release pair.
 
 ### 4. Compile the launcher (optional)
 
@@ -103,13 +168,14 @@ node tools/rebirth/build.mjs debug
 
 The verification recipe checks the pinned tools, registry archives and frontend inputs. It builds fresh frontend assets from the local pnpm store with a frozen lock and lifecycle scripts disabled, then compiles the native launcher. Debug output: `launcher/src-tauri/target/debug/vodka-rebirth-launcher.exe`.
 
-For the optimized launcher profile, use a clean committed checkout and run:
+For an author-approved, optimized public launcher build, use a clean reviewed commit, the configured signing public key and the same build ID as the native core. The ID combines the first 12 lowercase hexadecimal commit characters, a hyphen and a 14-digit UTC timestamp:
 
 ~~~powershell
-node tools/rebirth/build.mjs release
+$BuildId = (git rev-parse --short=12 HEAD) + '-' + (Get-Date -AsUTC -Format yyyyMMddHHmmss)
+node tools/rebirth/build.mjs release --build-id $BuildId
 ~~~
 
-Output: `launcher/src-tauri/target/release/vodka-rebirth-launcher.exe`. Build receipts are saved under `launcher/src-tauri/target/rebirth-evidence/`. To use a fresh native build target instead of the existing build cache, append `--clean` to the debug or release command; the build recipe checks the separate free-space requirement and writes the output path in its receipt. These commands neither produce an installer nor enable gameplay.
+Output: `launcher/src-tauri/target/release/vodka-rebirth-launcher.exe`. Build receipts are saved under `launcher/src-tauri/target/rebirth-evidence/`. Add --clean for an isolated fresh native target. Compiling alone does not produce an installer or signed installation receipt, enable public gameplay, or publish a release.
 
 ### 5. Internal playtest build (separate and optional)
 
@@ -124,18 +190,13 @@ powershell.exe -NoProfile -File .\tools\rebirth\playtest.ps1 -Action Plan
 
 Output: `target/release/vodka-playtest.exe`. Plan is an inspection step, not a game launch.
 
-Actual internal testing requires additional approved local inputs: the exact verified runner and matching replacement shader pack, the pinned D3D12 Agility runtime and license, the wrapper's verified vendor runtime sidecars and exact cache seed, a fresh isolated Rebirth profile, and your own legitimate compatible game installation. Those runtime prerequisites, including the pinned translation seed inventory, are not supplied by the source build or this repository. The [internal playtest wrapper](tools/rebirth/playtest.ps1) defines the required fingerprints and supported actions. If an input is unavailable or a hash does not match, stop rather than bypassing verification, downloading arbitrary DLLs, or using the old updater. Compilation is supported independently of these internal inputs.
+Actual internal testing requires additional approved local inputs: the exact verified runner and matching replacement shader pack, the pinned D3D12 Agility runtime and license, the wrapper's verified vendor runtime sidecars and private cache seed, a fresh isolated Rebirth profile, and your own legitimate compatible game installation. Those runtime prerequisites and game assets are not supplied by the source build. If an input is unavailable or a hash does not match, stop rather than bypassing verification, downloading arbitrary DLLs, or using the old updater.
 
-The wrapper separates Plan, StageOnly, Verify and the explicit local-risk Run action; running the game is not part of this source-build quick start. The internal runner uses a private test profile, disables ordinary mod loading and stages no optional mods. A normal Windows process is not a security sandbox; GPU vendor runtimes may use their own system caches or networking. Do not run it against a primary game save or overwrite another port's installation.
+Review the Plan, StageOnly and Verify actions of the playtest wrapper before any separate explicit local-risk test. The internal runner uses a private test profile, disables ordinary mod loading and stages no optional mods. A normal Windows process is not a security sandbox; GPU vendor runtimes may use their own system caches or networking. Do not run it against a primary game save or overwrite another port's installation.
 
 ## Development and contribution
 
-- [Contributing](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md): reproducible issues, patches, tests, engineering standards and attribution.
-- [Architecture](docs/development/architecture.md) and [verification](docs/development/testing.md): code structure and focused regression checks.
-- [Shader cache principles](docs/development/shader-cache.md) and [performance methodology](docs/development/performance.md): preserve compatible caches and use comparable, measured runs with visual checks. See the [changelog](CHANGELOG.md) for Rebirth-specific cache impact.
-- [Local performance comparison tool](tools/rebirth/perf.mjs), [cache seed tool](tools/rebirth/cache-seed.ps1) and [launcher smoke tool](tools/rebirth/smoke-launcher.ps1): source-visible tooling for separate, controlled checks.
-
-The inherited development guides also describe upstream deployment and preparation workflows. Those workflows are not current Rebirth install or gameplay instructions; use the source-build and inspection paths above for this development checkpoint.
+- [Contributing](CONTRIBUTING.md): reproducible issues, patches, tests and attribution. See [AGENTS.md](AGENTS.md) for repository engineering guidelines.
 
 Game assets and proprietary game binaries are **not included**. The repository is not a distributor of the game. Any in-game test requires your own legitimate compatible copy; keep game files, personal saves, caches, private logs and dumps out of the repository.
 

@@ -1,5 +1,7 @@
 //! A local, opt-in report. Never send logs, paths or settings in the issue URL.
 mod redact;
+#[cfg(any(windows, test))]
+mod clipboard;
 #[cfg(test)]
 mod tests;
 
@@ -18,13 +20,8 @@ use std::{
 };
 use tauri::{State, async_runtime};
 
-// The repository disables blank issues. Use the bug form's actual field IDs.
-pub(crate) const ISSUE_URL: &str = concat!(
-    "https://github.com/skuza-oss/vodka/issues/new?template=bug_report.yml",
-    "&title=The%20game%20closed%20unexpectedly",
-    "&what=The%20game%20closed%20unexpectedly.%20See%20diagnostics%20below.",
-    "&logs=Review%20and%20paste%20the%20copied%20diagnostics%20here."
-);
+// Do not assume a particular issue template or include any report data.
+pub(crate) const ISSUE_URL: &str = "https://github.com/otormund/Vodka-Rebirth/issues/new";
 
 const MAX_LINES: usize = 100;
 const MAX_LINE_BYTES: usize = 4096;
@@ -447,6 +444,32 @@ pub(crate) async fn build_diagnostics(
     })
     .await
     .map_err(|_| "Could not build diagnostics.".to_owned())
+}
+
+/// Copy only the same bounded, redacted report the existing read-only IPC returns.
+/// Windows writes it natively, without relying on WebView clipboard permission
+/// after asynchronous report generation. Other platforms keep the browser path.
+#[tauri::command]
+pub(crate) async fn copy_diagnostics(
+    window: tauri::WebviewWindow,
+    state: State<'_, Launcher>,
+    config: Config,
+    lines_per_source: Option<usize>,
+) -> Reply<Option<String>> {
+    if window.label() != "main" {
+        return Err("Diagnostics copy is available only from the launcher window.".into());
+    }
+    let text = build_diagnostics(state, config, lines_per_source).await?;
+    #[cfg(windows)]
+    {
+        let owner = window.hwnd().map_err(|e| format!("Could not identify launcher window: {e}"))?.0 as usize;
+        async_runtime::spawn_blocking(move || clipboard::write(owner, &text))
+            .await.map_err(|_| "Could not copy diagnostics.".to_owned())?
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(None)
+    }
+    #[cfg(not(windows))]
+    { Ok(Some(text)) }
 }
 
 fn runtime_version<'a>(build: Option<&str>, launcher_build: &str, version: &'a str) -> &'a str {

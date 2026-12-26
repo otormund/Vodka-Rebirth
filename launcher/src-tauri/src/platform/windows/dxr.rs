@@ -61,6 +61,8 @@ pub(crate) fn query_tier(luid: Option<(u32, i32)>, agility: Option<&Path>) -> Ti
 }
 
 // --- NVAPI driver settings ------------------------------------------------
+#[path = "nvprofile.rs"]
+pub(crate) mod nvprofile;
 
 const INITIALIZE: u32 = 0x0150_E828;
 const CREATE_SESSION: u32 = 0x0694_D52E;
@@ -68,6 +70,11 @@ const DESTROY_SESSION: u32 = 0xDAD9_CFF8;
 const LOAD_SETTINGS: u32 = 0x375D_BD6B;
 const SAVE_SETTINGS: u32 = 0xFCBC_7E14;
 const FIND_APPLICATION_BY_NAME: u32 = 0xEEE5_66B2;
+// Optional, fixed operations used only by the explicitly reviewed original
+// shader-heap profile action; DXR inspection does not depend on them.
+const FIND_PROFILE_BY_NAME: u32 = 0x7E4A_9A0B;
+const CREATE_PROFILE: u32 = 0xCC17_6068;
+const CREATE_APPLICATION: u32 = 0x4347_A9DE;
 const GET_SETTING: u32 = 0x73BF_8338;
 const SET_SETTING: u32 = 0x577D_D202;
 // Optional: without them nothing is written.
@@ -159,6 +166,9 @@ struct Api {
     load_settings: unsafe extern "C" fn(Handle) -> i32,
     save_settings: unsafe extern "C" fn(Handle) -> i32,
     find_application_by_name: unsafe extern "C" fn(Handle, *mut u16, *mut Handle, *mut Application) -> i32,
+    find_profile_by_name: Option<unsafe extern "C" fn(Handle,*mut u16,*mut Handle)->i32>,
+    create_profile: Option<unsafe extern "C" fn(Handle,*mut Profile,*mut Handle)->i32>,
+    create_application: Option<unsafe extern "C" fn(Handle,Handle,*mut Application)->i32>,
     get_setting: unsafe extern "C" fn(Handle, Handle, u32, *mut Setting) -> i32,
     set_setting: unsafe extern "C" fn(Handle, Handle, *mut Setting) -> i32,
     get_profile_info: Option<unsafe extern "C" fn(Handle, Handle, *mut Profile) -> i32>,
@@ -234,6 +244,9 @@ unsafe fn resolve(module: windows::Win32::Foundation::HMODULE) -> Result<Api, Fa
                 FIND_APPLICATION_BY_NAME,
                 "NvAPI_DRS_FindApplicationByName",
             )?),
+            find_profile_by_name: find(FIND_PROFILE_BY_NAME).map(|f|std::mem::transmute(f)),
+            create_profile: find(CREATE_PROFILE).map(|f|std::mem::transmute(f)),
+            create_application: find(CREATE_APPLICATION).map(|f|std::mem::transmute(f)),
             get_setting: std::mem::transmute(need(GET_SETTING, "NvAPI_DRS_GetSetting")?),
             set_setting: std::mem::transmute(need(SET_SETTING, "NvAPI_DRS_SetSetting")?),
             get_profile_info: find(GET_PROFILE_INFO).map(|f| std::mem::transmute(f)),

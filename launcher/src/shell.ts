@@ -19,6 +19,8 @@ import { benchmarkPage } from './pages/benchmark'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
 import { gameFileWarning, launchNotices, playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
+import { downloadExperimentalRuntime, importExperimentalRuntime, refreshExperimentalActivation,
+  refreshExperimentalRuntimes, reviewExperimentalActivation, revokeExperimentalActivation } from './experimental-runtime'
 import {
   drawSettingsTabContent,
   flushPendingWrites,
@@ -31,7 +33,6 @@ import {
   toggleVramDetails,
 } from './pages/settings'
 import {
-  installRuntimeIds,
   refreshPcChecks,
   refreshRuntimes,
   runSetupAction,
@@ -55,7 +56,6 @@ import {
 import { changePath, pickPath, refreshReady } from './paths'
 import { refreshSettings, saveConfig, scheduleColorSave } from './persistence'
 import {
-  dlssFgStackState,
   el,
   isBusyProcess,
   larpRootDir,
@@ -158,7 +158,7 @@ function getTopbarSubtitle(): string {
     case 'Mods':
       return t('Changes apply the next time you play.')
     case 'Benchmark':
-      return t('Measure frame rates with VIrage and compare runs.')
+      return t('Import a local VIrage package and compare saved runs.')
     case 'Saves':
       return t('VODKA backs up your saves before every import or update.')
     case 'Logs':
@@ -264,6 +264,24 @@ function updateChrome(): void {
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.runtimeAuto?.active || !!state.setupBusy || state.updateInstalling || btn.dataset.unavailable === 'true'
+  }
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-experimental-runtime]')) {
+    btn.disabled = state.boot?.platform?.experimentalRuntimeImport !== true || isBusyProcess() ||
+      state.runtimeBusy || !!state.runtimeAuto?.active || !!state.setupBusy || state.updateInstalling ||
+      state.editingProfile || state.experimentalImportPending || state.experimentalRuntimeLoading ||
+      state.experimentalActivationPending || state.experimentalActivationLoading ||
+      state.runtimeLoading || btn.dataset.unavailable === 'true' || !state.experimentalImports?.some(row => row.id === btn.dataset.experimentalRuntime)
+  }
+  const recheckExperimental = el<HTMLButtonElement>('recheck-experimental-runtimes')
+  if (recheckExperimental) recheckExperimental.disabled = state.boot?.platform?.experimentalRuntimeImport !== true ||
+    isBusyProcess() || state.runtimeBusy || !!state.runtimeAuto?.active || !!state.setupBusy || state.updateInstalling ||
+    state.editingProfile || state.experimentalImportPending || state.experimentalRuntimeLoading ||
+    state.experimentalActivationPending || state.experimentalActivationLoading
+  for (const btn of document.querySelectorAll<HTMLButtonElement | HTMLInputElement>('[data-experimental-activation]')) {
+    btn.disabled = state.boot?.platform?.experimentalRuntimeImport !== true || isBusyProcess() ||
+      state.runtimeBusy || !!state.runtimeAuto?.active || !!state.setupBusy || state.updateInstalling ||
+      state.editingProfile || state.experimentalImportPending || state.experimentalRuntimeLoading ||
+      state.experimentalActivationPending || state.experimentalActivationLoading || btn.dataset.unavailable === "true"
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"]')) {
     btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.runtimeAuto?.active || !!state.setupBusy || state.updateInstalling || !state.config.paths.larpExe
@@ -557,7 +575,7 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
   if (state.editingProfile || isBusyProcess() || state.setupBusy || state.runtimeBusy ||
       (kind !== 'play' && state.runtimeAuto?.active) || state.modsBusy || state.updateInstalling) return
   if (state.boot?.platform?.importPath || (kind !== 'profile' && requiredSetupFailure())) return
-  if (kind === 'profile' && state.boot?.platform?.profile === false) return
+  if (kind === 'profile' && state.boot?.platform?.profile !== true) return
   if (!pathsReady(kind, state.pathStates)) return
   if (kind === 'play') state.runtimeAuto?.beginPlay()
   state.starting = true
@@ -646,11 +664,19 @@ function selectTab(destination: string, focus = false): void {
     renderPane()
     const canvas = el('canvas')
     if (canvas) canvas.scrollTop = 0
-    if (state.tab === 'Settings' || state.tab === 'Play') void refreshSettings()
+    if (state.tab === 'Settings' || state.tab === 'Play') {
+      void refreshSettings()
+      if (!state.experimentalActivation && state.boot?.platform?.experimentalRuntimeImport === true)
+        void refreshExperimentalActivation(false)
+    }
     if (state.tab === 'Settings' && state.settingsTab === 'display') void refreshDisplays()
     if (state.tab === 'System') {
       void refreshPcChecks().then(updateSystemBadge)
       if (!state.runtimeBusy && !state.runtimeAuto?.active) void refreshRuntimes()
+      if (state.boot?.platform?.experimentalRuntimeImport === true && state.subTab === 'Runtimes') {
+        void refreshExperimentalRuntimes()
+        void refreshExperimentalActivation(false)
+      }
     }
     if (state.tab === 'Saves') void refreshSaveSources()
     if (state.tab === 'Mods') void refreshMods()
@@ -859,7 +885,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await resetRemap()
       break
     case 'install-dlss-fg':
-      await installRuntimeIds(dlssFgStackState().missingIds)
+      setNotice(t('Install audited components individually. Automatic downloads and file import are not available.'), true)
       break
     case 'reload-settings':
       await refreshSettings(true)
@@ -880,6 +906,21 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'refresh-runtimes':
       if (!state.runtimeBusy && !state.runtimeAuto?.active) await refreshRuntimes()
+      break
+    case 'refresh-experimental-runtimes':
+      await Promise.all([refreshRuntimes(), refreshExperimentalRuntimes(), refreshExperimentalActivation()])
+      break
+    case 'review-experimental-activation':
+      await reviewExperimentalActivation(triggerBtn?.dataset.experimentalActivation ?? '')
+      break
+    case 'revoke-experimental-activation':
+      await revokeExperimentalActivation(triggerBtn?.dataset.experimentalActivation === 'stale' ? undefined : triggerBtn?.dataset.experimentalActivation)
+      break
+    case 'import-experimental-runtime':
+      await importExperimentalRuntime(triggerBtn?.dataset.experimentalRuntime ?? '')
+      break
+    case 'download-experimental-runtime':
+      await downloadExperimentalRuntime(triggerBtn?.dataset.experimentalRuntime ?? '')
       break
     case 'copy-runtime-dir': {
       const dir = larpRootDir()
@@ -949,7 +990,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'saves-open':
     case 'saves-browse':
     case 'saves-import':
-    case 'saves-use':
       await runSaveAction(name, triggerBtn)
       break
     case 'previous-versions':
@@ -998,7 +1038,7 @@ function fitTopBar(): void {
     const padding = parseFloat(getComputedStyle(nav).paddingInlineStart)
     return span + 2 * padding > nav.getBoundingClientRect().width + 0.5
   }
-  // Keep the official domain visible as long as the navigation fits.
+  // Keep the repository label visible as long as the navigation fits.
   top.classList.remove('compact-links', 'support-icons', 'icon-links')
   if (!overflows()) return
   top.classList.add('compact-links')
@@ -1018,8 +1058,9 @@ function mountShell(): void {
   listenForClose()
   window.addEventListener('resize', fitShell)
   void document.fonts.ready.then(fitShell)
-  const websiteTitle = tx('Open the official VODKA website (vodka.build)')
-  const brandMark = `<svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="588 545 360 363" width="30" height="30" aria-hidden="true" data-tauri-drag-region><g class="mark" fill="var(--accent, #ff7412)"><mask id="dawn-brand-cut" maskUnits="userSpaceOnUse" x="588" y="545" width="360" height="363"><rect x="588" y="545" width="360" height="363" fill="white"/><path fill="black" class="ink" d="M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z"/></mask><path mask="url(#dawn-brand-cut)" d="M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z"/></g></svg>`
+  const websiteTitle = tx('Open the official Vodka Rebirth repository on GitHub')
+  const fluxerTitle = tx('Join the Vodka Rebirth server on Fluxer')
+  const brandMark = `<svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="588 545 360 363" width="30" height="30" aria-hidden="true" data-tauri-drag-region><g class="mark" fill="var(--accent, #FF5026)"><mask id="dawn-brand-cut" maskUnits="userSpaceOnUse" x="588" y="545" width="360" height="363"><rect x="588" y="545" width="360" height="363" fill="white"/><path fill="black" class="ink" d="M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z"/></mask><path mask="url(#dawn-brand-cut)" d="M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z"/></g></svg>`
   closeDropdown(app)
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
@@ -1032,7 +1073,7 @@ function mountShell(): void {
       </div>
 
       <header class="top" data-tauri-drag-region>
-        <div class="brand" data-tauri-drag-region>${brandMark}<b data-tauri-drag-region>Vodka Rebirth</b><small data-tauri-drag-region>Offline foundation</small></div>
+        <div class="brand" data-tauri-drag-region>${brandMark}<b data-tauri-drag-region>Vodka Rebirth</b></div>
         <nav class="nav" role="tablist" aria-label="${tx('Primary views')}">
           <span class="slab"></span>
           ${primary.map(id => `<button class="nv" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="pane"
@@ -1044,15 +1085,11 @@ function mountShell(): void {
         <div class="rail-links">
           <button type="button" class="rail-link website" data-action="open-link" data-link="website" aria-label="${websiteTitle}" title="${websiteTitle}">
             <span class="rail-link-icon">${icons.website}</span>
-            <span class="rail-link-text"><strong dir="ltr">vodka.build</strong><small>${tx('Official website')}</small></span>
+            <span class="rail-link-text"><strong dir="ltr">GitHub</strong><small>${tx('Official repo')}</small></span>
           </button>
-          <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" aria-label="${tx('Join Fluxer')}" title="${tx('Join the VODKA server on Fluxer')}">
+          <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" aria-label="${fluxerTitle}" title="${fluxerTitle}">
             <span class="rail-link-icon">${icons.fluxer}</span>
-            <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('VODKA community')}</small></span>
-          </button>
-          <button type="button" class="rail-link kofi" data-action="open-link" data-link="kofi" aria-label="${tx('Support VODKA')}" title="${tx('Support VODKA on Ko-fi')}">
-            <span class="rail-link-icon">${icons.kofi}</span>
-            <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
+            <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('Vodka Rebirth community')}</small></span>
           </button>
         </div>
       </header>
@@ -1091,11 +1128,7 @@ function mountShell(): void {
   }
   const menu = el('update-menu')!
   menu.addEventListener('beforetoggle', drawUpdateUi)
-  menu.addEventListener('toggle', event => {
-    positionUpdateMenu()
-    // Opening the version menu is the check. Known updates are offered at once.
-    if ((event as ToggleEvent).newState === 'open' && !state.updateInfo?.updateAvailable) void checkForUpdates(true)
-  })
+  menu.addEventListener('toggle', positionUpdateMenu)
   el('canvas')!.addEventListener('scroll', positionUpdateMenu)
   shellObserver?.disconnect()
   shellObserver = new ResizeObserver(entries => {

@@ -69,7 +69,7 @@ function updateSyncPill(): void {
       ? `<button type="button" class="link-btn">${tx('Retry')}</button>` : ''}`
     const retry = pill.querySelector('button')
     if (retry) retry.onclick = () => {
-      if (!state.updateInstalling) void state.saveError?.retry?.()
+      if (!state.updateInstalling && !state.stateRootChanging) void state.saveError?.retry?.()
     }
     return
   }

@@ -16,8 +16,7 @@ export function confirmAction(heading: string, body: string, action: string, can
       <button class="btn sm" value="cancel" autofocus>${esc(cancel)}</button>
       <button class="btn sm primary" value="confirm">${esc(action)}</button>
     </form>`
-  const link = dialog.querySelector<HTMLButtonElement>('button[data-link]')
-  if (link) link.onclick = async () => {
+  for (const link of dialog.querySelectorAll<HTMLButtonElement>('button[data-link]')) link.onclick = async () => {
     try {
       await invoke('open_link', { name: link.dataset.link })
     } catch (error) {

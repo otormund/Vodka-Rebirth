@@ -1,11 +1,10 @@
-//! Run the published VIrage package and keep its results in the launcher folder.
+//! Review and import a local VIrage package, and inspect retained benchmark results.
 
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -16,41 +15,24 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::{self, Config, GAME_EXE},
+    Config,
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
-const VERSION: &str = "0.7.3.post1";
-const PACKAGE: &str = "virage-v0.7.3.post1-win-x64";
-// Built from audited VIrage v0.7.3 source (commit 051e97ea + shutdown/warmup fixes)
-// and pinned to the GTA Hub release that ships this package.
-const SHA256: &str = "6cf62eefc08fa4f4b754e2d645f490c2cffeb32c93f35244c0749e9d197d1423";
+#[path = "benchmark_package.rs"]
+mod package;
+use package::{PACKAGE, VERSION};
 
-const PACKAGE_URL: &str =
-    "https://git.gtahub.st/skuza/vodka/releases/download/v0.9.0/virage-v0.7.3.post1-win-x64.zip";
-
-fn package_redirect(url: &str) -> bool {
-    let Some((id, file)) = url.strip_prefix("https://lucia.st/git/skuza/vodka/v0.9.0/")
-        .and_then(|path| path.split_once('/')) else {
-        return false;
-    };
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && file == format!("{PACKAGE}.zip")
+/// Explicit local ZIP selection. Caller holds operation/installation locks.
+/// Importing the package never authorizes benchmark execution.
+pub(crate) fn import_local_package(base: &Path, archive: &Path) -> Result<()> {
+    package::import(base, archive)
 }
 
-#[test]
-fn benchmark_package_only_accepts_its_gtahub_attachment() {
-    let target = format!("https://lucia.st/git/skuza/vodka/v0.9.0/18745/{PACKAGE}.zip");
-    assert!(package_redirect(&target));
-    assert!(!package_redirect(&target.replace("lucia.st", "example.org")));
-    assert!(!package_redirect(&target.replace("v0.9.0", "v0.9.1")));
-    assert!(!package_redirect(&target.replace(PACKAGE, "other")));
-}
 const DISTURBED: &str = "Benchmark was disturbed by background load or window focus loss.";
-const DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
 pub const TRACKS: &[&str] = &[
     "virage-reference",
     "atlantic",
@@ -255,7 +237,7 @@ fn cache_ready(root: &Path) -> bool {
     false
 }
 
-pub fn overview(base: &Path, control: &Control, cache_dir: &Path) -> Overview {
+pub fn overview(base: &Path, control: &Control, _cache_dir: &Path) -> Overview {
     let active = control.active.load(Ordering::Acquire);
     let mut runs: Vec<_> = directories(&base.join("benchmarks"))
         .into_iter()
@@ -283,13 +265,14 @@ pub fn overview(base: &Path, control: &Control, cache_dir: &Path) -> Overview {
         })
         .collect();
     runs.sort_by(|a, b| (&b.meta.started, &b.id).cmp(&(&a.meta.started, &a.id)));
-    let virage_installed = complete(&base.join("benchmark-tools").join(PACKAGE));
+    let virage_installed = package::is_installed(base);
     Overview {
         active,
-        // Active runs poll history. Avoid scanning the cache during measurements.
-        cache_ready: !active && cache_ready(cache_dir),
+        // The local package is not a runnable benchmark and must never
+        // imply that the player's cache is an isolated benchmark cache.
+        cache_ready: false,
         virage_installed,
-        downloading: active && !virage_installed,
+        downloading: false,
         virage_version: VERSION,
         runs,
     }
@@ -326,99 +309,6 @@ pub fn delete_run(base: &Path, id: &str, control: &Control) -> Result<()> {
     );
     fs::remove_dir_all(run_directory(base, id)?)?;
     Ok(())
-}
-
-fn complete(dir: &Path) -> bool {
-    dir.join("virage.exe").is_file()
-        && dir.join("tools/virage.dll").is_file()
-        && dir.join("manifest.json").is_file()
-}
-
-fn install(base: &Path, cancel: &CancellationToken) -> Result<Option<PathBuf>> {
-    let tools = base.join("benchmark-tools");
-    let installed = tools.join(PACKAGE);
-    if complete(&installed) {
-        return Ok(Some(installed));
-    }
-    ensure!(
-        !installed.exists(),
-        "The VIrage installation is incomplete. Remove {} and try again.",
-        installed.display()
-    );
-    if cancel.is_cancelled() {
-        return Ok(None);
-    }
-    fs::create_dir_all(&tools)?;
-    let staging = tempfile::tempdir_in(&tools)?;
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if matches!(attempt.previous(), [original] if original.as_str() == PACKAGE_URL)
-                && package_redirect(attempt.url().as_str())
-            {
-                attempt.follow()
-            } else {
-                attempt.error("Unexpected VIrage package redirect")
-            }
-        }))
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(900))
-        .user_agent(format!(
-            "VODKA-Launcher/{}",
-            crate::updater::CURRENT_VERSION
-        ))
-        .build()?;
-    if cancel.is_cancelled() {
-        return Ok(None);
-    }
-    let Some(archive) = download(client.get(PACKAGE_URL), cancel, &tools)? else {
-        return Ok(None);
-    };
-    zip::ZipArchive::new(archive)?.extract(staging.path())?;
-    let unpacked = staging.path().join(PACKAGE);
-    ensure!(complete(&unpacked), "The VIrage archive is incomplete");
-    if cancel.is_cancelled() {
-        return Ok(None);
-    }
-    fs::rename(unpacked, &installed)?;
-    Ok(Some(installed))
-}
-
-fn download(
-    request: reqwest::RequestBuilder,
-    cancel: &CancellationToken,
-    tools: &Path,
-) -> Result<Option<File>> {
-    // As in runtime installation, dropping the transfer interrupts both a
-    // stalled send and a stalled body read, and discards the partial file.
-    let transfer = async {
-        let mut response = request.send().await?.error_for_status()?;
-        let mut archive = tempfile::tempfile_in(tools)?;
-        let mut hash = Sha256::new();
-        let mut bytes = 0u64;
-        while let Some(chunk) = response.chunk().await? {
-            if cancel.is_cancelled() {
-                return Ok(None);
-            }
-            bytes += chunk.len() as u64;
-            ensure!(bytes <= DOWNLOAD_LIMIT, "The VIrage archive is too large");
-            hash.update(&chunk);
-            archive.write_all(&chunk)?;
-        }
-        let actual = format!("{:x}", hash.finalize());
-        ensure!(
-            actual.eq_ignore_ascii_case(SHA256),
-            "SHA-256 mismatch for {PACKAGE}. Expected {SHA256}, received {actual}"
-        );
-        archive.seek(SeekFrom::Start(0))?;
-        Ok::<_, anyhow::Error>(Some(archive))
-    };
-    let result = tauri::async_runtime::block_on(cancel.run_until_cancelled(transfer));
-    if cancel.is_cancelled() {
-        return Ok(None);
-    }
-    result.unwrap_or(Ok(None)).context("Downloading VIrage")
 }
 
 /// The run's configuration and the title settings it changes.
@@ -680,162 +570,11 @@ fn execute_run(
     Ok(())
 }
 
-#[cfg(windows)]
-pub fn run(
-    base: &Path,
-    config: &Config,
-    request: &Request,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    ensure!(
-        TRACKS.contains(&request.track.as_str()),
-        "Unknown VIrage track"
-    );
-    ensure!(
-        matches!(request.repeats, 1 | 3 | 5) && request.variants.len() <= 3,
-        "Invalid benchmark series"
-    );
-    config.validate()?;
-    let variants: Vec<_> = std::iter::once(None)
-        .chain(request.variants.iter().map(Some))
-        .map(|variant| variant_config(config, variant, request.uncapped))
-        .collect::<Result<_>>()?;
-    // Ordinary Win32 paths: a verbatim prefix would reach the game's virtual drive.
-    let core = std::path::absolute(&config.paths.larp_exe)?;
-    let game = std::path::absolute(config.paths.game_dir.join(GAME_EXE))?;
-    let data = config::data_dir(&config.paths.data_dir)?;
-    let title_settings = settings::read_optional(&settings::path(&data))?;
-    let Some(package) = install(base, cancel)? else {
-        return Ok(());
-    };
-    let track = if matches!(
-        request.track.as_str(),
-        "virage-reference" | "atlantic" | "atlantic-day-night"
-    ) {
-        package.join("tracks")
-    } else {
-        package.join("tracks/zones")
-    }
-    .join(format!("{}.toml", request.track));
-    ensure!(
-        track.is_file(),
-        "VIrage track is missing: {}",
-        track.display()
-    );
-    let adapter = crate::hardware::detect().gpu;
-    let history = base.join("benchmarks");
-    fs::create_dir_all(&history)?;
-    let scratch = tempfile::tempdir_in(base)?;
-    let batch = scratch
-        .path()
-        .file_name()
-        .context("Invalid benchmark series directory")?
-        .to_string_lossy()
-        .into_owned();
-    for (variant, (config, overrides)) in variants.into_iter().enumerate() {
-        if cancel.is_cancelled() {
-            break;
-        }
-        // The run's own copy of the title settings: the player's file is never changed.
-        let isolated = scratch.path().join(variant.to_string());
-        let ini = settings::path(&isolated);
-        settings::atomic_write(&ini, title_settings.as_bytes())?;
-        let values = settings::load(&isolated)?;
-        let play = crate::process::benchmark_command(config.clone())?;
-        // A fixed folder: LARP_MODS_DIR is part of the pipeline warm manifest's
-        // identity, so a new path for every run would make the core rebuild
-        // every pipeline at startup instead of reusing the previous run's list.
-        let mods = base.join("benchmark-mods");
-        let mut warmed = false;
-        for repeat in u8::from(!request.warmup)..=request.repeats {
-            if cancel.is_cancelled() {
-                break;
-            }
-            fs::create_dir_all(&mods)?;
-            clear_leftover_mod(&mods)?;
-            let dir = tempfile::Builder::new()
-                .prefix("run-")
-                .tempdir_in(&history)?
-                .keep();
-            let mut runner = Command::new(package.join("virage.exe"));
-            let snapshot = settings_for_run(&mut runner, &play, &config, &values, &overrides);
-            isolate_mods(&mut runner, &mods);
-            runner
-                .current_dir(&package)
-                .stdin(Stdio::null())
-                .stdout(File::create(dir.join("runner.log"))?)
-                .stderr(File::create(dir.join("runner-errors.log"))?)
-                .env_remove("BENCHMARK_BOOT_FALLBACK")
-                .env_remove("VIRAGE_SCOUT")
-                .arg("--track")
-                .arg(&track)
-                .arg("--executable")
-                .arg(&core)
-                .arg("--game")
-                .arg(&game)
-                .arg("--title-settings")
-                .arg(ini.parent().context("Missing settings directory")?)
-                .arg("--runs")
-                .arg(&dir)
-                .arg("--cache")
-                .arg(&config.paths.cache_dir)
-                .arg("--mods-dir")
-                .arg(&mods)
-                .args(["--env-prefix", "LARP_", "--startup-timeout", "900"])
-                .args(port_args(&play));
-            let mut meta = Metadata {
-                batch: batch.clone(),
-                variant,
-                repeat,
-                warmup: repeat == 0,
-                warmed,
-                started: now(),
-                duration: None,
-                track: request.track.clone(),
-                status: "running".into(),
-                message: None,
-                settings: snapshot,
-                vodka: crate::updater::CURRENT_VERSION.to_owned(),
-                virage: VERSION.to_owned(),
-                adapter: adapter.clone(),
-            };
-            execute_run(runner, cancel, &dir, &mut meta)?;
-            if meta.warmup {
-                warmed = meta.status == "complete";
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
+/// A verified local archive is only a prerequisite. The benchmark must
+/// acquire its own authenticated, one-use controller/paired core lane and
+/// isolated game data/cache before this can become an enabled operation.
 pub fn run(_: &Path, _: &Config, _: &Request, _: &CancellationToken) -> Result<()> {
-    anyhow::bail!("VIrage requires Windows");
-}
-
-// Load VIrage's DLL without inheriting the player's executable-side mods.
-fn isolate_mods(runner: &mut Command, mods: &Path) {
-    runner
-        .env("LARP_MODS_DIR", mods)
-        .env("LARP_MODS_DIR_ONLY", "1")
-        .env_remove("LARP_NO_MODS");
-}
-
-/// VIrage refuses a mods folder that still holds its DLL. The core can keep
-/// it open for a moment after the previous run's game exits, so wait for it.
-fn clear_leftover_mod(mods: &Path) -> Result<()> {
-    let dll = mods.join("virage.dll");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        match fs::remove_file(&dll) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) if std::time::Instant::now() >= deadline => {
-                anyhow::bail!("Cannot remove {}: {e}", dll.display())
-            }
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(500)),
-        }
-    }
+    anyhow::bail!("VIrage benchmark controller is not yet available; local package import only")
 }
 
 #[cfg(test)]
@@ -843,19 +582,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runner_loads_only_the_benchmark_mods() {
-        let mut runner = Command::new("virage.exe");
-        runner
-            .env("LARP_NO_MODS", "1")
-            .env("LARP_MODS_DIR", "player");
-        isolate_mods(&mut runner, Path::new("benchmark-mods"));
-        assert_eq!(env_value(&runner, "LARP_MODS_DIR"), Some("benchmark-mods"));
-        assert_eq!(env_value(&runner, "LARP_MODS_DIR_ONLY"), Some("1"));
-        assert!(
-            runner
-                .get_envs()
-                .any(|(key, value)| key == "LARP_NO_MODS" && value.is_none())
-        );
+    fn benchmark_start_remains_closed_without_authenticated_controller() {
+        let base = tempfile::tempdir().unwrap();
+        let request = Request { track: "virage-reference".into(), repeats: 1, warmup: false, uncapped: false, variants: Vec::new() };
+        let error = run(base.path(), &Config::default(), &request, &CancellationToken::new()).unwrap_err();
+        assert!(error.to_string().contains("controller is not yet available"));
+        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -1040,61 +772,17 @@ mod tests {
     }
 
     #[test]
-    fn installed_package_skips_download() {
+    fn mere_package_filenames_do_not_certify_an_installed_tool() {
         let base = tempfile::tempdir().unwrap();
-        let package = base.path().join("benchmark-tools").join(PACKAGE);
-        fs::create_dir_all(package.join("tools")).unwrap();
-        for file in ["virage.exe", "tools/virage.dll", "manifest.json"] {
-            fs::write(package.join(file), []).unwrap();
+        let root = base.path().join("benchmark-tools").join(PACKAGE);
+        fs::create_dir_all(root.join("tools")).unwrap();
+        for name in ["virage.exe", "tools/virage.dll", "manifest.json"] {
+            fs::write(root.join(name), []).unwrap();
         }
-        let control = Control::default();
-        control.active.store(true, Ordering::Release);
-        let status = overview(base.path(), &control, base.path());
-        assert!(status.virage_installed && !status.downloading);
-        assert_eq!(
-            install(base.path(), &control.reset()).unwrap(),
-            Some(package)
-        );
-    }
-
-    #[test]
-    fn stop_interrupts_stalled_headers_and_partial_downloads() {
-        use std::{io::Read, net::TcpListener, sync::mpsc};
-        for partial in [false, true] {
-            let base = tempfile::tempdir().unwrap();
-            let control = Control::default();
-            let cancel = control.reset();
-            let server = TcpListener::bind("127.0.0.1:0").unwrap();
-            let request = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .unwrap()
-                .get(format!("http://{}", server.local_addr().unwrap()));
-            let (tx, rx) = mpsc::channel();
-            thread::scope(|scope| {
-                scope.spawn(|| {
-                    tx.send(download(request, &cancel, base.path())).unwrap();
-                });
-                let (mut socket, _) = server.accept().unwrap();
-                let mut buf = [0; 1024];
-                assert!(socket.read(&mut buf).unwrap() > 0);
-                if partial {
-                    socket
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\nx")
-                        .unwrap();
-                }
-                control.stop();
-                assert!(
-                    rx.recv_timeout(Duration::from_secs(2))
-                        .unwrap()
-                        .unwrap()
-                        .is_none()
-                );
-            });
-            assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
-            assert!(install(base.path(), &cancel).unwrap().is_none());
-        }
+        let status = overview(base.path(), &Control::default(), base.path());
+        assert!(!status.virage_installed && !status.downloading && !status.cache_ready);
+        assert_eq!(status.virage_version, "1.0.0");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
     }
 
     #[cfg(windows)]

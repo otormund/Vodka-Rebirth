@@ -19,6 +19,12 @@ mod playtime;
 mod process;
 #[path = "../../../crates/larp-core/src/rebirth.rs"]
 mod rebirth;
+#[path = "../../../crates/larp-core/src/rebirth_native_mod_policy.rs"]
+mod rebirth_native_mod_policy;
+#[path = "../../../crates/larp-core/src/rebirth_experimental_policy.rs"]
+mod rebirth_experimental_policy;
+mod experimental_activation;
+mod qa_pair;
 mod profiles;
 mod quick_play;
 mod runtimes;
@@ -168,12 +174,12 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
     let first_run = first_run::no_config(&config_path);
     let (config, notice) = match Config::load(&state.base) {
         Ok(config) => (config, None),
-        Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
+        Err(error) => (Config::read_state_selection(&state.base).ok().flatten().unwrap_or_else(||Config::initial(&state.base)), Some(format!("{error:#}"))),
     };
     Ok(Bootstrap {
         platform: platform::capabilities(&state.base, &config),
         first_run: first_run && notice.is_none(),
-        app_version: updater::CURRENT_VERSION.to_owned(),
+        app_version: qa_pair::app_version(),
         system_language: config::system_language(),
         config,
         config_path,
@@ -196,6 +202,38 @@ fn check_path(key: String, path: PathBuf) -> Reply<()> {
 }
 
 #[tauri::command]
+fn select_state_root(state: State<'_, Launcher>,kind:String,path:PathBuf,expected_path:PathBuf,confirmed:bool)->Reply<config::Paths>{
+    #[cfg(not(windows))]
+    {let _=(state,kind,path,expected_path,confirmed);return Err("Alternate state directories require Windows".into());}
+    #[cfg(windows)]
+    {
+        if !confirmed||!matches!(kind.as_str(),"data"|"cache"){return Err("Confirm the exact Rebirth state folder selection".into());}
+        let (_operation,_settings)=begin_operation(&state,"Another launcher operation is in progress")?;
+        if state.runner.busy(){return Err("Stop the current operation before changing state folders.".into());}
+        reply((||{
+            let base=rebirth::root()?;
+            ensure!(base==state.base&&base==process::public_launch::actual_base()?,"Select state for this Windows user's Rebirth profile");
+            let mut cfg=Config::read_state_selection(&base)?.unwrap_or_else(||Config::initial(&base));
+            let (current,other)=if kind=="data"{(&cfg.paths.data_dir,&cfg.paths.cache_dir)}else{(&cfg.paths.cache_dir,&cfg.paths.data_dir)};
+            ensure!(*current==expected_path,"State folder changed. Refresh the launcher before continuing.");
+            let _install=if rebirth::runner(&base)?.is_some(){Some(instance::lock_install(&base.join("install"))?)}else{None};
+            let nonce=crate::platform::proof_random_hex(16).context("Could not generate local state ownership ID")?;
+            let selected=rebirth::register_state_root(&base,&kind,&path,other,Some(&cfg.paths.game_dir),&nonce)?;
+            if kind=="data"{cfg.paths.data_dir=selected;cfg.paths.bindings=PathBuf::new();}
+            else{cfg.paths.cache_dir=selected;}
+            cfg.save_state_selection(&base,&kind)?;
+            Ok(cfg.paths)
+        })())
+    }
+}
+
+#[tauri::command]
+async fn launch_readiness(larp_exe: PathBuf) -> Reply<()> {
+    async_runtime::spawn_blocking(move || reply(process::public_launch::verify_readiness(&larp_exe)))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn is_bundled_shader_dir(larp_exe: PathBuf, path: PathBuf) -> bool {
     pcsetup::shaders::is_bundled_shader_dir(&larp_exe, &path)
 }
@@ -204,12 +242,9 @@ fn is_bundled_shader_dir(larp_exe: PathBuf, path: PathBuf) -> bool {
 /// that the next start refuses.
 #[tauri::command]
 async fn check_bundled_shaders(larp_exe: PathBuf) -> Reply<()> {
-    async_runtime::spawn_blocking(move || {
-        let root = larp_exe.parent().context("Check the VODKA core in Settings → Launcher → Folders.");
-        reply(root.and_then(pcsetup::shaders::ensure_bundled_shaders))
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    async_runtime::spawn_blocking(move || reply(process::public_launch::verify_pair_readiness(&larp_exe)))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 // The mutex serializes saves. A transition to frozen waits for the last
@@ -239,11 +274,11 @@ fn freeze_for_update<T>(state: &Launcher, update: impl FnOnce() -> Result<T>) ->
     let (_operation, mut frozen) =
         begin_operation(state, "Another installation or update is already in progress")
             .map_err(anyhow::Error::msg)?;
-    ensure!(!state.runner.busy(), "Stop VODKA before installing an update");
+    ensure!(!state.runner.busy(), "Stop Vodka Rebirth before installing an update");
     // A PC probe may be waiting on the NVIDIA driver. Never freeze editing
     // behind it. New probes must pass the settings gate after taking this lock.
     let checks = state.pc_checks.try_lock()
-        .map_err(|_| anyhow::anyhow!("Checking your PC…"))?;
+        .map_err(|_| anyhow::anyhow!("Checking your PCâ€¦"))?;
     *frozen = true;
     drop(checks);
     drop(frozen);
@@ -260,7 +295,7 @@ fn updater_rejects_a_busy_pc_probe_without_freezing_settings() {
     let state = Launcher::new(PathBuf::new());
     guarded_pc_checks(&state, || {
         let update = freeze_for_update(&state, || -> Result<()> { panic!("overlapped probe") });
-        assert_eq!(update.unwrap_err().to_string(), "Checking your PC…");
+        assert_eq!(update.unwrap_err().to_string(), "Checking your PCâ€¦");
         assert!(settings_write(&state.settings_io).is_ok());
     }).unwrap();
     freeze_for_update(&state, || Ok(())).unwrap();
@@ -388,7 +423,7 @@ fn save_config(
     config: Config,
 ) -> Reply<()> {
     let _lock = settings_write(&state.settings_io)?;
-    reply(platform::ready(&state.base).and_then(|_| config.save(&state.base)))?;
+    reply(platform::ready(&state.base).and_then(|_| config::require_active_paths(&state.base,&config.paths)).and_then(|_| config.save(&state.base)))?;
     memory.set_enabled(config.remember_window_state);
     window_state::sync_windows_chrome(&app, &config.theme);
     Ok(())
@@ -405,6 +440,7 @@ fn edit_profile(
         return Err("profile-busy".into());
     }
     reply(platform::ready(&state.base))?;
+    reply(config::require_active_paths(&state.base,&config.paths))?;
     profiles::edit(&state.base, config, action).map_err(|error| error.to_string())
 }
 
@@ -417,7 +453,7 @@ fn export_profile(state: State<'_, Launcher>, config: Config, path: PathBuf) -> 
 #[tauri::command]
 fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir)))
+    reply(config::active_data_dir(&state.base,&data_dir).and_then(|dir| settings::load(&dir)))
 }
 
 #[tauri::command]
@@ -429,7 +465,7 @@ fn load_vram_observed(data_dir: PathBuf) -> Option<settings::VramObserved> {
 #[tauri::command]
 fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
     let _lock = settings_write(&state.settings_io)?;
-    reply(config::data_dir(&data_dir).and_then(|dir| {
+    reply(config::active_data_dir(&state.base,&data_dir).and_then(|dir| {
         if changes.iter().any(|(k, v)| v != settings::DEFAULT && matches!(k.as_str(), "menu_key" | "panel_key" | "first_person_key"))
             && let Some(config) = Config::read_saved(&state.base)?
         {
@@ -448,6 +484,7 @@ fn load_bindings(
     data_dir: PathBuf,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = state.settings_io.lock().unwrap();
+    reply(config::active_data_dir(&state.base,&data_dir))?;
     let target = bindings::resolve_path(&bindings_path, &game_dir, &data_dir, &state.base);
     reply(bindings::load(&target))
 }
@@ -462,6 +499,7 @@ fn save_bindings(
     bindings: bindings::Bindings,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = settings_write(&state.settings_io)?;
+    reply(config::active_data_dir(&state.base,&data_dir))?;
     reply(bindings::write_resolved(
         &bindings_path, &game_dir, &data_dir, &state.base, Some(&expected),
         |path| {
@@ -480,6 +518,7 @@ fn reset_bindings(
     expected: bindings::Source,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = settings_write(&state.settings_io)?;
+    reply(config::active_data_dir(&state.base,&data_dir))?;
     reply(bindings::write_resolved(
         &bindings_path, &game_dir, &data_dir, &state.base, Some(&expected),
         |path| bindings::edit(path, &expected, None),
@@ -506,13 +545,17 @@ fn launch_process(
     kind: process::Kind,
     changes: Values,
 ) -> Reply<()> {
-    let _ = (app, kind, changes);
+    let quick_play = config.is_none();
     guarded_start(state, config, |config| {
+        reply(config::require_active_paths(&state.base,&config.paths))?;
         reply(config.rebirth_layout(&state.base))?;
         if config.paths.larp_exe.as_os_str().is_empty() {
             return Err("Rebirth core is missing from its isolated install directory. No download was attempted.".into());
         }
-        Err("Play and shader preparation are locked pending a validated offline Rebirth build.".into())
+        if !matches!(kind, process::Kind::Play | process::Kind::Shaders) {
+            return Err("Driver profile changes remain disabled in Vodka Rebirth.".into());
+        }
+        reply(state.runner.start(app, &state.base, config, kind, changes, quick_play))
     })
 }
 
@@ -580,7 +623,7 @@ fn runtime_operation(
     };
     if state.runner.busy() {
         return Err(instance::InstallBusy(
-            "Stop the current VODKA operation before installing runtimes".into(),
+            "Stop the current Vodka Rebirth operation before installing runtimes".into(),
         ).into());
     }
     let root = process::runtime_dir(exe)?;
@@ -695,6 +738,210 @@ fn cancel_and_wait_automatic_runtimes_cancels_auto_batch_and_waits_for_release()
     assert!(err.contains("Runtimes are still finishing installation"), "{err}");
 }
 
+/// Explicit NVIDIA SR-only download. The general runtime catalog and updater
+/// remain unreachable from IPC. Never execute a runner to identify its runtime.
+#[tauri::command]
+async fn install_dlss_sr(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    license_accepted: bool,
+) -> Reply<Vec<runtimes::Status>> {
+    #[cfg(windows)]
+    {
+        let state = state.inner().clone();
+        async_runtime::spawn_blocking(move || {
+            reply((|| {
+                ensure!(license_accepted, "Accept the NVIDIA DLSS SDK license before downloading");
+                let base = rebirth::root()?;
+                ensure!(
+                    state.base == base && rebirth::runner(&base)?.as_deref() == Some(&larp_exe),
+                    "Only the local Rebirth install is allowed"
+                );
+                let pinned = runtimes::rebirth_dlss::PinnedInstall::open(&base.join("install"))?;
+                runtime_operation(&state, &larp_exe, false, |root| {
+                    ensure!(root == pinned.root(), "Only the local Rebirth install is allowed");
+                    runtimes::rebirth_dlss::install(&app, &pinned)
+                })
+            })())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state, larp_exe, license_accepted);
+        Err("DLSS download is available on Windows only".into())
+    }
+}
+
+#[tauri::command]
+async fn install_official_runtime(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    runtime_id: String,
+    license_accepted: bool,
+) -> Reply<Vec<runtimes::Status>> {
+    #[cfg(windows)]
+    {
+        let state = state.inner().clone();
+        async_runtime::spawn_blocking(move || {
+            reply((|| {
+                ensure!(license_accepted && runtimes::rebirth_official::allowed_id(&runtime_id),
+                    "Select an approved official runtime and accept its license before downloading");
+                let base = rebirth::root()?;
+                ensure!(
+                    state.base == base && rebirth::runner(&base)?.as_deref() == Some(&larp_exe),
+                    "Only the local Rebirth install is allowed"
+                );
+                let pinned = runtimes::rebirth_dlss::PinnedInstall::open(&base.join("install"))?;
+                runtime_operation(&state, &larp_exe, false, |root| {
+                    ensure!(root == pinned.root(), "Only the local Rebirth install is allowed");
+                    runtimes::rebirth_official::install(&app, &pinned, &runtime_id)
+                })
+            })())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state, larp_exe, runtime_id, license_accepted);
+        Err("Official runtime downloads are available on Windows only".into())
+    }
+}
+
+#[tauri::command]
+async fn experimental_runtime_status(state: State<'_, Launcher>) -> Reply<Vec<runtimes::ExperimentalStatus>> {
+    #[cfg(windows)]
+    {
+        let base = state.base.clone();
+        async_runtime::spawn_blocking(move || reply((|| {
+            ensure!(base == rebirth::root()?, "Only Rebirth's experimental storage is allowed");
+            runtimes::rebirth_experimental::list(&base)
+        })())).await.map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    { let _ = state; Err("Experimental imports are available on Windows only".into()) }
+}
+
+#[tauri::command]
+async fn experimental_activation_status(app: AppHandle) -> Reply<experimental_activation::ActivationStatus> {
+    async_runtime::spawn_blocking(move || {
+        let state=app.state::<Launcher>();
+        let hardware=hardware::detect();
+        if !rebirth_native_mod_policy::build_id_valid(qa_pair::activation_id()) {
+            return Ok(experimental_activation::unavailable(&hardware,false));
+        }
+        change_local_install(&state,"Stop the current operation before changing experimental runtime permission.",
+            || experimental_activation::status(&state.base,&hardware))
+    }).await.map_err(|error|error.to_string())?
+}
+
+#[tauri::command]
+async fn preview_experimental_activation(app: AppHandle, runtime_id: String) -> Reply<experimental_activation::Preview> {
+    async_runtime::spawn_blocking(move || {
+        let state=app.state::<Launcher>();
+        change_local_install(&state,"Stop the current operation before changing experimental runtime permission.",
+            || experimental_activation::preview(&state.base,&runtime_id,&hardware::detect()))
+    }).await.map_err(|error|error.to_string())?
+}
+
+#[tauri::command]
+async fn confirm_experimental_activation(app: AppHandle, runtime_id: String, build_id: String, sha256: String,
+    license_accepted: bool, risk_accepted: bool) -> Reply<experimental_activation::ActivationStatus> {
+    async_runtime::spawn_blocking(move || {
+        let state=app.state::<Launcher>();
+        change_local_install(&state,"Stop the current operation before changing experimental runtime permission.",
+            || experimental_activation::confirm(&state.base,&runtime_id,&build_id,&sha256,license_accepted,risk_accepted,&hardware::detect()))
+    }).await.map_err(|error|error.to_string())?
+}
+
+#[tauri::command]
+async fn revoke_experimental_activation(app: AppHandle) -> Reply<experimental_activation::ActivationStatus> {
+    async_runtime::spawn_blocking(move || {
+        let state=app.state::<Launcher>();
+        change_local_install(&state,"Stop the current operation before changing experimental runtime permission.",|| {
+            experimental_activation::revoke(&state.base)?;
+            experimental_activation::status(&state.base,&hardware::detect())
+        })
+    }).await.map_err(|error|error.to_string())?
+}
+
+#[tauri::command]
+async fn download_experimental_runtime(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    runtime_id: String,
+    license_accepted: bool,
+    risk_accepted: bool,
+) -> Reply<Vec<runtimes::ExperimentalStatus>> {
+    #[cfg(windows)]
+    {
+        let state = state.inner().clone();
+        async_runtime::spawn_blocking(move || reply((|| {
+            ensure!(license_accepted && risk_accepted && runtimes::experimental_id(&runtime_id),
+                "Explicit license and experimental risk acceptance are required");
+            let (_operation, _settings) = begin_operation(&state, "Another launcher operation is in progress")
+                .map_err(anyhow::Error::msg)?;
+            ensure!(!state.runner.busy(), "Stop the current operation before downloading");
+            ensure!(state.base == rebirth::root()?, "Only Rebirth's experimental storage is allowed");
+            runtimes::rebirth_experimental::download(&app, &state.base, &runtime_id)
+        })())).await.map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    { let _ = (app, state, runtime_id, license_accepted, risk_accepted); Err("Experimental downloads are available on Windows only".into()) }
+}
+
+#[tauri::command]
+async fn install_experimental_runtime(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    runtime_id: String,
+    license_accepted: bool,
+    risk_accepted: bool,
+) -> Reply<Vec<runtimes::Status>> {
+    #[cfg(windows)]
+    {
+        let state = state.inner().clone();
+        async_runtime::spawn_blocking(move || {
+            if !license_accepted || !risk_accepted || !runtimes::experimental_id(&runtime_id) {
+                return Err("Explicit license and experimental risk acceptance are required".into());
+            }
+            change_local_install(&state, "Stop the current operation before installing an experimental component",
+                || runtimes::rebirth_experimental::install(&app, &state.base, &runtime_id))
+        }).await.map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    { let _ = (app, state, runtime_id, license_accepted, risk_accepted); Err("Experimental installs are available on Windows only".into()) }
+}
+
+#[tauri::command]
+async fn import_experimental_runtime(
+    state: State<'_, Launcher>,
+    runtime_id: String,
+    source_dir: PathBuf,
+    license_accepted: bool,
+    risk_accepted: bool,
+) -> Reply<Vec<runtimes::ExperimentalStatus>> {
+    #[cfg(windows)]
+    {
+        let state = state.inner().clone();
+        async_runtime::spawn_blocking(move || reply((|| {
+            ensure!(license_accepted && risk_accepted && runtimes::experimental_id(&runtime_id),
+                "Explicit license and experimental risk acceptance are required");
+            let (_operation, _settings) = begin_operation(&state, "Another launcher operation is in progress")
+                .map_err(anyhow::Error::msg)?;
+            ensure!(!state.runner.busy(), "Stop the current operation before importing");
+            ensure!(state.base == rebirth::root()?, "Only Rebirth's experimental storage is allowed");
+            runtimes::rebirth_experimental::import(&state.base, &runtime_id, &source_dir)
+        })())).await.map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    { let _ = (state, runtime_id, source_dir, license_accepted, risk_accepted); Err("Experimental imports are available on Windows only".into()) }
+}
+
 #[tauri::command]
 async fn install_runtimes(
     app: AppHandle,
@@ -739,7 +986,7 @@ async fn import_runtime(
 
 #[tauri::command]
 async fn check_update() -> Reply<updater::UpdateInfo> {
-    platform::authorize_update()?;
+    platform::authorize_update_check()?;
     async_runtime::spawn_blocking(|| reply(updater::check()))
         .await
         .map_err(|error| error.to_string())?
@@ -747,7 +994,7 @@ async fn check_update() -> Reply<updater::UpdateInfo> {
 
 #[tauri::command]
 async fn previous_releases() -> Reply<Vec<updater::UpdateInfo>> {
-    platform::authorize_update()?;
+    platform::authorize_update_check()?;
     async_runtime::spawn_blocking(|| reply(updater::previous_releases()))
         .await
         .map_err(|error| error.to_string())?
@@ -757,27 +1004,45 @@ async fn previous_releases() -> Reply<Vec<updater::UpdateInfo>> {
 async fn install_update(
     app: AppHandle,
     state: State<'_, Launcher>,
-    larp_exe: PathBuf,
-    version: Option<String>,
-) -> Reply<updater::UpdateInfo> {
-    platform::authorize_update()?;
+    tag: String,
+    manifest_sha256: String,
+) -> Reply<()> {
     let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || {
+    let result = async_runtime::spawn_blocking(move || {
         reply(freeze_for_update(&state, || {
-            updater::install_and_restart(&app, &state.base, &larp_exe, version.as_deref())
+            let exe = rebirth::runner(&state.base)?.context("Install the signed Rebirth pair first")?;
+            updater::begin_authenticated_forward(&state.base, &exe, &tag, &manifest_sha256)
         }))
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    if result.is_ok() {
+        app.exit(0);
+    }
+    result
 }
 
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
+    ("nr-release", "https://github.com/NVIDIAGameWorks/rtx-remix/releases/tag/remix-1.6.1"),
+    ("nr-license", "https://github.com/NVIDIAGameWorks/dxvk-remix/blob/0a6cd5b1ee814ec390c358e0c9c32ece8895ddc0/ThirdPartyLicenses.txt"),
+    ("open-nr-license", "https://github.com/ShyVortex/dlss-unlocked/blob/NR-v0.10.11/Licenses/DISCLAIMER.txt"),
+    ("int8-notices", "https://github.com/sdli1995/dlssg_for_sm86/blob/0.4.3-bugfix2/THIRD_PARTY_NOTICES.txt"),
+    ("mfg-notice", "https://github.com/dashdogy/MFG-Unlocker/blob/v1.7.3/NOTICE.md"),
+    ("frame-warp-info", "https://www.nvidia.com/en-us/geforce/news/reflex-2-frame-warp-available-now-in-the-finals/"),
+    ("agility-license", "https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2/License"),
+    ("sdl-license", "https://github.com/libsdl-org/SDL/blob/release-3.4.20/LICENSE.txt"),
+    ("fsr-license", "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/docs/license.md"),
+    ("xess-license", "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt"),
+    ("streamline-license", "https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/license.txt"),
+    ("streamline-release", "https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16"),
+    ("streamline-notices", "https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/3rd-party-licenses.md"),
     ("sdk-license", "https://learn.microsoft.com/legal/windows-sdk/license"),
+    ("dlss-license", "https://github.com/NVIDIA/DLSS/blob/9981c6350dc58c0ce21f024fd65e31e851c31689/LICENSE.txt"),
     ("report-issue", diagnostics::ISSUE_URL),
-    ("website", "https://vodka.build/"),
-    ("fluxer", "https://fluxer.gg/KWtkSeP9"),
-    ("kofi", "https://ko-fi.com/skuza"),
+    ("website", "https://github.com/otormund/Vodka-Rebirth"),
+    ("releases", "https://github.com/otormund/Vodka-Rebirth/releases"),
+    ("fluxer", "https://fluxer.gg/jyIFsqFi"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     ("virage", "https://github.com/VIrage-bench/VIrage"),
@@ -789,8 +1054,7 @@ fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
     process::runtime_dir(&config.paths.larp_exe).unwrap_or_else(|_| state.base.clone())
 }
 
-// The NVIDIA check runs the nvprofile command, which can save driver settings.
-// This automatic startup task must not reserve Play's operation lock.
+// Serialize read-only Health snapshots without reserving Play's operation lock.
 fn guarded_pc_checks<T>(state: &Launcher, check: impl FnOnce() -> T) -> Reply<T> {
     let _checks = state.pc_checks.lock().unwrap();
     drop(settings_write(&state.settings_io)?);
@@ -802,12 +1066,41 @@ async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, 
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         guarded_pc_checks(&state, || {
-            let root = runtime_root(&state, &config);
-            pcsetup::run_checks(&config, &root, &console, &texture)
+            pcsetup::health_checks(&config, &state.base, &console, &texture)
         })
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// A manual read-only preview of the original NVIDIA heap profile change.
+#[tauri::command]
+async fn nv_profile_preview(state: State<'_, Launcher>) -> Reply<serde_json::Value> {
+    #[cfg(windows)]
+    {
+        let state=state.inner().clone();
+        async_runtime::spawn_blocking(move|| change_local_install(&state,
+            "Stop the current operation before reviewing the NVIDIA profile.",
+            || Ok(serde_json::to_value(platform::nvprofile::preview(&state.base)?)?)))
+            .await.map_err(|e|e.to_string())?
+    }
+    #[cfg(not(windows))]
+    { let _=state; Err("NVIDIA driver profiles are available on Windows only".into()) }
+}
+
+/// Explicit confirmation of the one issued preview; no automatic elevation.
+#[tauri::command]
+async fn nv_profile_apply(state: State<'_, Launcher>, token:String, accepted_risk:bool) -> Reply<serde_json::Value> {
+    #[cfg(windows)]
+    {
+        let state=state.inner().clone();
+        async_runtime::spawn_blocking(move|| change_local_install(&state,
+            "Stop the current operation before applying the NVIDIA profile.",
+            || Ok(serde_json::to_value(platform::nvprofile::apply(&state.base,&token,accepted_risk)?)?)))
+            .await.map_err(|e|e.to_string())?
+    }
+    #[cfg(not(windows))]
+    { let _=(state,token,accepted_risk); Err("NVIDIA driver profiles are available on Windows only".into()) }
 }
 
 #[tauri::command]
@@ -865,9 +1158,13 @@ async fn pc_setup_apply(
     .map_err(|error| error.to_string())?
 }
 
-// Kept for older startup views; discovery and cross-install import are off.
+// The selected folder is the only external save source examined.
 #[tauri::command]
-fn find_saves() -> Vec<pcsetup::SaveSource> { Vec::new() }
+async fn find_saves(data_dir: PathBuf, extra: PathBuf) -> Reply<Vec<pcsetup::SaveSource>> {
+    async_runtime::spawn_blocking(move || reply((|| {
+        save_import::copy_only::find_selected_saves(&rebirth::root()?, &data_dir, &extra)
+    })())).await.map_err(|error| error.to_string())?
+}
 
 #[tauri::command]
 fn open_link(name: String) -> Reply<()> {
@@ -882,8 +1179,13 @@ fn open_link(name: String) -> Reply<()> {
 }
 
 #[tauri::command]
-fn list_mods(state: State<'_, Launcher>, config: Config) -> mods::ModList {
-    mods::updates::list_with_sources(&state.base, &config)
+fn list_mods(state: State<'_, Launcher>) -> mods::ModList {
+    #[cfg(windows)]
+    let _pinned = match runtimes::rebirth_dlss::PinnedInstall::open(&state.base.join("install")) {
+        Ok(pinned) => pinned,
+        Err(error) => return mods::local::unavailable(error),
+    };
+    mods::local::list(&state.base)
 }
 
 // Serialize changes with Play, shader preparation, save imports and updates.
@@ -896,6 +1198,26 @@ fn change_mod<T>(state: &Launcher, change: impl FnOnce() -> Result<T>) -> Reply<
     reply(change())
 }
 
+fn change_local_mod<T>(state: &Launcher, change: impl FnOnce() -> Result<T>) -> Reply<T> {
+    change_local_install(state,"Stop the current operation before changing mods.",change)
+}
+
+fn change_local_install<T>(state: &Launcher, busy: &str, change: impl FnOnce() -> Result<T>) -> Reply<T> {
+    let (_operation,_settings)=begin_operation(state,"Another launcher operation is in progress")?;
+    if state.runner.busy() { return Err(busy.to_owned()); }
+    reply((|| {
+        let base = rebirth::root()?;
+        ensure!(state.base == base && rebirth::runner(&base)?.is_some(), "Only the local Rebirth install is allowed");
+        #[cfg(windows)]
+        ensure!(base == process::public_launch::actual_base()?, "Local runtime permission must use the current Windows profile");
+        let root = base.join("install");
+        #[cfg(windows)]
+        let _pinned = runtimes::rebirth_dlss::PinnedInstall::open(&root)?;
+        let _installation = instance::lock_install(&root)?;
+        change()
+    })())
+}
+
 #[tauri::command]
 fn list_mod_profiles(state: State<'_, Launcher>) -> Reply<mods::profiles::Summary> {
     reply(mods::profiles::summary(&state.base))
@@ -904,13 +1226,14 @@ fn list_mod_profiles(state: State<'_, Launcher>) -> Reply<mods::profiles::Summar
 #[tauri::command]
 fn edit_mod_profile(
     state: State<'_, Launcher>,
-    config: Config,
     action: mods::profiles::Action,
     active: String,
 ) -> Reply<Config> {
-    change_mod(&state, || {
+    change_local_mod(&state, || {
         platform::ready(&state.base)?;
-        mods::profiles::edit_checked(&state.base, config, action, &active)
+        mods::consent::revoke(&state.base)?;
+        let config = Config::load(&state.base)?;
+        mods::profiles::edit_local_checked(&state.base, config, action, &active)
     })
 }
 
@@ -920,27 +1243,75 @@ fn check_mods_dir(config: Config, path: PathBuf) -> Reply<PathBuf> {
 }
 
 #[tauri::command]
-fn toggle_mod(state: State<'_, Launcher>, config: Config, path: PathBuf, enabled: bool) -> Reply<PathBuf> {
-    change_mod(&state, || mods::set_enabled(&config, &path, enabled))
+fn toggle_mod(state: State<'_, Launcher>, path: PathBuf, enabled: bool) -> Reply<PathBuf> {
+    change_local_mod(&state, || {
+        mods::consent::revoke(&state.base)?;
+        mods::local::set_enabled(&state.base, &path, enabled)
+    })
 }
 
 #[tauri::command]
-fn toggle_vise(state: State<'_, Launcher>, config: Config, enabled: bool) -> Reply<()> {
-    change_mod(&state, || mods::set_vise_enabled(&config, enabled))
+async fn native_mod_status(app: AppHandle) -> Reply<mods::consent::Status> {
+    async_runtime::spawn_blocking(move || {
+        let state = app.state::<Launcher>();
+        if !rebirth_native_mod_policy::build_id_valid(qa_pair::activation_id()) {
+            return Ok(mods::consent::Status::unavailable());
+        }
+        if let Some(status) = reply(mods::consent::status_without_approval(&state.base))? {
+            return Ok(status);
+        }
+        change_local_mod(&state, || mods::consent::status(&state.base))
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn toggle_vise_item(state: State<'_, Launcher>, config: Config, kind: String, name: String, enabled: bool) -> Reply<()> {
-    change_mod(&state, || mods::set_vise_item_enabled(&config, &kind, &name, enabled))
+async fn preview_native_mods(app: AppHandle) -> Reply<mods::consent::Preview> {
+    async_runtime::spawn_blocking(move || {
+        let state = app.state::<Launcher>();
+        change_local_mod(&state, || mods::consent::preview(&state.base))
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn open_mods_folder(state: State<'_, Launcher>, config: Config, kind: String) -> Reply<()> {
-    let dir = {
-        let _settings = settings_write(&state.settings_io)?;
-        reply(mods::open_target(&config, &kind))? // May create the folder.
-    };
-    reply(open_directory(&dir))
+async fn confirm_native_mods(app: AppHandle, build_id: String, inventory_digest: String, accepted_risk: bool) -> Reply<()> {
+    async_runtime::spawn_blocking(move || {
+        let state = app.state::<Launcher>();
+        change_local_mod(&state, || mods::consent::confirm(&state.base, &build_id, &inventory_digest, accepted_risk))
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn revoke_native_mods(state: State<'_, Launcher>) -> Reply<()> {
+    change_local_mod(&state, || mods::consent::revoke(&state.base))
+}
+
+#[tauri::command]
+fn toggle_vise(state: State<'_, Launcher>, enabled: bool) -> Reply<()> {
+    change_local_mod(&state, || {
+        mods::consent::revoke(&state.base)?;
+        mods::local::set_vise_enabled(&state.base, enabled)
+    })
+}
+
+#[tauri::command]
+fn toggle_vise_item(state: State<'_, Launcher>, kind: String, name: String, enabled: bool) -> Reply<()> {
+    change_local_mod(&state, || {
+        mods::consent::revoke(&state.base)?;
+        mods::local::set_vise_item_enabled(&state.base, &kind, &name, enabled)
+    })
+}
+
+#[tauri::command]
+fn open_mods_folder(state: State<'_, Launcher>, kind: Option<String>) -> Reply<()> {
+    change_local_mod(&state, || {
+        let dir = match kind.as_deref().unwrap_or("default") {
+            "default" => mods::local::open_target(&state.base)?,
+            kind @ ("plugins" | "scripts") => mods::local::open_vise_target(&state.base, kind)?,
+            _ => anyhow::bail!("Unknown local mods folder"),
+        };
+        rebirth::check(&dir)?;
+        open_directory(&dir)
+    })
 }
 
 fn open_directory(path: &Path) -> Result<()> {
@@ -1029,10 +1400,33 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
     quick_play::start(app, play)
 }
 
+fn embedded_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 fn main() {
     // Before any DLL load: never pick up game mod proxies beside the launcher.
     #[cfg(windows)]
     platform::dll_search::restrict();
+    // The authenticated worker's private candidate probe never starts the ordinary launcher.
+    #[cfg(windows)]
+    if let Some(result) = updater::run_health_requested(embedded_context) {
+        if let Err(error) = result {
+            eprintln!("{error:#}");
+            std::process::exit(2);
+        }
+        return;
+    }
+    // Only the separately signed stable helper may enter bootstrap or
+    // worker recovery. Malformed private invocations never reach normal UI.
+    #[cfg(windows)]
+    if let Some(result)=updater::run_bootstrap_requested(){
+        if let Err(error)=result {
+            eprintln!("{error:#}");
+            std::process::exit(2);
+        }
+        return;
+    }
     // The inherited Linux shell runs provisioning scripts. Its Rebirth port is not yet audited.
     if cfg!(target_os = "linux") { eprintln!("Vodka Rebirth foundation: Linux launcher is not enabled."); return; }
     // The narrow elevated helper of PC Setup, before any window or
@@ -1068,6 +1462,7 @@ fn main() {
         "VODKA-SOURCE:", env!("VODKA_SOURCE_COMMIT"), ":", env!("CARGO_PKG_VERSION"), ";"
     ));
     std::hint::black_box(BUILD_ID);
+    qa_pair::retain_marker();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -1093,8 +1488,16 @@ fn main() {
             finish_close,
             platform::check_setup,
             hardware_info,
+            pc_checks,
+            nv_profile_preview,
+            nv_profile_apply,
+            check_update,
+            previous_releases,
+            install_update,
             displays::game_displays,
             check_path,
+            select_state_root,
+            launch_readiness,
             is_bundled_shader_dir,
             check_bundled_shaders,
             first_run::inspect_game_dir,
@@ -1112,12 +1515,24 @@ fn main() {
             start_process,
             stop_process,
             benchmark_history,
+            import_benchmark_package,
             open_benchmark_run,
             delete_benchmark_run,
             stop_benchmark,
             save_benchmark_report,
             diagnostics::build_diagnostics,
+            diagnostics::copy_diagnostics,
             runtime_status,
+            install_dlss_sr,
+            install_official_runtime,
+            experimental_runtime_status,
+            experimental_activation_status,
+            preview_experimental_activation,
+            confirm_experimental_activation,
+            revoke_experimental_activation,
+            import_experimental_runtime,
+            download_experimental_runtime,
+            install_experimental_runtime,
             runtimes::open_runtime_folder,
             first_run::resolve_game_path,
             cancel_runtime_batch,
@@ -1126,9 +1541,20 @@ fn main() {
             open_cache,
             list_mods,
             list_mod_profiles,
-            check_mods_dir,
+            toggle_mod,
+            toggle_vise,
+            toggle_vise_item,
+            edit_mod_profile,
+            native_mod_status,
+            preview_native_mods,
+            confirm_native_mods,
+            revoke_native_mods,
             open_mods_folder,
+            shortcut::create_desktop_shortcut,
+            shortcut::remove_desktop_shortcut,
             open_link,
+            save_import::commands::preview_save_import,
+            save_import::commands::import_save_slots,
             save_import::commands::current_saves,
             save_import::commands::list_save_backups,
             save_import::commands::backup_saves,
@@ -1143,8 +1569,8 @@ fn main() {
                 if let Err(message) = result { invoke.resolver.reject(message); true } else { dispatch(invoke) }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("VODKA Launcher failed to start");
+        .run(embedded_context())
+        .expect("Vodka Rebirth Launcher failed to start");
 }
 
 // Preserve existing installations without selecting a developer-specific drive
@@ -1191,6 +1617,38 @@ fn benchmark_history(state: State<'_, Launcher>, cache_dir: PathBuf) -> benchmar
     benchmark::overview(&state.base, &state.benchmark, &cache_dir)
 }
 
+/// Manual local package import. No path, URL or checksum crosses the WebView.
+#[tauri::command]
+async fn import_benchmark_package(app: AppHandle, state: State<'_, Launcher>) -> Reply<bool> {
+    #[cfg(windows)]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let state = state.inner().clone();
+        async_runtime::spawn_blocking(move || {
+            if state.runner.busy() || state.benchmark.active.load(Ordering::Acquire) {
+                return Err("Stop the current operation before importing VIrage.".into());
+            }
+            let Some(file) = app.dialog().file()
+                .set_title("Import reviewed local VIrage ZIP")
+                .add_filter("ZIP", &["zip"])
+                .blocking_pick_file()
+            else { return Ok(false); };
+            let source = file.into_path().map_err(|error| error.to_string())?;
+            // The package importer checks every local path/handle and exact
+            // bytes. Acquire the lease only after the picker closes, then
+            // recheck busy state so a newly started game cannot race import.
+            change_local_install(&state, "Stop the current operation before importing VIrage.", || {
+                ensure!(!state.benchmark.active.load(Ordering::Acquire), "A benchmark is active");
+                ensure!(source.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("zip")),
+                    "Choose the reviewed VIrage ZIP archive");
+                benchmark::import_local_package(&state.base, &source)?;
+                Ok(true)
+            })
+        }).await.map_err(|error| error.to_string())?
+    }
+    #[cfg(not(windows))]
+    { let _ = (app, state); Err("VIrage requires Windows".into()) }
+}
 #[tauri::command]
 fn open_benchmark_run(state: State<'_, Launcher>, id: String) -> Reply<()> {
     reply(benchmark::run_directory(&state.base, &id).and_then(|dir| open_directory(&dir)))

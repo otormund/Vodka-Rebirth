@@ -63,6 +63,9 @@ function activityText(): string {
     return t('Running · {0}', start ? formatDuration(Date.now() - start) : '00:00')
   }
   if (state.runtimeAuto?.canceling) return t('Canceling…')
+  if (state.experimentalDownloadId) return t('Downloading…')
+  if (state.runtimeBusy && state.experimentalActivationPending) return t('Saving experimental consent…')
+  if (state.runtimeBusy && state.experimentalImportPending) return t('Staging experimental files…')
   if (state.runtimeBusy || state.runtimeAuto?.active) {
     const progress = state.runtimeProgress
     if (!progress) return t('Installing runtimes…')

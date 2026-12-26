@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 mod backup;
 pub(crate) mod commands;
+pub(crate) mod copy_only;
 pub(crate) use backup::before_update;
 
 const IMPORT_BUSY: &str = "Stop the current operation before importing saves.";
@@ -164,7 +165,7 @@ fn current_version(dir: &Path) -> io::Result<Option<(PathBuf, save_layout::Manif
 // A slot name is only unique within its profile and title. Keep these separate
 // from storage names (legacy and versioned directories can denote the same slot).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Slot {
     profile: String,
     title: String,
@@ -400,7 +401,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
             if metadata.is_dir() {
                 ensure!(
                     Some(entry.file_name().as_os_str()) != staging_name,
-                    "Choose a save folder separate from the current VODKA saves."
+                    "Choose a save folder separate from the current Vodka Rebirth saves."
                 );
                 pending.push((entry.path(), target));
             } else {
@@ -433,11 +434,14 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
 /// container, readable or not. The folders `saves/<profile>/<title>` alone,
 /// which the game makes at each start, hold nothing.
 pub(crate) fn check_importable(data_dir: &Path) -> Result<()> {
-    let saves = data_dir.join(TITLE).join("saves");
-    if !regular_directory(&saves)? {
+    check_empty_save_tree(&data_dir.join(TITLE).join("saves"))
+}
+
+fn check_empty_save_tree(saves: &Path) -> Result<()> {
+    if !regular_directory(saves)? {
         return Ok(());
     }
-    let mut dirs = vec![(saves, 0)];
+    let mut dirs = vec![(saves.to_owned(), 0)];
     while let Some((dir, depth)) = dirs.pop() {
         for entry in fs::read_dir(&dir).with_context(|| format!("Reading {}", dir.display()))? {
             let path = entry?.path();
@@ -463,7 +467,7 @@ pub(crate) fn check_usable(source: &Path, data_dir: &Path) -> Result<()> {
     for dir in containers.chain(parents).chain(plain_dir(&real).then_some(real.as_path())) {
         tempfile::tempfile_in(dir)
             .ok()
-            .with_context(|| format!("VODKA cannot write to the folder {}.", dir.display()))?;
+            .with_context(|| format!("Vodka Rebirth cannot write to the folder {}.", dir.display()))?;
     }
     // A listed file can still refuse to open.
     for slot in found.slots.values() {
@@ -502,12 +506,13 @@ pub(crate) fn separate_source(source: &Path, data_dir: &Path) -> Result<PathBuf>
         || (parent == to
             && (from.starts_with(&resolved) || same_file::is_same_file(&from, &resolved)?))
     {
-        bail!("Choose a save folder separate from the current VODKA saves.");
+        bail!("Choose a save folder separate from the current Vodka Rebirth saves.");
     }
     Ok(from)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FileRevision {
     secs: i64,
     nanos: u32,
@@ -530,6 +535,7 @@ impl FileRevision {
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SlotRevision {
     slot: Slot,
     files: BTreeMap<PathBuf, FileRevision>,
@@ -560,7 +566,7 @@ fn revisions(inventory: &Inventory) -> Result<Vec<SlotRevision>> {
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportPreview {
     source: PathBuf,
     data_dir: PathBuf,
@@ -571,6 +577,8 @@ pub struct ImportPreview {
     replaced_slots: Vec<Slot>,
     incoming_revisions: Vec<SlotRevision>,
     current_revisions: Vec<SlotRevision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_tree_sha256: Option<String>,
 }
 
 fn comparison(
@@ -594,6 +602,7 @@ fn comparison(
             .collect(),
         incoming_revisions: revisions(incoming)?,
         current_revisions: revisions(current)?,
+        source_tree_sha256: None,
     })
 }
 
@@ -692,7 +701,7 @@ fn import_with_staging_hook(
     let backup = backup::install(&staged, &title, Reason::Import(name))?;
     let note = backup.as_ref().map_or_else(String::new, |b| {
         format!(
-            " Your previous VODKA saves were kept in {}.",
+            " Your previous Vodka Rebirth saves were kept in {}.",
             b.path.display()
         )
     });

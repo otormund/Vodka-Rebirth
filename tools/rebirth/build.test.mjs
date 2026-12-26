@@ -12,7 +12,7 @@ const src = 'registry+https://github.com/rust-lang/crates.io-index';
 const lock = (sum,source=src) => 'version = 4\n[[package]]\nname = "mine"\nversion = "1.0.0"\nsource = "'+source+'"\nchecksum = "'+sum+'"\n';
 const pkg = {name:'mine', version:'1.0.0', source:src};
 test('check/debug/release are the only entry points and no shell switches are forwarded', () => {
-  assert.equal(parseArgs(['check']).mode,'check'); assert.equal(parseArgs(['release']).mode,'release');assert.equal(parseArgs(['debug','--clean']).clean,true);assert.throws(()=>parseArgs(['check','--clean']));
+  assert.equal(parseArgs(['check']).mode,'check'); assert.equal(parseArgs(['release','--build-id','123456789abc-20261225180000']).mode,'release');assert.equal(parseArgs(['debug','--clean']).clean,true);assert.throws(()=>parseArgs(['check','--clean']));
   for(const args of [[],['build'],['debug','--force'],['release','debug']]) assert.throws(()=>parseArgs(args));
 });
 test('release and debug use native offline launcher only, never Tauri installers or engine',()=>{

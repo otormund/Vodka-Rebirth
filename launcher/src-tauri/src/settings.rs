@@ -381,6 +381,12 @@ pub(crate) fn migrate_overlay(data_dir: &Path) -> Result<()> {
     })
 }
 
+/// Validate and normalize the pending settings exactly as save does, read-only.
+pub(crate) fn preview(data_dir: &Path, changes: &Values) -> Result<Values> {
+    let before = read_optional(&path(data_dir))?;
+    Ok(parse(&rewrite(&before, changes)?))
+}
+
 pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
     let path = path(data_dir);
     save_with(&path, changes, |file| file.persist(&path))

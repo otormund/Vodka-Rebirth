@@ -45,7 +45,7 @@ test('auto UI zoom scales cleanly across compact, default, 1080p, 1440p and 4K w
   assert.equal(computeAutoUiZoom(1040, 700, 0), 1)
 })
 
-test('header keeps the official domain visible until only icons fit and restores labels as space returns', () => {
+test('header keeps the repository label visible until only icons fit and restores labels as space returns', () => {
   const fn = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'fitTopBar')
   const classes = new Set()
   let available = 380

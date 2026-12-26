@@ -38,6 +38,17 @@ pub fn enable_playtest_write_guard(data: &Path, cache: &Path) -> io::Result<()> 
     {
         return Err(invalid());
     }
+    install_guard(data,cache)
+}
+
+/// Public launch can use only the independently registered Rebirth-owned
+/// roots. Preserve the stricter broker/private-playtest entry above.
+pub fn enable_public_state_write_guard(base:&Path,data:&Path,cache:&Path)->io::Result<()> {
+    let (data,cache)=larp_core::rebirth::validate_state_pair(base,data,cache,None)?;
+    install_guard(&data,&cache)
+}
+
+fn install_guard(data:&Path,cache:&Path)->io::Result<()> {
     for p in [data, cache] {
         larp_core::rebirth::check(p)?;
         if !fs::metadata(p)?.is_dir() {
@@ -140,6 +151,9 @@ fn writable(wide: &[u16]) -> bool {
     else {
         return false;
     };
+    if path.file_name().is_some_and(|name|name.eq_ignore_ascii_case(larp_core::rebirth::STATE_MARKER)){
+        return false;
+    }
     if larp_core::rebirth::check(path).is_err() || !root.is_dir() {
         return false;
     }

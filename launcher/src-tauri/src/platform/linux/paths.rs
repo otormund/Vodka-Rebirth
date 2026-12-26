@@ -481,7 +481,7 @@ mod tests {
         let err = check_path("larpExe", Path::new(""))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("Check the VODKA core"), "{err}");
+        assert!(err.contains("Check the Vodka Rebirth core"), "{err}");
 
         check_path("wine", &wine_bin).unwrap();
         let err = check_path("wine", &fsr_dir).unwrap_err().to_string();
@@ -521,7 +521,7 @@ pub(crate) fn check_path(key: &str, path: &Path) -> Result<()> {
         "larpExe" => {
             ensure!(
                 !path.as_os_str().is_empty(),
-                "Check the VODKA core in Settings → Launcher → Folders."
+                "Check the Vodka Rebirth core in Settings → Launcher → Folders."
             );
             super::validate_runtime(path)?;
         }

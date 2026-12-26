@@ -94,7 +94,7 @@ const BACK_UP_SAVES: &str = "Back up your saves first.";
 const LOGS: &str = "Use System → Logs → Open Logs Folder to check the last error before the game closed.";
 const VERIFY: &str =
     "Check the selected game folder and verify the files against your original copy.";
-const UPDATE: &str = "Check for a VODKA update and try again.";
+const UPDATE: &str = "Check for a Vodka Rebirth update and try again.";
 const REPORT: &str = "If it happens again, copy diagnostics and include them in a bug report.";
 const DETAILS: &str = "The next runs record light crash details for a report. You can turn this off in Settings → Advanced.";
 const CARD_WAIT: &str = "At one point the game waited 20 seconds or longer for the graphics card.";
@@ -131,10 +131,10 @@ const RULES: &[Rule] = &[
     Rule("llvm-memory", |e| e.header.starts_with("llvm error: out of memory"), Likely, "The compiler ran out of memory.", &["Close memory-intensive apps.", SYSTEM]),
     Rule("agility", |e| e.startup == Some(StartupError::Agility), Likely, "Direct3D reported an invalid SDK configuration.", &[if crate::platform::WRAPPED { "Check the runner and vkd3d-proton in System." } else { "Check the Agility SDK in System → Runtimes." }]),
     Rule("d3d12", |e| matches!(e.startup, Some(StartupError::D3d12(_) | StartupError::EnhancedBarriers)), Likely, "Direct3D 12 could not start with the required features.", &[SYSTEM, LOGS]),
-    Rule("game-build", |e| e.startup == Some(StartupError::GameBuild) || e.unknown_build && e.image == Some(ImageError::Load), Likely, "VODKA could not recognize this game build.", &[VERIFY, UPDATE]),
-    Rule("malformed-image", |e| e.image == Some(ImageError::Malformed), Likely, "VODKA could not read the executable image.", &[SYSTEM, VERIFY]),
+    Rule("game-build", |e| e.startup == Some(StartupError::GameBuild) || e.unknown_build && e.image == Some(ImageError::Load), Likely, "Vodka Rebirth could not recognize this game build.", &[VERIFY, UPDATE]),
+    Rule("malformed-image", |e| e.image == Some(ImageError::Malformed), Likely, "Vodka Rebirth could not read the executable image.", &[SYSTEM, VERIFY]),
     Rule("load-image", |e| e.image == Some(ImageError::Load), Likely, "Windows could not load the cached game image.", &[LOGS, VERIFY, UPDATE]),
-    Rule("panic", |e| e.panic, Likely, "VODKA stopped on an internal error.", &[UPDATE]),
+    Rule("panic", |e| e.panic, Likely, "Vodka Rebirth stopped on an internal error.", &[UPDATE]),
     Rule("archive", |e| e.archive, Likely, "The game repeatedly failed to read an archive.", &[VERIFY, "Check the storage drive for errors."]),
     Rule("low-memory", |e| e.low_memory, Likely, "Something is using memory the game needs, so the game could not start.", LOW_MEMORY_STEPS),
     Rule("gpu-wait", |e| e.watchdog && e.card_wait, Likely, CARD_WAIT, &[SYSTEM, PROFILE]),

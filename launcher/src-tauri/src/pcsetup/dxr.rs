@@ -542,7 +542,7 @@ pub(crate) fn dxr_check(dxr: &Dxr, gpu: &str, app: &str, drs: &Drs, repair: bool
             "dxr",
             TITLE,
             Status::Info,
-            "Turned off in VODKA's launch settings, so lighting is simplified.",
+            "Turned off in Vodka Rebirth's launch settings, so lighting is simplified.",
         ),
         DxrKind::DriverProfileDisabled => {
             let detail = match (dxr.off, drs) {

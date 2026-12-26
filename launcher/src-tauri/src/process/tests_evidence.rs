@@ -221,6 +221,7 @@ fn startup_recovery_is_separate_from_the_original_process_message() {
             total: None,
             startup_error: error,
             crash: None,
+            working_experimental_runtime: None,
         })
         .unwrap();
         assert_eq!(status["message"], THROW);
@@ -823,7 +824,7 @@ fn fast_fail_needs_evidence_before_identifying_a_cause() {
     let code = Some(0xC000_0409_u32 as i32);
     for exit in [code, Some(101)] {
         let text = diagnose_run(Kind::Play, exit, panic, "");
-        assert!(text.contains("internal VODKA error") && text.contains("mips.rs:42"));
+        assert!(text.contains("internal Vodka Rebirth error") && text.contains("mips.rs:42"));
         let pagefile = diagnose_run(
             Kind::Play,
             exit,
@@ -839,7 +840,7 @@ fn fast_fail_needs_evidence_before_identifying_a_cause() {
             panic,
             "larp: host GPU failure: device removed",
         );
-        assert!(gpu.contains("GPU failure") && !gpu.contains("internal VODKA error"));
+        assert!(gpu.contains("GPU failure") && !gpu.contains("internal Vodka Rebirth error"));
     }
     let fault = "unhandled exception 0xc0000409 at other.dll+0x1234";
     for text in [
@@ -848,7 +849,7 @@ fn fast_fail_needs_evidence_before_identifying_a_cause() {
         diagnose_run(Kind::Play, Some(0xC000_0005_u32 as i32), panic, ""),
     ] {
         assert!(
-            !text.contains("internal VODKA error") && !text.contains("VRAM"),
+            !text.contains("internal Vodka Rebirth error") && !text.contains("VRAM"),
             "{text}"
         );
     }
@@ -1038,7 +1039,7 @@ fn panics_are_not_reported_as_vram_problems() {
         Some(101),
         "panicked at crates\\larp-shader\\src\\emit\\bitcode\\opt.rs:4211:27:",
     );
-    assert!(text.contains("internal VODKA error (0x00000065)"));
+    assert!(text.contains("internal Vodka Rebirth error (0x00000065)"));
     assert!(text.contains("opt.rs:4211"));
     assert!(!text.contains("VRAM"));
 }

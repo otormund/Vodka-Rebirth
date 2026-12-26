@@ -8,7 +8,7 @@ import { t } from '../src/i18n.ts'
 import { runtimePlan } from '../src/runtimePlan.ts'
 
 const names = [
-  'tx', 'esc', 'larpRootDir', 'openRuntimeFolder', 'updateMenu', 'checkForUpdates', 'showPreviousVersions',
+  'tx', 'esc', 'larpRootDir', 'openRuntimeFolder', 'updateCheckConfigured', 'updateInstallationReady', 'hasSignedUpdateMetadata', 'updateMenu', 'checkForUpdates', 'showPreviousVersions',
   'installUpdate', 'runRunnerAction', 'runnerBlocked', 'editRunner', 'commitRunner', 'restoreRunnerField',
   'requiredSetupFailure', 'syncRunnerControls', 'firstRunReady', 'launchProcess', 'changedSettings', 'resetOverrides',
   'resetSetting', 'resetActiveSettingsTab', 'refreshPcChecks', 'saveConfig', 'settingValue', 'reviewLauncherImport',
@@ -25,7 +25,7 @@ function fixture() {
     linux: { runner: 'proton', wine: '', pins: { frame_generation: 'off' } },
   }
   const platform = {
-    updateMode: 'manual', archive: 'vodka-linux-x86_64.tar.gz', profile: false, agility: false,
+    updateMode: 'manual', updateConfigured: false, updateInstallReady: false, archive: 'vodka-linux-x86_64.tar.gz', profile: false, agility: false,
     defaultPins: { frame_generation: 'off' }, requiredChecks: ['setup'], runnerChoices: ['proton', 'wine'], actions: ['checkSetup', 'installCompiler'],
     pickers: [['gameDir', 'fileOrDirectory'], ['wine', 'file'], ['proton', 'directory']],
     runtimeDir: '/install', core: config.paths.larpExe, messages: [],
@@ -42,7 +42,7 @@ function fixture() {
     setupChecks: [], setupRevision: 0, setupReport: {}, ready: true, tab: 'Settings',
     document: { getElementById() {}, querySelectorAll() { return [] }, querySelector() {}, body: {}, activeElement: null },
     drawSettingsTabContent() {}, syncSettingsCounts() {}, updateSetupBadge() {}, settingValue: () => '', setNotice() {},
-    pathsReady: () => true, pinKeys: ['frame_rate', 'display_mode', 'upscaler', 'upscaler_mode', 'frame_generation'],
+    showCheckResult() {}, pathsReady: () => true, pinKeys: ['frame_rate', 'display_mode', 'upscaler', 'upscaler_mode', 'frame_generation'],
     pendingEdit: undefined, invalidPath: undefined, backendText: String, isBusyProcess: () => false,
     runnerLabels: { wine: 'Wine executable', proton: 'Proton folder' },
     invoke: async (key, args) => { calls.push([key, args]) },
@@ -63,7 +63,7 @@ test('System opens the selected component or root by ID and never asks for a dir
 
 test('manual releases exclude updater calls and Agility even with a stale catalog', async () => {
   const s = fixture()
-  assert.match(s.updateMenu(), /vodka-linux-x86_64\.tar\.gz[^]*data-link="releases"/)
+  assert.match(s.updateMenu(), /Signed update checks are not configured[^]*data-link="releases"/)
   assert.doesNotMatch(s.updateMenu(), /check-update|previous-versions/)
   await s.checkForUpdates(false)
   await s.checkForUpdates(true)
@@ -74,6 +74,8 @@ test('manual releases exclude updater calls and Agility even with a stale catalo
   const plan = runtimePlan(catalog, undefined, {}, false)
   assert.deepEqual([...plan.recommended, ...plan.optional].map(pkg => pkg.id), ['sdl'])
   s.boot.platform.updateMode = 'automatic'
+  assert.doesNotMatch(s.updateMenu(), /check-update|previous-versions/)
+  s.boot.platform.updateConfigured = true
   assert.match(s.updateMenu(), /check-update[^]*previous-versions/)
   assert.deepEqual(runtimePlan(catalog, undefined, {}).recommended, catalog)
 })

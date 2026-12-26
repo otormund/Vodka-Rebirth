@@ -227,22 +227,37 @@ test('both support actions use the diagnostics API and report copy failure witho
     body: { append(element) { toast = element } },
     createElement: () => ({ setAttribute() {}, remove() { toast = undefined } }),
   }
+  let fail = true
+  let nativeResult = null
   globalThis.window = {
     setTimeout() {},
-    __TAURI_INTERNALS__: { invoke(cmd, args) { calls.push([cmd, args]); return 'Redacted fixture' } },
+    __TAURI_INTERNALS__: { invoke(cmd, args) {
+      calls.push([cmd, args])
+      if (cmd === 'copy_diagnostics') {
+        if (fail) return Promise.reject(Error('Clipboard unavailable'))
+        return Promise.resolve(nativeResult)
+      }
+      return Promise.resolve(undefined)
+    } },
   }
-  navigator.clipboard = { writeText() { throw Error('Clipboard unavailable') } }
+  navigator.clipboard = { writeText() { throw Error('WebView clipboard must not be used on Windows') } }
   await runLogAction('copy-diagnostics')
   assert.equal(toast, undefined)
   assert.equal(state.notice.error, true)
   assert.match(state.notice.text, /Clipboard unavailable/)
+  assert.deepEqual(calls[0], ['copy_diagnostics', { config: state.config, linesPerSource: 40 }])
+  fail = false
+  await runLogAction('copy-diagnostics')
+  assert.equal(state.notice, undefined)
+  assert.equal(toast.textContent, 'Diagnostics copied with personal paths removed')
+  assert.deepEqual(calls[1], ['copy_diagnostics', { config: state.config, linesPerSource: 40 }])
+  // Non-Windows returns a redacted report for the existing browser fallback.
+  nativeResult = 'Redacted fixture'
   let copied
   navigator.clipboard = { writeText: text => { copied = text } }
   await runLogAction('copy-diagnostics')
-  assert.equal(state.notice, undefined)
   assert.equal(copied, 'Redacted fixture')
   assert.equal(toast.textContent, 'Diagnostics copied with personal paths removed')
-  assert.deepEqual(calls[1], ['build_diagnostics', { config: state.config, linesPerSource: 40 }])
   await runLogAction('report-issue')
-  assert.deepEqual(calls[2], ['open_link', { name: 'report-issue' }])
+  assert.deepEqual(calls[3], ['open_link', { name: 'report-issue' }])
 })

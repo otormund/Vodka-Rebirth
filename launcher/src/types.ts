@@ -100,6 +100,9 @@ export interface LinuxOptions {
 
 export interface PlatformFacts {
   updateMode: 'automatic' | 'manual'
+  updateConfigured: boolean
+  updateInstallReady: boolean
+  experimentalRuntimeImport: boolean
   archive: string
   profile: boolean
   agility: boolean
@@ -111,6 +114,8 @@ export interface PlatformFacts {
   shaderDir: string | null
   dataDir: string
   cacheDir: string
+  defaultDataDir?: string
+  defaultCacheDir?: string
   logs: string
   runnerChoices: LinuxOptions['runner'][]
   defaultPins: LinuxOptions['pins']
@@ -182,6 +187,8 @@ export interface UpdateInfo {
   assetSize: number | null
   checksumsUrl: string | null
   source?: string
+  tag?: string
+  manifestSha256?: string
 }
 
 export interface UpdateProgress {
@@ -216,6 +223,7 @@ export interface Hardware {
 }
 
 export interface ProcessStatus {
+  workingExperimentalRuntime?: 'dlss-latewarp' | 'dlss-nr' | null
   kind: ProcessKind
   active: boolean
   message: string
@@ -239,6 +247,27 @@ export interface Package {
   status: 'Verified' | 'Installed' | 'Missing'
   missing: string[]
   mismatched: string[]
+}
+
+export interface ExperimentalRuntimeStatus {
+  id: string
+  state: 'notImported' | 'matched' | 'incomplete'
+  files: string[]
+}
+
+export interface ExperimentalActivationStatus {
+  available: boolean
+  selected: string | null
+  reviewRequired: boolean
+  lanes: { id: string; eligible: boolean; reason: 'ready' | 'unsupportedHardware' | 'driverRequired' | 'notDownloaded' | 'releaseRequired' }[]
+}
+
+export interface ExperimentalActivationPreview {
+  id: string
+  buildId: string
+  sha256: string
+  size: number
+  member: string
 }
 
 export interface RuntimeProgress {
@@ -336,6 +365,8 @@ export interface SetupOutcome {
 }
 
 export interface SaveSource {
+  /** Only an explicitly selected source can be imported. */
+  chosen: boolean
   dataDir: string
   label: string
   /** Only those the game shows. */
@@ -344,6 +375,6 @@ export interface SaveSource {
   newest: number
   /** The folder in use has no saves that an import would replace. */
   importable: boolean
-  /** False for a folder used before on a network or removable drive. */
+  /** The selected local source was checked. */
   checked: boolean
 }

@@ -1,8 +1,7 @@
 import { confirmAction } from '../../confirm'
-import type { CurrentSaves, ImportPreview, SaveBackup } from '../../api/saves'
+import type { ImportPreview, SaveBackup } from '../../api/saves'
 import { getLanguage, t } from '../../i18n'
 import { tx } from '../../render'
-import type { SaveSource } from '../../types'
 import { esc } from '../../ui'
 
 export function saveDate(seconds: number | null): string {
@@ -21,27 +20,11 @@ function confirmChange(heading: string, body: string, action: string): Promise<b
 
 // First run and Saves must show the same comparison and submit the exact preview.
 export function confirmSaveImport(preview: ImportPreview): Promise<boolean> {
-  const slots = preview.replacedSlots.map(slot =>
-    `<li><bdi dir="ltr">${esc(slot.profile)} / ${esc(slot.title)} / ${esc(slot.name)}</bdi></li>`,
-  )
-  return confirmChange(t('Import saves?'), `
+  return confirmAction(t('Import saves?'), `
     <p><bdi dir="ltr" class="save-path">${esc(preview.source)}</bdi></p>
+    <p><bdi dir="ltr" class="save-path">${esc(preview.dataDir)}</bdi></p>
     <p>${esc(slotCount(preview.slots))} · ${tx('Newest save {0}', saveDate(preview.newest))}</p>
-    ${preview.older ? `<p class="save-warning">${tx('These saves are older than yours. Your newest save is from {0}.', saveDate(preview.currentNewest))}</p>` : ''}
-    ${slots.length
-      ? `<p>${tx('Slots that will be replaced')}</p><ul>${slots.join('')}</ul>`
-      : `<p>${tx('No current slots will be replaced.')}</p>`}`, t('Import'))
-}
-
-export function confirmUseFolder(dataDir: string, current: CurrentSaves | undefined, src: SaveSource): Promise<boolean> {
-  const folder = (label: string, path: string, saves?: { slots: number; newest: number | null }) => `
-    <p>${label}<br><bdi dir="ltr" class="save-path">${esc(path)}</bdi>${saves
-      ? `<br>${esc(slotCount(saves.slots))}${saves.slots ? ` · ${tx('Newest save {0}', saveDate(saves.newest))}` : ''}` : ''}</p>`
-  return confirmAction(t('Use this folder?'), `
-    ${folder(tx('In use now'), dataDir, current)}
-    ${folder(tx('After switching'), src.dataDir, src)}
-    <p>${tx('Nothing is copied or moved. From then on the game saves in the chosen folder, so keep it.')}</p>
-    <p>${tx('Graphics settings and the game\'s own data also come from the chosen folder. Key bindings do too, unless they are in the game folder or in a file you selected.')}</p>`, t('Use this folder'))
+    <p>${tx('No current slots will be replaced.')}</p>`, t('Import'))
 }
 
 export function confirmSaveRestore(backup: SaveBackup): Promise<boolean> {

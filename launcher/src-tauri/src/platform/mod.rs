@@ -22,6 +22,8 @@ use tauri::{State, async_runtime};
 
 /// The Linux shell owns the guest lifecycle, paths and preparation output.
 pub(crate) const WRAPPED: bool = cfg!(target_os = "linux");
+// The inherited installer stays closed. Signed forward installation has its own
+// authenticated readiness and transaction; metadata checks need the reviewed key.
 pub(crate) const UPDATES: bool = false;
 pub(crate) fn authorize_update() -> Reply<()> {
     if UPDATES {
@@ -29,6 +31,9 @@ pub(crate) fn authorize_update() -> Reply<()> {
     } else {
         Err("Updates are disabled until a Rebirth distribution channel has been reviewed".into())
     }
+}
+pub(crate) fn authorize_update_check() -> Reply<()> {
+    reply(crate::updater::authorize_update_check())
 }
 pub(crate) fn runtime_allowed(id: &str) -> bool {
     cfg!(windows) || id != "agility"
@@ -38,6 +43,9 @@ pub(crate) fn runtime_allowed(id: &str) -> bool {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Capabilities {
     update_mode: &'static str,
+    update_configured: bool,
+    update_install_ready: bool,
+    experimental_runtime_import: bool,
     archive: &'static str,
     profile: bool,
     agility: bool,
@@ -49,6 +57,10 @@ pub(crate) struct Capabilities {
     shader_dir: Option<PathBuf>,
     data_dir: PathBuf,
     cache_dir: PathBuf,
+    #[serde(skip_serializing_if="Option::is_none")]
+    default_data_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    default_cache_dir: Option<PathBuf>,
     logs: PathBuf,
     runner_choices: Vec<&'static str>,
     default_pins: crate::settings::Values,
@@ -61,11 +73,14 @@ pub(crate) struct Capabilities {
 pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
     let root = c.paths.larp_exe.parent().map(Path::to_owned);
     let facts = Capabilities {
-        update_mode: "manual",
-        archive: "vodka-win64.zip",
+        update_mode: if cfg!(windows) { "automatic" } else { "manual" },
+        update_configured: crate::updater::update_configured(),
+        update_install_ready: crate::updater::install_ready(base, &c.paths.larp_exe),
+        experimental_runtime_import: cfg!(windows),
+        archive: crate::updater::UPDATE_ARCHIVE,
         profile: true,
         agility: true,
-        shortcut: true,
+        shortcut: crate::shortcut::available(base),
         required_checks: vec!["cpu", "gamefiles", "shaders", "shader-folder"],
         actions: vec!["play", "shaders", "profile"],
         runtime_dir: root.clone(),
@@ -73,10 +88,12 @@ pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
         shader_dir: root.and_then(|r| crate::pcsetup::resolve_shader_replace_dir(c, &r)),
         data_dir: c.paths.data_dir.clone(),
         cache_dir: c.paths.cache_dir.clone(),
+        default_data_dir: cfg!(windows).then(||base.join("data")),
+        default_cache_dir: cfg!(windows).then(||base.join("cache")),
         logs: base.join("logs"),
         runner_choices: vec![],
         default_pins: Default::default(),
-        pickers: vec![("gameDir", "directory"), ("larpExe", "exe")],
+        pickers: if cfg!(windows){vec![("gameDir","directory"),("larpExe","exe"),("dataDir","directory"),("cacheDir","directory")]}else{vec![("gameDir","directory"),("larpExe","exe")]},
         prefixes: None,
         import_path: None,
         key_hints: vec![("search", "Ctrl+K")],

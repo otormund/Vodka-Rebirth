@@ -4,7 +4,8 @@ import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { fitBadges, outputSize } from '../src/controls.ts'
+import { fitBadges, outputSize, segmentedTitleControls } from '../src/controls.ts'
+import { vendor } from '../src/runtimePlan.ts'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 
 registerHooks({
@@ -184,14 +185,16 @@ const view = modules.find(file => file.fileName === 'vram-fit.ts')
 const presets = modules.find(file => file.fileName === 'graphics-presets.ts')
 const graphics = presets.statements.filter(node => !ts.isImportDeclaration(node))
 const profileHandlers = statements.filter(node => ts.isFunctionDeclaration(node) &&
-  ['profileEditBlocked', 'editProfile', 'profileError', 'isBusyProcess', 'applySetupFix', 'recommendedPreset'].includes(node.name?.text))
+  ['profileEditBlocked', 'editProfile', 'profileError', 'isBusyProcess', 'applySetupFix', 'recommendedPreset', 'frameGenerationOptions', 'isIntelGpu'].includes(node.name?.text))
 const script = launcherScript([...view.statements.filter(node => !ts.isImportDeclaration(node)), ...graphics, ...profileHandlers]
   .map(node => node.getText().replace(/^export /, '')).join('\n'))
 
 function fixture() {
   const app = {
     config: config({ console: 'series-x', dlssPreset: 'M' }), hardware: ampere, hardwarePending: false,
-    isNvidiaGpu: () => true, dlssFgStackState: () => ({}), t: String, refreshSettingsViewPreservingFocus() {},
+    isNvidiaGpu: () => true, dlssFgStackState: () => ({}), vendor, segmentedTitleControls,
+    packages: [], runtimesChecked: true, t: String, refreshSettingsViewPreservingFocus() {},
+    notices: [], setNotice(text) { app.notices.push(text) },
     settingValue: key => app.pendingSettingWrites[key] ?? app.values[key] ?? 'default',
     settingsLoaded: true, values: { ...stacked }, pendingSettingWrites: {}, writes: [], evaluateConfigFit, trimEdits, fitHardware, fitSignature,
     tx: (key, ...params) => key.replace(/\{(\d+)\}/g, (_, index) => params[index]), icons: { close: 'X' },
@@ -360,7 +363,7 @@ test('only over offers a trim and never from temporary startup values', () => {
   assert.match(bar, /Fits. Full texture detail./)
 })
 
-test('one click trim and Undo preserve intervening FPS and frame generation edits', () => {
+test('Trim Undo restores supported fields without reviving unavailable FG and preserves intervening edits', () => {
   const app = fixture()
   const original = structuredClone(app.config)
   app.handleFitAction('trim-fit')
@@ -373,18 +376,21 @@ test('one click trim and Undo preserve intervening FPS and frame generation edit
   app.values.frame_rate = '40'
   app.handleFitAction('undo-fit')
   assert.deepEqual(app.config, original)
-  assert.deepEqual(app.values, { ...stacked, frame_rate: '40' })
+  assert.deepEqual(app.values, { ...stacked, frame_rate: '40', frame_generation: 'off' })
   assert.equal(app.writes.length, 2)
   assert.ok(app.writes.every(batch => !('frame_rate' in batch)))
-  app.handleFitAction('trim-fit')
-  app.values.frame_generation = '2x'
-  assert.match(app.renderFitHint(), /undo-fit/)
-  app.handleFitAction('undo-fit')
-  assert.deepEqual(app.values, { ...stacked, frame_rate: '40', frame_generation: '2x' })
-  assert.ok(!('frame_generation' in app.writes.at(-1)))
+  assert.match(app.notices.at(-1), /Unavailable settings were not restored by Undo/)
+  const edited = fixture()
+  edited.handleFitAction('trim-fit')
+  edited.values.frame_generation = '2x'
+  edited.values.frame_generator = 'fsr'
+  assert.match(edited.renderFitHint(), /undo-fit/)
+  edited.handleFitAction('undo-fit')
+  assert.deepEqual(edited.values, { ...stacked, frame_generation: '2x', frame_generator: 'fsr' })
+  assert.ok(!('frame_generation' in edited.writes.at(-1)))
 })
 
-test('trim clears INT8 on the launch config, undo restores it', () => {
+test('explicit trim clears unavailable INT8 on the launch config but Undo never re-enables the override', () => {
   const app = fixture()
   app.config = config({ console: 'series-x', dlssInt8: 'm-perf' })
   app.values = { ray_reconstruction: 'on' }
@@ -395,8 +401,9 @@ test('trim clears INT8 on the launch config, undo restores it', () => {
   assert.deepEqual({ ...app.writes.at(-1) }, { ray_reconstruction: 'off' })
   assert.equal(app.currentFit().verdict, 'tight')
   app.handleFitAction('undo-fit')
-  assert.equal(app.config.launch.dlssInt8, 'm-int8')
+  assert.equal(app.config.launch.dlssInt8, 'off')
   assert.equal(app.values.ray_reconstruction, 'on')
+  assert.match(app.notices.at(-1), /Unavailable settings were not restored by Undo/)
 })
 
 test('editing a trimmed launch option preserves that edit while Undo still restores RR', () => {

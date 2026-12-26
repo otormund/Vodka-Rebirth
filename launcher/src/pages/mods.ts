@@ -2,7 +2,7 @@ import { t } from '../i18n'
 import { esc } from '../ui'
 import type { ModChecks, ModSource, ModUpdate } from '../mods'
 import { setNotice } from '../feedback'
-import { renderMods, type ModChange, type ModList } from '../mods'
+import { renderMods, type ModChange, type ModList, type NativeConsentStatus, type NativeConsentPreview } from '../mods'
 import { saveConfig } from '../persistence'
 import { el, profileEditBlocked, tx } from '../render'
 import { state } from '../state'
@@ -19,21 +19,47 @@ function modsLocked(): boolean {
   return profileEditBlocked()
 }
 
-async function refreshMods(): Promise<void> {
+async function refreshMods(allowRetry = true): Promise<void> {
   const id = ++state.modsRequest
   const root = state.config.paths.larpExe
   const extra = state.config.paths.modsDir
-  try {
-    const [next, profiles] = await Promise.all([
-      invoke<ModList>('list_mods', { config: state.config }),
-      invoke<ModProfiles>('list_mod_profiles').catch(() => null),
-    ])
-    next.profiles = profiles
-    if (id !== state.modsRequest || root !== state.config.paths.larpExe || extra !== state.config.paths.modsDir) return
-    state.mods = next
+  const current = () => id === state.modsRequest && root === state.config.paths.larpExe && extra === state.config.paths.modsDir
+  // A previously approved snapshot is not authorization while its refresh is pending.
+  if (state.mods) {
+    state.mods = { ...state.mods, nativeConsent: undefined, nativeConsentError: undefined, nativeConsentLoading: true }
     if (state.tab === 'Mods') views.renderPane()
+  }
+  const retry = () => {
+    if (!allowRetry || state.tab !== 'Mods') return
+    // A single deferred attempt handles startup contention. Never poll an
+    // active operation; Refresh/focus/tab re-entry may try again later.
+    setTimeout(() => {
+      if (current() && state.tab === 'Mods' && !modsLocked()) return refreshMods(false)
+    }, 750)
+  }
+  try {
+    const [next, profiles, consent] = await Promise.all([
+      invoke<ModList>('list_mods'),
+      invoke<ModProfiles>('list_mod_profiles').catch(() => null),
+      invoke<NativeConsentStatus>('native_mod_status').then(status => {
+        if (!status || typeof status.available !== 'boolean' || typeof status.approved !== 'boolean' ||
+            typeof status.reviewRequired !== 'boolean' || status.approved && (!status.available || status.reviewRequired))
+          throw new Error(t('Status unavailable'))
+        return { nativeConsent: status, nativeConsentError: undefined }
+      }).catch(error => ({ nativeConsent: undefined, nativeConsentError: String(error) || t('Status unavailable') })),
+    ])
+    if (!current()) return
+    state.mods = { ...next, profiles, ...consent, nativeConsentLoading: false }
+    if (state.tab === 'Mods') views.renderPane()
+    if (consent.nativeConsentError) retry()
   } catch (error) {
-    if (id === state.modsRequest && state.tab === 'Mods') setNotice(error, true)
+    if (!current()) return
+    if (state.mods) state.mods = { ...state.mods, nativeConsent: undefined, nativeConsentError: String(error) || t('Status unavailable'), nativeConsentLoading: false }
+    if (state.tab === 'Mods') {
+      views.renderPane()
+      setNotice(error, true)
+      retry()
+    }
   }
 }
 
@@ -59,24 +85,52 @@ async function changeMods(action: () => Promise<unknown>, status = ''): Promise<
 }
 
 async function setMod(change: ModChange, enabled: boolean): Promise<void> {
-  switch (change.kind) {
-    case 'native': {
-      const previous = state.config.launch.disableNativeMods
-      state.config.launch.disableNativeMods = !enabled
-      try { await saveConfig('Native mods') }
-      catch (error) { state.config.launch.disableNativeMods = previous; throw error }
-      break
-    }
-    case 'file':
-      await invoke('toggle_mod', { config: state.config, path: change.path, enabled })
-      break
-    case 'vise':
-      await invoke('toggle_vise', { config: state.config, enabled })
-      break
-    case 'plugin':
-    case 'script':
-      await invoke('toggle_vise_item', { config: state.config, kind: change.kind, name: change.name, enabled })
+  if (change.kind === 'native') {
+    if (!enabled) { await invoke('revoke_native_mods'); return }
+    if (state.mods?.nativeConsent?.available !== true || state.mods.nativeConsentLoading || state.mods.nativeConsentError) return
+    const preview = await invoke<NativeConsentPreview>('preview_native_mods')
+    if (!preview.entries.length) return
+    const list = preview.entries.map(file => `<li><bdi>${esc(file.name)}</bdi> (${esc(String(file.size))} B)<br><bdi class="mod-path" dir="ltr">BLAKE3: ${esc(file.blake3)}</bdi></li>`).join('')
+    const warning = tx('Native mods run arbitrary code with your user permissions. This is not a sandbox. Only approve files you trust.')
+    if (!await confirmAction(t('Native mods'), `<p>${warning}</p><bdi class="mod-path" dir="ltr">${esc(preview.buildId)}</bdi><ul>${list}</ul>`, t('Enable selection'))) return
+    await invoke('confirm_native_mods', { buildId: preview.buildId, inventoryDigest: preview.inventoryDigest, acceptedRisk: true })
+    return
   }
+
+  if (change.kind === 'vise' || change.kind === 'plugin' || change.kind === 'script') {
+    const list = state.mods
+    const vise = list?.vise
+    if (!vise?.canToggle) return
+    const core = state.config.paths.larpExe
+    const request = state.modsRequest
+    let name: string
+    if (change.kind === 'vise') {
+      if (vise.enabled === enabled) return
+      name = 'VISE'
+    } else {
+      const files = change.kind === 'plugin' ? vise.plugins : vise.scripts
+      const file = files.find(item => item.name === change.name && !item.conflict)
+      if (!file || file.enabled === enabled) return
+      name = file.name
+    }
+    if (enabled && !await confirmAction(t('Enable local mod selection'),
+      `<p><bdi>${esc(name)}</bdi></p><p>${tx('Native mods run arbitrary code with your user permissions. This is not a sandbox. Only approve files you trust.')}</p>`, t('Enable selection'))) return
+    // Refresh/profile/path changes while a dialog is open must not retarget it.
+    if (list !== state.mods || core !== state.config.paths.larpExe || request !== state.modsRequest) return
+    if (change.kind === 'vise') await invoke('toggle_vise', { enabled })
+    else await invoke('toggle_vise_item', { kind: change.kind, name: change.name, enabled })
+    return
+  }
+  if (change.kind !== 'file') return
+  const core = state.config.paths.larpExe
+  const file = state.mods?.mods.find(mod => mod.path === change.path && !mod.conflict && !mod.shadowed)
+  if (!file || file.enabled === enabled) return
+  if (enabled && !await confirmAction(t('Enable local mod selection'),
+    `<p><bdi>${esc(file.name)}</bdi></p><p>${tx(state.mods?.nativeConsent?.available === false && !state.mods.nativeConsentLoading && !state.mods.nativeConsentError
+      ? 'Native mods can execute arbitrary code. Only enable files you trust. Native mod loading is not available in this build.'
+      : 'Native mods run arbitrary code with your user permissions. This is not a sandbox. Only approve files you trust.')}</p>`, t('Enable selection'))) return
+  if (core !== state.config.paths.larpExe) return
+  await invoke('toggle_mod', { path: change.path, enabled })
 }
 
 type ProfileAction = { kind: 'create' | 'rename' | 'select'; name: string } | { kind: 'delete' | 'restore' }
@@ -92,9 +146,9 @@ async function editModProfile(action: ProfileAction): Promise<void> {
       const run = state.configQueue.then(async () => {
         const active = state.mods?.profiles?.active
         if (!active) throw 'profile-missing'
-        const next = await invoke<Config>('edit_mod_profile', { config: state.config, action, active })
+        await invoke<Config>('edit_mod_profile', { action, active })
         // Only the local native flag belongs in config. Preserve newer, unrelated edits.
-        state.config.launch.disableNativeMods = next.launch.disableNativeMods
+        state.config.launch.disableNativeMods = true
       })
       state.configQueue = run.then(() => undefined, () => undefined)
       await run
@@ -159,7 +213,7 @@ const checks: ModChecks = new Map()
 let progress = ''
 
 function renderModsPage(): string {
-  return renderMods(state.mods, state.config.paths.modsDir, state.config.launch.disableNativeMods, modsLocked(), { checks, progress })
+  return renderMods(state.mods, '', true, modsLocked(), { progress, localOnly: true })
 }
 
 function repositoryDialog(path: string, source?: ModSource | null): Promise<{ repo: string | null; version: string } | undefined> {
@@ -241,8 +295,13 @@ const modsPage: Page = {
 }
 
 async function runModAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
+  // Only local file selection and explicit native-code consent are reachable.
+  if (!['mods-refresh', 'mods-open', 'mods-restore', 'mods-new', 'mods-select', 'mods-rename', 'mods-delete', 'mods-revoke-consent'].includes(name)) return
   const path = triggerBtn?.dataset.path
   switch (name) {
+    case 'mods-revoke-consent':
+      await changeMods(() => invoke('revoke_native_mods'))
+      break
     case 'mods-link': {
       if (!path || modsLocked()) return
       const input = await repositoryDialog(path, state.mods?.updates[path])
@@ -258,9 +317,14 @@ async function runModAction(name: string, triggerBtn?: HTMLButtonElement): Promi
       checks.clear()
       await refreshMods()
       break
-    case 'mods-open':
-      await invoke('open_mods_folder', { config: state.config, kind: triggerBtn?.dataset.folder })
+    case 'mods-open': {
+      const kind = triggerBtn?.dataset.folder
+      if (modsLocked()) return
+      const listed = kind === 'default' ? state.mods?.folders.some(folder => folder.default && !folder.fromEnv)
+        : (kind === 'plugins' || kind === 'scripts') && !!state.mods?.vise
+      if (listed) await invoke('open_mods_folder', { kind })
       break
+    }
     case 'mods-clear':
     case 'mods-browse':
       await changeMods(() => chooseModFolder(name === 'mods-clear'))

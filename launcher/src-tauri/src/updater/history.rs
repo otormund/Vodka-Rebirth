@@ -23,17 +23,6 @@ fn rollback_version_before(tag: &str, current: &str) -> Result<SemVer> {
     Ok(version)
 }
 
-pub(super) fn response_text(response: reqwest::blocking::Response, limit: u64) -> Result<String> {
-    ensure!(allowed_response_url(response.url()), "Unexpected release host");
-    let mut text = String::new();
-    response.take(limit + 1).read_to_string(&mut text)?;
-    ensure!(
-        text.len() as u64 <= limit,
-        "Release response exceeds size limit"
-    );
-    Ok(text)
-}
-
 #[cfg(test)]
 fn info(release: ReleaseMetadata, requested: Option<&str>) -> Result<UpdateInfo> {
     let tag = release.tag_name.as_str();
@@ -90,13 +79,17 @@ fn info(release: ReleaseMetadata, requested: Option<&str>) -> Result<UpdateInfo>
         asset_size: Some(zip.size),
         checksums_url: Some(sums.browser_download_url.clone()),
         source: RELEASE_HOST.to_owned(),
+        tag: None,
+        manifest_sha256: None,
     })
 }
 
+#[cfg(test)]
 pub(super) fn release(_: Option<&str>) -> Result<UpdateInfo> {
     bail!(NO_UPDATE_SOURCE)
 }
 
+#[cfg(test)]
 pub(super) fn rollback(_: &str) -> Result<UpdateInfo> {
     bail!(NO_UPDATE_SOURCE)
 }
@@ -114,14 +107,15 @@ fn eligible_before(releases: Vec<ReleaseMetadata>, current: &str) -> Vec<UpdateI
     versions.into_values().rev().collect()
 }
 
-pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
+#[cfg(test)]
+pub(super) fn previous_releases() -> Result<Vec<UpdateInfo>> {
     bail!(NO_UPDATE_SOURCE)
 }
 
 // The checksum authenticates the ZIP against the release metadata. Check the
 // actual payload as well to catch mislabelled or mixed release artifacts.
 pub(super) fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
-    ensure!(exe.starts_with(b"MZ"), "Not a VODKA executable");
+    ensure!(exe.starts_with(b"MZ"), "Invalid executable image");
     let mut stamp = None;
     for (offset, _) in exe.iter().enumerate().filter(|(_, b)| **b == b'V') {
         let Some(id) = exe[offset..]
@@ -137,12 +131,12 @@ pub(super) fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
         {
             ensure!(
                 stamp.is_none_or(|prev| prev == id),
-                "Conflicting VODKA build IDs"
+                "Conflicting VODKA-BUILD-ID stamps"
             );
             stamp = Some(id);
         }
     }
-    stamp.context("Missing VODKA build ID")
+    stamp.context("Missing VODKA-BUILD-ID stamp")
 }
 
 // A suffix alone does not prove this is a self-update artifact. The runner
@@ -296,15 +290,4 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "Live read-only request to GTA Hub"]
-    fn gtahub_history_and_exact_tags_are_usable() {
-        let history = previous_releases().unwrap();
-        let first = history.first().expect("no eligible versions");
-        let tag = format!("v{}", first.latest_version);
-        let exact = release(Some(&tag)).unwrap();
-        assert_eq!(first.asset_url, exact.asset_url);
-        assert_eq!(first.checksums_url, exact.checksums_url);
-        assert_eq!(first.asset_size, exact.asset_size);
-    }
 }

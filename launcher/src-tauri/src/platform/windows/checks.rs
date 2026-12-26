@@ -525,7 +525,7 @@ pub(crate) fn check_controllers(procs: &[String]) -> Check {
             "remappers",
             title,
             Status::Ok,
-            "None running. If buttons still feel swapped, turn off Steam Input for VODKA (when added to Steam) and the controller's own remap app (e.g. SCUF).",
+            "None running. If buttons still feel swapped, turn off Steam Input for Vodka Rebirth (when added to Steam) and the controller's own remap app (e.g. SCUF).",
         )
     } else {
         Check::new(
@@ -533,7 +533,7 @@ pub(crate) fn check_controllers(procs: &[String]) -> Check {
             title,
             Status::Warn,
             format!(
-                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (VODKA reads Xbox, PlayStation and most pads directly).",
+                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (Vodka Rebirth reads Xbox, PlayStation and most pads directly).",
                 found.join(", ")
             ),
         )
@@ -662,6 +662,199 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     checks
 }
 
+// The offline launcher never probes a selected executable or loads its local
+// D3D12/graphics sidecars for Health. Check path ancestors from the drive down,
+// before touching any child; symlink_metadata never follows the final entry.
+fn health_metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    use std::{io::ErrorKind, os::windows::fs::MetadataExt, path::Component};
+    anyhow::ensure!(path.is_absolute() && super::fixed_drive(path), "Not a local fixed-drive path");
+    anyhow::ensure!(!path.components().any(|part| match part {
+        Component::ParentDir => true,
+        Component::Normal(name) => name.to_string_lossy().contains(':'),
+        _ => false,
+    }), "Invalid Health path");
+    let parents = path.ancestors().collect::<Vec<_>>();
+    for part in parents.into_iter().rev() {
+        let entry = match std::fs::symlink_metadata(part) {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(entry.file_attributes() & 0x400 == 0, "Linked or redirected Health path");
+        if part == path {
+            return Ok(Some(entry));
+        }
+        anyhow::ensure!(entry.is_dir(), "Health path parent is not a directory");
+    }
+    Ok(None)
+}
+
+fn health_game_files(dir: &Path) -> Check {
+    let row = |status, detail| Check::new("gamefiles", "Game files", status, detail);
+    if dir.as_os_str().is_empty() {
+        return row(Status::Info, "Choose the game folder in Settings first.".to_owned());
+    }
+    let mut missing = Vec::new();
+    for (file, label) in std::iter::once((crate::config::GAME_EXE, crate::config::GAME_EXE))
+        .chain(crate::pcsetup::GAME_FILES.iter().copied())
+    {
+        match health_metadata(&dir.join(file)) {
+            Ok(Some(meta)) if meta.is_file() && meta.len() > 0 => (),
+            Ok(_) => missing.push(label),
+            Err(_) => return row(Status::Info, "Game files were not inspected: the selected path is not an accessible, unlinked local path.".to_owned()),
+        }
+    }
+    if missing.is_empty() {
+        row(Status::Info, "Expected nonempty startup files found. Presence only; executable and file contents are not verified.".to_owned())
+    } else {
+        row(Status::Bad, format!("Missing or empty: {}.", missing.join(", ")))
+    }
+}
+
+fn health_runner(base: &Path, chosen: &Path) -> bool {
+    !chosen.as_os_str().is_empty()
+        && chosen == base.join("install/vodka.exe")
+        && health_metadata(chosen).is_ok_and(|meta| meta.is_some_and(|m| m.is_file()))
+}
+
+fn health_shaders(base: &Path, selected: &Path) -> Check {
+    use crate::pcsetup::{RELEASE_SHADERS, SHADOW_OD, SHIPPED_SHADERS, release_shader_name};
+    use std::collections::BTreeSet;
+    let row = |status, detail| Check::new("shaders", "Shader replacements", status, detail);
+    let pack = base.join("install/shader-replace");
+    if !selected.as_os_str().is_empty() && selected != pack {
+        return row(Status::Info, "Shader replacements not inspected: only the private Rebirth installation is supported.".to_owned());
+    }
+    match health_metadata(&pack) {
+        Ok(Some(meta)) if meta.is_dir() => (),
+        Ok(_) => return row(Status::Info, "No shader-replace folder in the private Rebirth installation.".to_owned()),
+        Err(_) => return row(Status::Info, "Shader replacements not inspected: linked or inaccessible installation.".to_owned()),
+    }
+    let scan = || -> Result<(usize, usize, usize, bool)> {
+        let mut missing = RELEASE_SHADERS.iter().copied().collect::<BTreeSet<_>>();
+        let mut foreign = 0;
+        let mut retired = 0;
+        let mut incompatible = false;
+        // An unexpected directory or very large inventory is not a passing pack.
+        // No file contents are opened, and no unknown subtree is traversed.
+        for (index, entry) in std::fs::read_dir(&pack)?.enumerate() {
+            anyhow::ensure!(index < 4096, "Shader inventory exceeds Health limit");
+            let entry = entry?;
+            let path = entry.path();
+            let meta = health_metadata(&path)?.context("Shader entry disappeared")?;
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if meta.is_dir() && name == "nvidia-od" {
+                continue;
+            }
+            if !meta.is_file() {
+                foreign += 1;
+            } else if meta.len() > 0 && missing.remove(name.as_str()) {
+                continue;
+            } else if SHIPPED_SHADERS.binary_search(&name.as_str()).is_ok()
+                && RELEASE_SHADERS.binary_search(&name.as_str()).is_err()
+            {
+                retired += 1;
+            } else if name == ".shader-pack-version" || release_shader_name(&name) {
+                foreign += 1;
+                incompatible |= name == ".shader-pack-version" || name.ends_with(".dxil");
+            }
+        }
+        let variant_missing = !health_metadata(&pack.join(SHADOW_OD))?.is_some_and(|m| m.is_file() && m.len() > 0);
+        Ok((missing.len() + usize::from(variant_missing), foreign, retired, incompatible))
+    };
+    match scan() {
+        Ok((missing, foreign, retired, incompatible)) => row(
+            if incompatible { Status::Bad } else if foreign > 0 || missing > 0 || retired > 0 { Status::Warn } else { Status::Info },
+            format!("Top-level shader inventory and expected NVIDIA variant: {missing} missing, {foreign} unexpected shader entries, {retired} retired files. File contents and compatibility are not verified; other nested contents are not inspected. No files were changed."),
+        ),
+        Err(_) => row(Status::Info, "Shader inventory could not be inspected safely; no files were changed.".to_owned()),
+    }
+}
+
+/// Read process image names without launching tasklist from the PATH. An
+/// incomplete snapshot is unknown, not evidence that remappers are absent.
+fn health_processes() -> Option<Vec<String>> {
+    use windows::Win32::{
+        Foundation::{CloseHandle, ERROR_NO_MORE_FILES},
+        System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPPROCESS, PROCESSENTRY32W, Process32FirstW, Process32NextW},
+    };
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let result = (|| {
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        unsafe { Process32FirstW(snapshot, &mut entry) }.ok()?;
+        let mut names = Vec::new();
+        loop {
+            let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            names.push(String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase());
+            match unsafe { Process32NextW(snapshot, &mut entry) } {
+                Ok(()) => (),
+                Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => return Some(names),
+                Err(_) => return None,
+            }
+        }
+    })();
+    let _ = unsafe { CloseHandle(snapshot) };
+    result
+}
+
+/// Health deliberately does not call the legacy check adapter: that path can
+/// execute nvprofile, load an unverified local Agility DLL, or repair shaders.
+pub(crate) fn read_only_health_checks(config: &Config, base: &Path, console: &str, texture: &str) -> Vec<Check> {
+    // Enumerate adapters in OS preference order without creating a D3D12 device.
+    // The first adapter's identity is inventory evidence, not verified host fit.
+    let mut facts = adapter_facts(super::hardware::adapters(), |_| super::dxr::HostFit::Unusable, live_hags);
+    facts.ram_gb = super::pagefile::ram_mib() as f64 / 1024.0;
+    let mut gpu = check_gpu(&facts);
+    if gpu.status == Status::Ok { gpu.status = Status::Info; }
+    gpu.detail.push_str(". Runtime adapter selection is not verified.");
+    let mut checks = vec![gpu];
+    if facts.vendor == 0x10de {
+        checks.push(check_driver(&facts).unwrap_or_else(|| Check::new("driver", "NVIDIA driver", Status::Info, "Driver version could not be read.")));
+        checks.push(Check::new("nvprofile", "NVIDIA shader cache profile", Status::Info, "Not checked: this Health scan does not run the core or change the NVIDIA profile."));
+        checks.push(Check::new("drivercache", "NVIDIA shader cache for Vodka Rebirth", Status::Info, "Not checked: Health does not inspect the global driver cache."));
+    }
+    checks.push(Check::new("dxr", "DirectX Raytracing (DXR)", Status::Info, "Runtime-specific DXR readiness is not checked by the read-only Health scan."));
+    checks.extend(check_preset(&facts, console, texture));
+    checks.push(super::pagefile::check_pagefile_health());
+    let runner = health_runner(base, &config.paths.larp_exe);
+    checks.push(Check::new("cpu", "CPU", Status::Info, if runner {
+        "Local core found. Executable compatibility was not tested."
+    } else {
+        "No validated local core selected. Executable compatibility was not tested."
+    }));
+    if runner {
+        if let Some(mut gpu_pref) = check_gpu_preference(&facts, &config.paths.larp_exe) {
+            gpu_pref.detail.push_str(" Windows preference only; runtime adapter selection is not verified.");
+            checks.push(gpu_pref);
+        }
+    } else if facts.adapters >= 2 {
+        checks.push(Check::new("gpupref", "GPU used by vodka.exe", Status::Info, "No validated local core selected."));
+    }
+    if let Some(mut hags) = check_hags(&facts) {
+        if facts.hags == Hags::Unavailable && hags.status == Status::Ok { hags.status = Status::Info; }
+        checks.push(hags);
+    }
+    checks.push(health_game_files(&config.paths.game_dir));
+    checks.push(health_shaders(base, &config.paths.shader_replace));
+    if let Some(procs) = health_processes() {
+        checks.push(check_controllers(&procs));
+        checks.extend(check_overlays(&procs));
+    } else {
+        checks.push(Check::new("remappers", "Controller remappers", Status::Info, "Running processes could not be inspected."));
+        checks.push(Check::new("overlays", "Overlays", Status::Info, "Running processes could not be inspected."));
+    }
+    let expected_cache = crate::rebirth::state_path(base,"cache",Some(&config.paths.cache_dir)).ok();
+    let cache = expected_cache.as_deref().filter(|path|health_metadata(path).is_ok_and(|entry|entry.is_none_or(|m|m.is_dir()))).unwrap_or_else(||Path::new(""));
+    let mut memory = check_memory(&facts, cache);
+    if memory.detail.is_empty() { memory.detail = "Memory and disk information could not be read.".to_owned(); }
+    if facts.ram_gb <= 0.0 || cache.as_os_str().is_empty() || !memory.detail.contains("shader cache drive") {
+        if memory.status == Status::Ok { memory.status = Status::Info; }
+    }
+    checks.push(memory);
+    checks.extend(crate::pcsetup::check_memory_channels(crate::memory::detect()));
+    checks
+}
+
 pub(crate) enum SetupFix<'a> {
     Hags,
     NvProfile(&'a Path),
@@ -718,6 +911,130 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebirth_health_checks_known_local_files_without_opening_contents() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let game = base.join("game");
+        fs::create_dir_all(&game).unwrap();
+        assert_eq!(health_game_files(&game).status, Status::Bad);
+        // Deliberately not a PE header: Health reports only presence, not a valid executable.
+        fs::write(game.join(crate::config::GAME_EXE), b"fixture").unwrap();
+        for (name, _) in crate::pcsetup::GAME_FILES {
+            let file = game.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"fixture").unwrap();
+        }
+        let row = health_game_files(&game);
+        assert_eq!(row.status, Status::Info);
+        assert!(row.detail.contains("Presence only"));
+        assert_eq!(fs::read(game.join(crate::config::GAME_EXE)).unwrap(), b"fixture");
+        assert!(!health_runner(base, &game.join(crate::config::GAME_EXE)));
+        let runner = base.join("install/vodka.exe");
+        fs::create_dir_all(runner.parent().unwrap()).unwrap();
+        assert!(!health_runner(base, &runner));
+        fs::write(&runner, b"not an executable").unwrap();
+        assert!(health_runner(base, &runner)); // path presence only; never launched
+        assert_eq!(fs::read(&runner).unwrap(), b"not an executable");
+        assert!(health_metadata(Path::new(r"\\health-invalid\share\file")).is_err());
+        assert!(health_metadata(Path::new("relative")).is_err());
+        assert!(health_metadata(&base.join("..\\unknown")).is_err());
+        assert!(health_metadata(&game.join("fixture:stream")).is_err());
+    }
+
+    #[test]
+    fn rebirth_health_shaders_are_inventory_only_and_never_repaired() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let pack = base.join("install/shader-replace");
+        fs::create_dir_all(&pack).unwrap();
+        let name = crate::pcsetup::RELEASE_SHADERS[0];
+        fs::write(pack.join(name), b"untouched").unwrap();
+        let check = health_shaders(base, &pack);
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(fs::read_dir(&pack).unwrap().count(), 1);
+        assert_eq!(fs::read(pack.join(name)).unwrap(), b"untouched");
+        for name in crate::pcsetup::RELEASE_SHADERS {
+            let path = pack.join(name);
+            if !path.exists() { fs::write(path, b"fixture").unwrap(); }
+        }
+        let variant = pack.join(crate::pcsetup::SHADOW_OD);
+        fs::create_dir_all(variant.parent().unwrap()).unwrap();
+        fs::write(&variant, b"fixture").unwrap();
+        let complete = health_shaders(base, Path::new(""));
+        assert_eq!(complete.status, Status::Info);
+        assert!(complete.detail.contains("0 missing, 0 unexpected"));
+        assert!(complete.detail.contains("Top-level shader inventory"));
+        assert!(complete.detail.contains("other nested contents are not inspected"));
+        assert!(complete.detail.contains("not verified"));
+        let nested = variant.parent().unwrap().join("foreign.dxil");
+        fs::write(&nested, b"nested unchecked").unwrap();
+        let partial = health_shaders(base, Path::new(""));
+        assert_eq!(partial.status, Status::Info);
+        assert!(partial.detail.contains("other nested contents are not inspected"));
+        assert_eq!(fs::read(nested).unwrap(), b"nested unchecked");
+        let foreign = pack.join(".shader-pack-version");
+        fs::write(&foreign, b"foreign").unwrap();
+        assert_eq!(health_shaders(base, &pack).status, Status::Bad);
+        assert_eq!(fs::read(foreign).unwrap(), b"foreign");
+        assert_eq!(health_shaders(base, base).status, Status::Info);
+    }
+
+    #[test]
+    fn rebirth_health_refuses_redirected_ancestors_and_entries() {
+        use std::{fs, os::windows::fs::{symlink_dir, symlink_file}};
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("sentinel"), b"keep").unwrap();
+        let linked = base.join("linked");
+        symlink_dir(&outside, &linked).unwrap();
+        assert!(health_metadata(&linked.join("sentinel")).is_err());
+        assert_eq!(health_game_files(&linked).status, Status::Info);
+        let pack = base.join("install/shader-replace");
+        fs::create_dir_all(&pack).unwrap();
+        let entry = pack.join(crate::pcsetup::RELEASE_SHADERS[0]);
+        symlink_file(outside.join("sentinel"), &entry).unwrap();
+        assert_eq!(health_shaders(base, &pack).status, Status::Info);
+        assert!(entry.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(outside.join("sentinel")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn rebirth_health_wire_rows_keep_diagnostics_but_no_actions() {
+        let mut legacy = Check::new("pagefile", "Windows pagefile", Status::Warn, "Evidence, or use Restore previous.")
+            .fix("Fix", true, true).review("Review fix", true, true).guide("pagefile-manual");
+        legacy.restore = true;
+        legacy.pending_restart = true;
+        let row = serde_json::to_value(legacy.diagnostic_only()).unwrap();
+        assert_eq!(row["status"], "warn");
+        assert_eq!(row["detail"], "Evidence.");
+        assert_eq!(row["pendingRestart"], true);
+        for key in ["fix", "review", "guide"] { assert!(row[key].is_null(), "{key}"); }
+        for key in ["restore", "admin", "reboot"] { assert_eq!(row[key], false, "{key}"); }
+    }
+
+    #[test]
+    fn rebirth_health_uses_only_os_pagefile_facts() {
+        // A source boundary guard, not a native registry test: no private
+        // legacy VODKA restore point is even requested during Health.
+        let checks = include_str!("checks.rs");
+        let health = checks.split("fn read_only_health_checks(").nth(1).unwrap()
+            .split("pub(crate) enum SetupFix").next().unwrap();
+        assert!(health.contains("super::pagefile::check_pagefile_health()"));
+        assert!(!health.contains("check_pagefile()"));
+        let source = include_str!("pagefile.rs");
+        let snapshot = source.split("fn check_pagefile_health() -> Check {").nth(1).unwrap()
+            .split("/// The live registry").next().unwrap();
+        assert!(snapshot.contains("backup: None"));
+        assert!(!snapshot.contains("load_backup("));
+        assert!(!snapshot.contains("&snapshot()"));
+        assert!(!snapshot.contains("BACKUP_KEY"));
+    }
 
     #[test]
     fn busy_nvidia_profile_check_stays_visible_without_running_the_core() {

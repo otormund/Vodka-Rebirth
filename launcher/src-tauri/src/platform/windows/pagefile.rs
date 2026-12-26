@@ -298,6 +298,19 @@ pub(crate) fn check_pagefile() -> Check {
     planner::pagefile_check(&snapshot())
 }
 
+/// Health reads only current Windows facts. Do not consult the legacy VODKA
+/// restore record or attribute its pending changes to this installation.
+pub(crate) fn check_pagefile_health() -> Check {
+    planner::pagefile_check(&Snapshot {
+        raw: read_paging_files(),
+        facts: live_facts(),
+        backup: None,
+        boot: boot_id(),
+        existing: read_raw(MEMORY_KEY, EXISTING_PAGE_FILES).ok().and_then(|raw| raw.lines()),
+        system_drive: system_drive(),
+    })
+}
+
 /// The live registry, for the elevated helper only.
 pub(crate) struct Registry;
 

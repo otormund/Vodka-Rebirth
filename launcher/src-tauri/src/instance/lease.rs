@@ -14,7 +14,7 @@ mod tests;
 use super::Held;
 use crate::platform::lease as platform;
 
-const BUSY: &str = "This VODKA installation is already in use. Close the other game or wait for the update to finish.";
+const BUSY: &str = "This Vodka Rebirth installation is already in use. Close the other game or wait for the update to finish.";
 // Preserve the existing user-facing message while letting automatic operations
 // defer on contention without treating permissions or I/O errors as transient.
 #[derive(Debug)]
@@ -61,7 +61,7 @@ fn acquire(path: &Path) -> Result<Held> {
     match file.try_lock() {
         Ok(()) => Ok(Held::new(file)),
         Err(TryLockError::WouldBlock) => bail!(InstallBusy(BUSY.into())),
-        Err(TryLockError::Error(error)) => Err(error).context("Cannot lock the VODKA installation. Network shares may require write access to the lock file."),
+        Err(TryLockError::Error(error)) => Err(error).context("Cannot lock the Vodka Rebirth installation. Network shares may require write access to the lock file."),
     }
 }
 

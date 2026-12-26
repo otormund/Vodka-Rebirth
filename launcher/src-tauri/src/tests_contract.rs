@@ -79,6 +79,200 @@ pub(crate) fn isolated_rebirth(setup: impl FnOnce(&mut Command, &Path), check: i
 }
 
 #[test]
+fn rebirth_header_links_have_only_the_fixed_destinations() {
+    let link = |name: &str| {
+        COMMUNITY_LINKS
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, url)| *url)
+    };
+    assert_eq!(
+        link("website"),
+        Some("https://github.com/otormund/Vodka-Rebirth")
+    );
+    assert_eq!(link("fluxer"), Some("https://fluxer.gg/jyIFsqFi"));
+    assert_eq!(link("releases"), Some("https://github.com/otormund/Vodka-Rebirth/releases"));
+    assert_eq!(link("kofi"), None);
+    for unknown in [
+        "",
+        "Website",
+        "website/",
+        "https://github.com/otormund/Vodka-Rebirth",
+    ] {
+        assert_eq!(link(unknown), None, "{unknown}");
+    }
+}
+
+#[test]
+fn rebirth_header_links_pass_the_foundation_gate_without_widening_it() {
+    isolated_rebirth(|_, _| {}, |_| {
+        for name in ["sdk-license", "nvidia-driver", "website", "fluxer", "releases", "report-issue"] {
+            assert!(
+                foundation::request("open_link", &json!({"name": name})).is_ok(),
+                "{name}"
+            );
+        }
+        for name in [
+            "kofi",
+            "larpcity-releases",
+            "virage",
+            "",
+            "Website",
+            "website/",
+            "releases/",
+            "https://github.com/otormund/Vodka-Rebirth",
+            "https://github.com/otormund/Vodka-Rebirth/releases",
+            "https://fluxer.gg/jyIFsqFi",
+            "https://example.com/",
+        ] {
+            assert!(
+                foundation::request("open_link", &json!({"name": name})).is_err(),
+                "{name}"
+            );
+        }
+        for malformed in [
+            json!({}),
+            json!({"name": null}),
+            json!({"name": 7}),
+            json!({"url": "https://example.com/"}),
+            json!({"name":"releases","url":"https://example.com/"}),
+            json!({"name":"report-issue","url":"https://example.com/"}),
+            json!({"name":"report-issue","logs":"private"}),
+        ] {
+            assert!(foundation::request("open_link", &malformed).is_err(), "{malformed}");
+        }
+    });
+}
+
+#[test]
+fn rebirth_shortcut_commands_are_explicit_and_no_argument_only() {
+    let source = include_str!("main.rs");
+    let dispatch = source.split("tauri::generate_handler![").nth(1).unwrap().split("];").next().unwrap();
+    for command in ["create_desktop_shortcut", "remove_desktop_shortcut"] {
+        assert!(dispatch.lines().any(|line| line.trim() == format!("shortcut::{command},")), "{command} not registered");
+        assert_eq!(foundation::request(command, &json!({})).is_ok(), cfg!(windows));
+        for payload in [json!(null), json!([]), json!({"target":"C:/other.exe"}), json!({"name":"VODKA.lnk"})] {
+            assert!(foundation::request(command, &payload).is_err(), "{payload}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn rebirth_dlss_manual_request_is_exact_and_other_provisioning_stays_disabled() {
+    isolated_rebirth(|_, _| {}, |base| {
+        let root = base.join("install");
+        fs::create_dir(&root).unwrap();
+        let exe = root.join("vodka.exe");
+        fs::write(&exe, b"fixture").unwrap();
+        let accepted = json!({"larpExe":exe, "licenseAccepted":true});
+        assert!(foundation::request("install_dlss_sr", &accepted).is_ok());
+        for payload in [
+            json!({}),
+            json!({"larpExe":exe}),
+            json!({"larpExe":exe,"licenseAccepted":false}),
+            json!({"larpExe":exe,"licenseAccepted":"true"}),
+            json!({"larpExe":"","licenseAccepted":true}),
+            json!({"larpExe":base.join("old/vodka.exe"),"licenseAccepted":true}),
+            json!({"larpExe":exe,"licenseAccepted":true,"id":"dlss-rr"}),
+            json!({"larpExe":exe,"licenseAccepted":true,"automatic":false}),
+            json!({"larpExe":exe,"licenseAccepted":true,"batch":null}),
+            json!({"larpExe":exe,"licenseAccepted":true,"url":"https://example.com"}),
+            json!({"larpExe":exe,"licenseAccepted":true,"config":{"paths":{}}}),
+            json!(null),
+            json!([]),
+        ] {
+            assert!(foundation::request("install_dlss_sr", &payload).is_err(), "{payload}");
+        }
+        for command in [
+            "install_runtimes", "begin_runtime_batch", "import_runtime", "install_update",
+            "check_update", "previous_releases", "install_compiler_ipc", "check_mod_update",
+            "pc_fix", "pc_setup_preview", "pc_setup_apply",
+        ] {
+            assert!(foundation::request(command, &accepted).is_err(), "{command}");
+        }
+        assert!(foundation::request("open_link", &json!({"name":"dlss-license"})).is_ok());
+        assert!(foundation::request("open_link", &json!({"name":"https://github.com/NVIDIA/DLSS"})).is_err());
+    });
+}
+
+#[test]
+fn rebirth_dlss_registers_only_the_dedicated_install_and_fixed_license_link() {
+    let source = include_str!("main.rs");
+    let dispatch = source.split("tauri::generate_handler![").nth(1).unwrap().split("];").next().unwrap();
+    assert!(dispatch.lines().any(|line| line.trim() == "install_dlss_sr,"));
+    for disabled in ["install_runtimes", "begin_runtime_batch", "import_runtime",
+        "install_compiler_ipc", "check_mod_update"] {
+        assert!(!dispatch.lines().any(|line| line.trim() == format!("{disabled},")), "{disabled}");
+    }
+    assert_eq!(COMMUNITY_LINKS.iter().find(|(name, _)| *name == "dlss-license").map(|(_, url)| *url),
+        Some("https://github.com/NVIDIA/DLSS/blob/9981c6350dc58c0ce21f024fd65e31e851c31689/LICENSE.txt"));
+}
+
+#[test]
+fn rebirth_update_registers_metadata_and_explicit_forward_only() {
+    let source = include_str!("main.rs");
+    let dispatch = source.split("tauri::generate_handler![").nth(1).unwrap().split("];").next().unwrap();
+    for command in ["check_update", "previous_releases"] {
+        assert!(dispatch.lines().any(|line| line.trim() == format!("{command},")), "{command}");
+        assert_eq!(foundation::request(command, &json!({})).is_ok(), cfg!(windows), "{command}");
+        for payload in [json!(null), json!([]), json!({"url":"https://example.com"}), json!({"tag":"v0.0.1"}), json!({"larpExe":""}), json!({"automatic":true})] {
+            assert!(foundation::request(command, &payload).is_err(), "{command}: {payload}");
+        }
+    }
+    assert!(dispatch.lines().any(|line| line.trim() == "install_update,"));
+    let digest = "a".repeat(64);
+    assert_eq!(foundation::request("install_update", &json!({"tag":"v0.0.2","manifestSha256":digest})).is_ok(), cfg!(windows));
+    for payload in [
+        json!({}), json!(null), json!([]),
+        json!({"tag":"v0.0.2"}),
+        json!({"tag":"v0.0.2","manifestSha256":"a"}),
+        json!({"tag":"v0.0.2","manifestSha256":"0".repeat(64)}),
+        json!({"tag":"v0.0.2","manifestSha256":"A".repeat(64)}),
+        json!({"tag":"v0.0.02","manifestSha256":digest}),
+        json!({"tag":"v0.0.2-beta","manifestSha256":digest}),
+        json!({"tag":"v0.0.2","manifestSha256":digest,"larpExe":"other.exe"}),
+        json!({"tag":"v0.0.2","manifestSha256":digest,"automatic":true}),
+        json!({"tag":"v0.0.2","manifestSha256":digest,"url":"https://example.com"}),
+    ] {
+        assert!(foundation::request("install_update", &payload).is_err(), "{payload}");
+    }
+    for command in ["install_runtimes", "begin_runtime_batch", "import_runtime", "check_mod_update"] {
+        assert!(!dispatch.lines().any(|line| line.trim() == format!("{command},")), "{command}");
+        assert!(foundation::request(command, &json!({})).is_err(), "{command}");
+    }
+}
+
+#[test]
+fn rebirth_update_wire_separates_configured_check_from_install_readiness() {
+    isolated_rebirth(|_, _| {}, |base| {
+        let config = Config::initial(base);
+        let wire = to_value(platform::capabilities(base, &config)).unwrap();
+        assert_eq!(wire["updateMode"], if cfg!(windows) { "automatic" } else { "manual" });
+        assert!(wire["updateConfigured"].is_boolean());
+        if include_str!("updater/update-public-key.hex").trim().is_empty() || !cfg!(windows) {
+            assert_eq!(wire["updateConfigured"], false);
+            assert!(platform::authorize_update_check().is_err());
+        }
+        assert_eq!(wire["updateInstallReady"], false);
+        if cfg!(windows) { assert_eq!(wire["archive"], "vodka-rebirth-win64.zip"); }
+        assert!(platform::authorize_update().is_err());
+    });
+}
+
+#[test]
+fn rebirth_health_registers_diagnosis_but_not_pc_mutators() {
+    let source = include_str!("main.rs");
+    let dispatch = source.split("tauri::generate_handler![").nth(1).unwrap().split("];" ).next().unwrap();
+    let commands = dispatch.split(',').map(str::trim).collect::<Vec<_>>();
+    assert!(commands.contains(&"pc_checks"), "System Health diagnosis is missing from IPC");
+    for command in ["pc_fix", "pc_setup_preview", "pc_setup_apply"] {
+        assert!(!commands.contains(&command), "{command}");
+        assert!(foundation::request(command, &json!({})).is_err(), "{command}");
+    }
+}
+
+#[test]
 #[cfg(windows)]
 fn empty_config_has_the_windows_wire_defaults() {
     let mut defaults: serde_json::Value = serde_json::from_str(
@@ -99,7 +293,7 @@ fn empty_config_has_the_windows_wire_defaults() {
             "dlssPreset": "default", "rrPreset": "auto", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
             "subrenderWorkers": 0, "lazyPipelines": false, "prepareMode": "full",
             "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": false,
-            "gameLanguage": "auto", "ultrawide": false, "noLetterbox": false, "disableNativeMods": false,
+            "gameLanguage": "auto", "ultrawide": false, "noLetterbox": false, "disableNativeMods": true,
             "allowTearing": true, "vsync": false, "asyncCompute": true,
             "steadierSound": false, "weatherFix": false, "rainFix": true, "gpuCrashDiagnostics": false,
             "gpuCrashAuto": true,
@@ -354,4 +548,53 @@ fn update_progress_payload() {
             })
         );
     }
+}
+
+#[test]
+fn rebirth_experimental_install_ipc_is_explicit_by_id_without_path_or_url() {
+    let dispatch=include_str!("main.rs");
+    assert!(dispatch.lines().any(|line|line.trim()=="install_experimental_runtime,"));
+    for id in runtimes::EXPERIMENTAL_IDS {
+        assert_eq!(foundation::request("install_experimental_runtime",&json!({
+            "runtimeId":id,"licenseAccepted":true,"riskAccepted":true
+        })).is_ok(),cfg!(windows),"{id}");
+    }
+    for payload in [
+        json!({}),json!({"runtimeId":"mfg","licenseAccepted":true}),
+        json!({"runtimeId":"mfg","licenseAccepted":true,"riskAccepted":false}),
+        json!({"runtimeId":"agility","licenseAccepted":true,"riskAccepted":true}),
+        json!({"runtimeId":"../mfg","licenseAccepted":true,"riskAccepted":true}),
+        json!({"runtimeId":"mfg","licenseAccepted":true,"riskAccepted":true,"url":"https://example.invalid"}),
+        json!({"runtimeId":"mfg","licenseAccepted":true,"riskAccepted":true,"sourceDir":"C:/untrusted"}),
+        json!({"runtimeId":"mfg","licenseAccepted":true,"riskAccepted":true,"automatic":true}),
+    ]{assert!(foundation::request("install_experimental_runtime",&payload).is_err(),"{payload}");}
+}
+#[test]
+fn nv_profile_ipc_has_no_path_and_requires_exact_review_token_and_risk() {
+    let dispatch=include_str!("main.rs");
+    for name in ["nv_profile_preview","nv_profile_apply"] {
+        assert!(dispatch.lines().any(|line|line.trim()==format!("{name},")));
+    }
+    assert_eq!(foundation::request("nv_profile_preview",&json!({})).is_ok(),cfg!(windows));
+    assert!(foundation::request("nv_profile_preview",&json!({"path":"C:/other/vodka.exe"})).is_err());
+    let token="a".repeat(64);
+    assert_eq!(foundation::request("nv_profile_apply",&json!({"token":token,"acceptedRisk":true})).is_ok(),cfg!(windows));
+    for payload in [
+        json!({"token":token}),json!({"token":token,"acceptedRisk":false}),
+        json!({"token":"short","acceptedRisk":true}),
+        json!({"token":token,"acceptedRisk":true,"path":"C:/other/vodka.exe"}),
+        json!({"token":token,"acceptedRisk":true,"elevated":true}),
+        json!({"token":token,"acceptedRisk":true,"automatic":true}),
+    ]{assert!(foundation::request("nv_profile_apply",&payload).is_err(),"{payload}");}
+}
+#[test]
+fn reviewed_virage_import_requires_native_picker_and_never_enables_legacy_start() {
+    let dispatch = include_str!("main.rs").split("tauri::generate_handler![").nth(1).unwrap().split("];" ).next().unwrap();
+    assert!(dispatch.lines().any(|line| line.trim() == "import_benchmark_package,"));
+    assert!(!dispatch.lines().any(|line| line.trim() == "start_benchmark,"));
+    assert_eq!(foundation::request("import_benchmark_package", &json!({})).is_ok(), cfg!(windows));
+    for payload in [json!({"archive":"C:/example.zip"}),json!({"url":"https://example.invalid/a.zip"}),json!({"automatic":true}),json!({"sha256":"x"})] {
+        assert!(foundation::request("import_benchmark_package", &payload).is_err());
+    }
+    assert!(foundation::request("start_benchmark", &json!({})).is_err());
 }

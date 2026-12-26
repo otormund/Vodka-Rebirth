@@ -44,7 +44,7 @@
   color: var(--fg-muted);
   font-weight: 600;
 }
-.system-page .component-status[data-status="Verified"], #passed-checks summary svg { color: var(--ok); }
+.system-page .component-status[data-status="Verified"], .system-page .component-status[data-status="Checking"], #passed-checks summary svg { color: var(--ok); }
 .system-page .component-status[data-status="Installed"] { color: var(--warn); }
 .system-page .component-more { font-size: 22px; }
 .system-page .component-menu {
@@ -236,3 +236,5 @@
 @keyframes setup-review-in {
   from { opacity: 0; transform: translateY(6px); }
 }
+
+.system-page .experimental-transfer-error { color: var(--danger); }

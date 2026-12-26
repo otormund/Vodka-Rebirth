@@ -48,6 +48,18 @@ mod seat;
 pub(crate) mod sticks;
 mod taps;
 mod touchpad;
+#[cfg(windows)]
+mod xinput;
+#[cfg(not(windows))]
+mod xinput {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XINPUT_VIBRATION};
+    pub(super) fn get_state(_:u32,_:&mut XINPUT_STATE)->u32 { 1167 }
+    pub(super) fn set_state(_:u32,_:&XINPUT_VIBRATION)->u32 { 1167 }
+}
+#[cfg(windows)]
+mod xinput_selection;
+#[cfg(windows)]
+pub use xinput::{select_system_xinput, select_vise_xinput};
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 use remap::PadRemaps;
@@ -241,11 +253,11 @@ impl LastInput {
 pub fn xinput_connected() -> bool {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+        use windows_sys::Win32::UI::Input::XboxController::XINPUT_STATE;
         for slot in 0..4u32 {
             // SAFETY: plain-data struct zeroed and filled by XInputGetState.
             let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
-            if unsafe { XInputGetState(slot, &mut state) } == 0 {
+            if xinput::get_state(slot, &mut state) == 0 {
                 return true;
             }
         }
@@ -4026,8 +4038,7 @@ mod host {
         XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
         XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB,
         XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_START,
-        XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION, XInputGetState,
-        XInputSetState,
+        XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId,
@@ -4052,8 +4063,7 @@ mod host {
             }
             let mut state = XINPUT_STATE::default();
             let asked = stats::timer();
-            // SAFETY: room for the state.
-            let found = unsafe { XInputGetState(slot as u32, &mut state) } == 0;
+            let found = xinput::get_state(slot as u32, &mut state) == 0;
             if let Some(asked) = asked { stats::get_state(asked.elapsed(), false); }
             connected.store(found, Ordering::Relaxed);
         }
@@ -4123,8 +4133,7 @@ mod host {
             }
             let mut state = XINPUT_STATE::default();
             let asked = stats::timer();
-            // SAFETY: room for the state.
-            let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
+            let failed = xinput::get_state(slot as u32, &mut state) != 0;
             if let Some(asked) = asked { stats::get_state(asked.elapsed(), !failed); }
             if failed {
                 CONNECTED[slot].store(false, Ordering::Relaxed);
@@ -4159,8 +4168,8 @@ mod host {
                     wRightMotorSpeed: high,
                 };
                 let asked = stats::timer();
-                // SAFETY: a valid vibration; an empty slot just fails.
-                unsafe { XInputSetState(slot as u32, &speeds) };
+                // An empty slot just fails.
+                xinput::set_state(slot as u32, &speeds);
                 if let Some(asked) = asked { stats::set_state(asked.elapsed()); }
             })
         }

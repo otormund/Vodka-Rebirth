@@ -38,7 +38,7 @@ export const PALETTE_PRESETS: PalettePreset[] = [
   {
     id: 'ember',
     backendPreset: 'ember',
-    name: 'VODKA',
+    name: 'Vodka Rebirth',
     tagline: 'Dark volcanic charcoal & orange',
     scheme: 'dark',
     tokens: {
@@ -51,7 +51,7 @@ export const PALETTE_PRESETS: PalettePreset[] = [
       fg: '#f5f2ee',
       'fg-muted': '#a89f96',
       'fg-subtle': '#736a62',
-      accent: '#f97316',
+      accent: '#ff5026',
       'accent-fg': '#140900',
       ok: '#4ade80',
       warn: '#fbbf24',
@@ -328,6 +328,11 @@ export function applyThemeToDocument(theme: Theme): void {
   const root = document.documentElement
   const active = detectActivePreset(theme)
   root.dataset.theme = active
+  // A saved accent override keeps the generic derived colors, even on Ember.
+  // This flag describes the currently applied theme; it is never persisted.
+  const customAccent = theme.colors.accent
+  if (customAccent && isValidHex(customAccent)) root.dataset.customAccent = ''
+  else delete root.dataset.customAccent
   const resolved = resolveEffectiveTokens(theme)
   for (const { key } of THEME_TOKENS) {
     const custom = theme.colors[key]
@@ -345,5 +350,5 @@ export function formatCssTokensSnippet(theme: Theme): string {
   const active = getPreset(detectActivePreset(theme))
   const resolved = resolveEffectiveTokens(theme)
   const lines = THEME_TOKENS.map(({ key }) => `  --${key}: ${resolved[key]};`)
-  return `/* VODKA Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
+  return `/* Vodka Rebirth Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
 }

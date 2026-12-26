@@ -160,15 +160,15 @@ test('import shortcut opens Saves without running PC or runtime checks', async (
   assert.deepEqual(s.calls, ['saves', 'focus saves-heading', 'scroll saves-heading'])
 })
 
-test('finishing a PC fix unlocks imports if the player switched to Saves', async () => {
+test('finishing an explicit driver advisory unlocks imports if the player switched to Saves', async () => {
   const s = fixture()
   const fix = Promise.withResolvers()
   s.setupResults = {}
   s.invoke = () => fix.promise
   s.selectTab('System')
-  const done = s.applySetupFix('pagefile')
+  const done = s.applySetupFix('driver')
   s.selectTab('Saves')
-  assert.equal(s.setupBusy, 'pagefile')
+  assert.equal(s.setupBusy, 'driver')
   s.pane.innerHTML = 'locked'
   fix.resolve('done')
   assert.equal(await done, true)

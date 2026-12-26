@@ -228,6 +228,28 @@ pub fn options(screen: Option<(u32, u32)>) -> Options {
     })
 }
 
+/// Public Rebirth callers create only a missing local file themselves. Keep
+/// the original option defaults, without advertising a version bypass.
+pub(crate) fn public_default_ini() -> String {
+    let header="// Ultrawide options for Vodka Rebirth. Edit, save, then start the game again.\n// Existing values are left unchanged. Only authenticated supported title builds are patched.\n";
+    header.to_owned()+&BLOCKS.iter().filter(|(key,_)|*key!="ignore_gamever").map(|b|b.1).collect::<String>()
+}
+
+/// Apply the same original migration/default semantics to a verified local
+/// text snapshot, without modifying the actual INI or taking a game path from
+/// its contents. A legacy ignore_gamever value is never accepted here.
+pub(crate) fn public_options(text:&str,screen:impl FnOnce()->Option<(u32,u32)>)->Options {
+    let migrated=migrate_disable_fsr(text).unwrap_or_else(||text.to_owned());
+    let merged=if missing(Some(&migrated)).is_empty(){migrated}else{top_up(&migrated)};
+    let mut o=auto_size(parse(&merged),||match screen() {
+        Some((w,h))=>in_range(w as i32,h as i32),
+        None=>screen_size(),
+    });
+    if o.ignore_gamever {eprintln!("uw: ignore_gamever is not available in public Rebirth");}
+    o.ignore_gamever=false;
+    o
+}
+
 fn auto_size(mut o: Options, screen: impl FnOnce() -> Option<(u32, u32)>) -> Options {
     if o.res.is_none() && o.auto_res {
         o.res = screen();

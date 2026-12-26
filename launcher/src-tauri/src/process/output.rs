@@ -25,7 +25,24 @@ fn plain_logs(lines: &[Line]) -> Cow<'_, [Line]> {
     plain
 }
 
+/// Unmodified framing and time the record was read before queue backpressure.
+/// Neither is part of the public log payload.
+pub(super) struct ReceivedLine {
+    pub(super) line: Line,
+    pub(super) exact_record: bool,
+    pub(super) captured_at: Instant,
+}
+
+#[cfg(test)]
 pub(super) fn read_lines(stream: impl Read, source: &'static str, output: mpsc::SyncSender<Line>) {
+    read_records(stream, source, |record| output.send(record.line).is_ok());
+}
+
+pub(super) fn read_process_lines(stream: impl Read, source: &'static str, output: mpsc::SyncSender<ReceivedLine>) {
+    read_records(stream, source, |record| output.send(record).is_ok());
+}
+
+fn read_records(stream: impl Read, source: &'static str, mut send: impl FnMut(ReceivedLine) -> bool) {
     let mut reader = BufReader::new(stream);
     let mut bytes = Vec::new();
     loop {
@@ -41,17 +58,23 @@ pub(super) fn read_lines(stream: impl Read, source: &'static str, output: mpsc::
                     }
                     bytes.extend_from_slice(TRUNCATED.as_bytes());
                 }
+                let captured_at = Instant::now();
+                // Proof requires exactly LF or CRLF, never EOF fragments,
+                // repeated trailing carriage returns or oversized suffixes.
+                let exact_record = bytes.strip_suffix(b"\n")
+                    .is_some_and(|body| !body.strip_suffix(b"\r").unwrap_or(body).ends_with(b"\r"));
                 let text = String::from_utf8_lossy(&bytes)
                     .trim_end_matches(['\n', '\r'])
                     .to_owned();
-                if output.send(Line { source, text }).is_err() {
+                if !send(ReceivedLine { line: Line { source, text }, exact_record, captured_at }) {
                     break;
                 }
             }
             Err(error) => {
-                let _ = output.send(Line {
-                    source,
-                    text: format!("Reading process output: {error}"),
+                let _ = send(ReceivedLine {
+                    line: Line { source, text: format!("Reading process output: {error}") },
+                    exact_record: false,
+                    captured_at: Instant::now(),
                 });
                 break;
             }

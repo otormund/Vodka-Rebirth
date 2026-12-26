@@ -118,9 +118,9 @@ fn old_selected_folder(setting: &Path, variable: Option<PathBuf>, root: &Path, k
     if let Some(selected) = variable {
         let dir: &Path = if setting.as_os_str().is_empty() { &selected } else { setting };
         let next = if dir == selected {
-            "The environment variable LARP_SHADER_REPLACE selects it. Remove the variable and restart VODKA to use the bundled shaders."
+            "The environment variable LARP_SHADER_REPLACE selects it. Remove the variable and restart Vodka Rebirth to use the bundled shaders."
         } else {
-            "The setting selects it, and the environment variable LARP_SHADER_REPLACE selects another folder. Clear the setting, remove the variable and restart VODKA to use the bundled shaders."
+            "The setting selects it, and the environment variable LARP_SHADER_REPLACE selects another folder. Clear the setting, remove the variable and restart Vodka Rebirth to use the bundled shaders."
         };
         return has_old_tile_shaders(dir, known).then(|| old_folder(dir, next));
     }
@@ -134,7 +134,7 @@ fn old_selected_folder(setting: &Path, variable: Option<PathBuf>, root: &Path, k
 pub(crate) fn ensure_bundled_shaders(root: &Path) -> Result<()> {
     if let Some(dir) = environment_override() {
         anyhow::bail!(
-            "The environment variable LARP_SHADER_REPLACE selects the shader folder {}. Remove the variable and restart VODKA to use the bundled shaders.",
+            "The environment variable LARP_SHADER_REPLACE selects the shader folder {}. Remove the variable and restart Vodka Rebirth to use the bundled shaders.",
             dir.display()
         );
     }
@@ -144,7 +144,7 @@ pub(crate) fn ensure_bundled_shaders(root: &Path) -> Result<()> {
 fn ensure_bundled(dir: &Path) -> Result<()> {
     anyhow::ensure!(
         super::bundled_pack_complete(dir, super::SHADER_PACK_SHA256),
-        "The bundled shaders are not complete. Extract the complete VODKA release again."
+        "The bundled shaders are not complete. Extract the complete Vodka Rebirth release again."
     );
     Ok(())
 }
@@ -169,7 +169,7 @@ fn old_custom_folder(dir: &Path, root: &Path, known: &KnownFiles, complete: impl
     Some(if complete(&bundled) {
         old_folder(dir, "Switch to the bundled shaders to play. The old folder is kept.").fix("Use bundled shaders", false, false)
     } else {
-        old_folder(dir, "Extract the complete VODKA release again to restore the bundled shaders, then switch to them.")
+        old_folder(dir, "Extract the complete Vodka Rebirth release again to restore the bundled shaders, then switch to them.")
     })
 }
 
@@ -267,7 +267,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             )
         } else {
             format!(
-                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only VODKA's shipped shaders remain."
+                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only Vodka Rebirth's shipped shaders remain."
             )
         };
         let status = if audit.has_victory_marker || audit.foreign_dxil > 0 {
@@ -287,7 +287,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             title,
             Status::Bad,
             if crate::platform::WRAPPED {
-                "The shader-replace folder has no VODKA shader files. Restore shader-replace from the matching Linux archive."
+                "The shader-replace folder has no Vodka Rebirth shader files. Restore shader-replace from the matching Linux archive."
             } else {
                 "The Rebirth shader-replace folder has no recognized shader files. This offline check does not install or repair the pack."
             },
@@ -315,7 +315,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
         title,
         Status::Ok,
         format!(
-            "Clean ({} VODKA shader files, no foreign shader packs).",
+            "Clean ({} Vodka Rebirth shader files, no foreign shader packs).",
             audit.vodka_files
         ),
     )
@@ -427,7 +427,7 @@ mod tests {
                 fs::remove_dir_all(&bundled).unwrap();
             }
             let check = find(&old, false).unwrap();
-            assert!(check.fix.is_none() && check.detail.contains("Extract the complete VODKA release"));
+            assert!(check.fix.is_none() && check.detail.contains("Extract the complete Vodka Rebirth release"));
         }
         // Names alone do not make the pack of this release.
         fs::create_dir_all(bundled.join("nvidia-od")).unwrap();
@@ -521,7 +521,7 @@ mod tests {
         let listed = format!("Missing files: {}.", missing.join(", "));
         assert!(check.detail.contains(&listed), "{}", check.detail);
         assert!(check.detail.contains("No files were restored"), "{}", check.detail);
-        assert!(!check.detail.contains("matching VODKA release"), "{}", check.detail);
+        assert!(!check.detail.contains("matching Vodka Rebirth release"), "{}", check.detail);
     }
 
     #[test]
@@ -687,7 +687,7 @@ mod tests {
         assert!(msg.contains("Removed 2"), "{msg}");
         assert!(
             dir.join(shipped).is_file(),
-            "VODKA's shipped file must remain"
+            "Vodka Rebirth's shipped file must remain"
         );
         assert!(!dir.join(".shader-pack-version").exists());
         assert!(!dir.join("a53a7977fe762268.compute.dxil").exists());

@@ -38,7 +38,7 @@ macro_rules! host {
 pub(crate) use host;
 
 mod playtest;
-pub use playtest::enable_playtest_write_guard;
+pub use playtest::{enable_playtest_write_guard,enable_public_state_write_guard};
 
 /// True only after the isolated playtest's validated runtime has installed its write policy.
 pub(crate) fn playtest_guard_active() -> bool {

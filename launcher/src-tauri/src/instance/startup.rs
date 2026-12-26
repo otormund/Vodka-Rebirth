@@ -27,22 +27,22 @@ pub(super) fn wait_for_session(
 pub(super) fn busy_message(tag: &str) -> &'static str {
     let locale = tag.to_ascii_lowercase().replace('_', "-");
     match locale.split('-').next().unwrap_or_default() {
-        "ar" => "لا يمكن فتح VODKA لأن الجلسة قيد الاستخدام. أغلق اللعبة وأي مشغّل آخر ثم أعد المحاولة. إذا كانا مغلقين، فأعد تشغيل الكمبيوتر.",
-        "de" => "Die VODKA-Sitzung ist belegt. Schließe das Spiel und andere Launcher-Fenster und versuche es erneut. Ist alles geschlossen, starte den PC neu.",
-        "es" => "La sesión de VODKA está en uso. Cierra el juego y cualquier otro lanzador e inténtalo de nuevo. Si ya están cerrados, reinicia el equipo.",
-        "fr" => "La session VODKA est occupée. Fermez le jeu et les autres lanceurs, puis réessayez. Si tout est fermé, redémarrez le PC.",
-        "it" => "La sessione di VODKA è in uso. Chiudi il gioco e le altre finestre del launcher e riprova. Se è già tutto chiuso, riavvia il PC.",
-        "ja" => "VODKA のセッションは使用中です。ゲームと他のランチャーを閉じて、もう一度お試しください。すでに閉じている場合は PC を再起動してください。",
-        "ko" => "VODKA 세션이 사용 중입니다. 게임과 다른 런처를 닫고 다시 시도하세요. 이미 닫았다면 PC를 다시 시작하세요.",
-        "pl" => "Sesja VODKA jest zajęta. Zamknij grę i pozostałe okna programu uruchamiającego i spróbuj ponownie. Jeśli są już zamknięte, uruchom ponownie komputer.",
-        "pt" => "A sessão do VODKA está em uso. Feche o jogo e os outros inicializadores e tente novamente. Se já estiverem fechados, reinicie o computador.",
-        "ru" => "Сеанс VODKA занят. Закройте игру и другие окна запуска и повторите попытку. Если всё уже закрыто, перезагрузите компьютер.",
-        "tr" => "VODKA oturumu kullanımda. Oyunu ve diğer başlatıcıları kapatıp tekrar deneyin. Zaten kapalıysa bilgisayarı yeniden başlatın.",
-        "vi" => "Phiên VODKA đang được sử dụng. Hãy đóng game và các trình khởi chạy khác rồi thử lại. Nếu đã đóng hết, hãy khởi động lại PC.",
+        "ar" => "لا يمكن فتح Vodka Rebirth لأن الجلسة قيد الاستخدام. أغلق اللعبة وأي مشغّل آخر ثم أعد المحاولة. إذا كانا مغلقين، فأعد تشغيل الكمبيوتر.",
+        "de" => "Die Vodka Rebirth-Sitzung ist belegt. Schließe das Spiel und andere Launcher-Fenster und versuche es erneut. Ist alles geschlossen, starte den PC neu.",
+        "es" => "La sesión de Vodka Rebirth está en uso. Cierra el juego y cualquier otro lanzador e inténtalo de nuevo. Si ya están cerrados, reinicia el equipo.",
+        "fr" => "La session Vodka Rebirth est occupée. Fermez le jeu et les autres lanceurs, puis réessayez. Si tout est fermé, redémarrez le PC.",
+        "it" => "La sessione di Vodka Rebirth è in uso. Chiudi il gioco e le altre finestre del launcher e riprova. Se è già tutto chiuso, riavvia il PC.",
+        "ja" => "Vodka Rebirth のセッションは使用中です。ゲームと他のランチャーを閉じて、もう一度お試しください。すでに閉じている場合は PC を再起動してください。",
+        "ko" => "Vodka Rebirth 세션이 사용 중입니다. 게임과 다른 런처를 닫고 다시 시도하세요. 이미 닫았다면 PC를 다시 시작하세요.",
+        "pl" => "Sesja Vodka Rebirth jest zajęta. Zamknij grę i pozostałe okna programu uruchamiającego i spróbuj ponownie. Jeśli są już zamknięte, uruchom ponownie komputer.",
+        "pt" => "A sessão do Vodka Rebirth está em uso. Feche o jogo e os outros inicializadores e tente novamente. Se já estiverem fechados, reinicie o computador.",
+        "ru" => "Сеанс Vodka Rebirth занят. Закройте игру и другие окна запуска и повторите попытку. Если всё уже закрыто, перезагрузите компьютер.",
+        "tr" => "Vodka Rebirth oturumu kullanımda. Oyunu ve diğer başlatıcıları kapatıp tekrar deneyin. Zaten kapalıysa bilgisayarı yeniden başlatın.",
+        "vi" => "Phiên Vodka Rebirth đang được sử dụng. Hãy đóng game và các trình khởi chạy khác rồi thử lại. Nếu đã đóng hết, hãy khởi động lại PC.",
         "zh" if locale.split('-').any(|part| matches!(part, "hant" | "tw" | "hk" | "mo")) =>
-            "VODKA 工作階段正在使用中。請關閉遊戲和其他啟動器後再試一次。若已關閉，請重新啟動電腦。",
-        "zh" => "VODKA 会话正在使用中。请关闭游戏和其他启动器后重试。如果已经关闭，请重启电脑。",
-        _ => "The VODKA session is already in use. Close the game and any other launcher windows, then try again. If they are already closed, restart your PC.",
+            "Vodka Rebirth 工作階段正在使用中。請關閉遊戲和其他啟動器後再試一次。若已關閉，請重新啟動電腦。",
+        "zh" => "Vodka Rebirth 会话正在使用中。请关闭游戏和其他启动器后重试。如果已经关闭，请重启电脑。",
+        _ => "The Vodka Rebirth session is already in use. Close the game and any other launcher windows, then try again. If they are already closed, restart your PC.",
     }
 }
 

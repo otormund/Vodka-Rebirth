@@ -53,6 +53,7 @@ fn shared() -> Env {
         ("LARP_DLSS_PATH", "@/install/dlss"),
         ("LARP_FSR_PATH", "@/install/fsr"),
         ("LARP_RT", "hardware"),
+        ("LARP_NO_MODS", "1"),
         ("LARP_ULTRAWIDE", "0"),
         ("LARP_XESS_PATH", "@/install/xess"),
     ]);
@@ -432,7 +433,7 @@ fn only_an_unsupported_failed_preparation_can_fall_back_and_never_balanced() {
     for mode in ["fast", "balanced", "full"] {
         let message = decide(Kind::Shaders, mode, 2, console).unwrap_err().to_string();
         assert!(message.contains("older release") && message.contains("bundled vodka.exe"));
-        assert!(message.contains("Settings → Launcher → Folders → VODKA core"));
+        assert!(message.contains("Settings → Launcher → Folders → Vodka Rebirth core"));
         assert!(decide(Kind::Shaders, mode, 2, &format!("prepare-shaders: {console}")).is_err());
     }
     assert!(!decide(Kind::Play, "fast", 2, console).unwrap());
@@ -452,7 +453,7 @@ fn only_an_unsupported_failed_preparation_can_fall_back_and_never_balanced() {
         decide(Kind::Shaders, "balanced", 1, unsupported)
             .unwrap_err()
             .to_string(),
-        "Balanced requires a newer VODKA core. Update or choose Fast or Full."
+        "Balanced requires a newer Vodka Rebirth core. Update or choose Fast or Full."
     );
     runner.active.lock().unwrap().cancelled = true;
     for mode in ["fast", "full", "balanced"] {
@@ -539,7 +540,7 @@ const MANAGED: &str = "
     LOG LOG_FILE GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET RR_PRESET
     DLSS_INT8 DLSS_INT8_DIR DLSS_INT8_FG OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
-    HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_LETTERBOX NO_TEARING VSYNC ASYNC_COMPUTE
+    HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_MODS NO_LETTERBOX NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
     SECONDARY_MIP_BIAS ANISO_16 FULL_REFLECTIONS
     KEPT_MIPS_MB DSTORAGE_CACHE_GB DISPLAY RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE FRAME_PACING UPSCALER
@@ -559,11 +560,10 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
             {
                 child.env(key, "stale");
             }
-            child.env("larp_hdr", "mixed case");
+            child.env("larp_hdr", "mixed case").env("larp_no_mods","0");
             for key in [
                 "PIPELINE_WORKERS",
                 "RT_FAST_TRACE",
-                "NO_MODS",
                 "WARP",
                 "D3D12_DRED",
                 "DUALSENSE",
@@ -630,12 +630,13 @@ fn process_status_and_batched_log_payloads() {
         cancelled: false,
         startup_error: None,
         crash: None,
+        working_experimental_runtime: None,
     };
     assert_eq!(
         to_value(&status).unwrap(),
         json!({
             "kind": "shaders", "active": true, "message": "Preparing", "done": 1, "total": 4,
-            "failed": false, "cancelled": false, "startupError": null, "crash": null
+            "failed": false, "cancelled": false, "startupError": null, "crash": null, "workingExperimentalRuntime": null
         })
     );
     status.kind = Kind::Play;
@@ -658,7 +659,7 @@ fn process_status_and_batched_log_payloads() {
             to_value(&status).unwrap(),
             json!({
                 "kind": "play", "active": false, "message": "Failed", "done": null, "total": null,
-                "failed": true, "cancelled": false, "startupError": wire, "crash": null
+                "failed": true, "cancelled": false, "startupError": wire, "crash": null, "workingExperimentalRuntime": null
             })
         );
     }
@@ -685,4 +686,36 @@ fn process_status_and_batched_log_payloads() {
             {"source": "stderr", "text": "warning"}
         ])
     );
+}
+
+#[test]
+fn public_start_uses_pending_fg_settings_and_ignores_parent_overrides() {
+    isolated_rebirth(
+        |child, _| {
+            child.env("LARP_AUDIO_BUFFER_MS", "999")
+                .env("LARP_AUDIO_MMCSS", "0")
+                .env("LARP_D3D12_DRED", "off")
+                .env("LARP_WARP", "1")
+                .env("LARP_XESS_FG", "4");
+        },
+        |root| {
+            let mut config=fixture(root);
+            config.launch.steadier_sound=true;
+            config.launch.gpu_crash_diagnostics=true;
+            let changes=Values::from([
+                ("frame_generator".into(),"xess".into()),
+                ("frame_generation".into(),"2x".into()),
+            ]);
+            let before=settings::preview(&config.paths.data_dir,&changes).unwrap();
+            assert!(settings::load(&config.paths.data_dir).unwrap().is_empty());
+            let child=planned_public(&LaunchContext,&config,&root.join("install"),Kind::Play,&before).unwrap();
+            let env: BTreeMap<_,_>=child.get_envs().filter_map(|(k,v)| Some((k.to_str()?,v?.to_str()?))).collect();
+            assert_eq!(env.get("LARP_XESS_FG"),Some(&"2"));
+            assert_eq!(env.get("LARP_AUDIO_BUFFER_MS"),Some(&"150"));
+            assert_eq!(env.get("LARP_AUDIO_MMCSS"),Some(&"1"));
+            assert_eq!(env.get("LARP_D3D12_DRED"),Some(&"1"));
+            config.launch.prepare_mode="balanced".into();
+            let child=planned_public(&LaunchContext,&config,&root.join("install"),Kind::Shaders,&before).unwrap();
+            assert!(child.get_envs().any(|(k,v)| k=="LARP_RT" && v.is_some_and(|v| v=="hardware")));
+        });
 }

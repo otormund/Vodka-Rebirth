@@ -29,8 +29,11 @@ Check (Refused {Assert-CoreSmokeResult 'inspect' 0 'file gibberish' $local $fixt
 $cfg=("game_dir    : (not set)`ncache_dir   : "+$local+"\cache`ndata_dir    : "+$local+"\data")
 Assert-CoreSmokeResult 'config' 0 $cfg $local $fixture
 Assert-CoreSmokeResult 'version' 0 'vodka 0.0.1' $local $fixture
-Assert-CoreSmokeResult 'run-blocked' 1 'Rebirth 0.0.1 permits only offline inspection.' $local $fixture
-Assert-CoreSmokeResult 'prepare-blocked' 1 'Rebirth 0.0.1 permits only offline inspection.' $local $fixture
+foreach($denial in 'No authenticated Rebirth release is configured; use its paired launcher','Public launch requires the canonical Rebirth state root'){
+    Assert-CoreSmokeResult 'run-blocked' 1 $denial $local $fixture
+    Assert-CoreSmokeResult 'prepare-blocked' 1 $denial $local $fixture
+    Check (Refused {Assert-CoreSmokeResult 'run-blocked' 0 $denial $local $fixture}) 'denial must exit unsuccessfully'
+}
 $root=New-DisposableDirectory ([IO.Path]::GetTempPath()) ('rebirth-core-contract-'+[guid]::NewGuid().ToString('N'))
 $inputFile=Join-Path $root 'synthetic.txt'
 $outputFile=Join-Path $root 'first-copy.txt'

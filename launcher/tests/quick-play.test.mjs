@@ -10,8 +10,8 @@ assert.equal(handlers.length, names.length)
 const script = new Script(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')),
   { filename: 'launcher:quick-play' })
 
-async function open(startupStatus, duringLoad = []) {
-  const listeners = new Map(), notices = [], chrome = []
+async function open(startupStatus, duringLoad = [], platform) {
+  const listeners = new Map(), notices = [], chrome = [], updateChecks = []
   let mounted = false
   const state = {
     app: {}, installDropdowns() {},
@@ -19,7 +19,7 @@ async function open(startupStatus, duringLoad = []) {
     async invoke(name) {
       assert.equal(name, 'bootstrap')
       assert.ok(listeners.has('process-status'))
-      return { config: { paths: {} }, definitions: [], configPath: 'private-config-path', startupStatus }
+      return { config: { paths: {} }, definitions: [], configPath: 'private-config-path', startupStatus, platform }
     },
     async setLanguage() {
       for (const payload of duringLoad) listeners.get('process-status')({ payload })
@@ -28,6 +28,7 @@ async function open(startupStatus, duringLoad = []) {
     mountShell() {}, startBootSplash() {}, playBrandIntro() {}, wireEvents() {}, applyThemeToDocument() {}, applyUiScale() {},
     renderPane() { mounted = true }, syncWindowMaxState() {}, drawUpdateUi() {},
     refreshReady() {}, refreshSettings() {}, refreshBindings() {}, refreshSetup() {},
+    checkForUpdates(manual) { updateChecks.push(manual) },
     async detectHardware() {}, resetLiveMetrics() {},
     setNotice(text, error, actions) { notices.push({ text, error, actions }) },
     updateChrome() {
@@ -37,8 +38,15 @@ async function open(startupStatus, duringLoad = []) {
   }
   script.runInNewContext(state)
   await state.main()
-  return { chrome, notices, send: payload => listeners.get('process-status')({ payload }) }
+  return { chrome, notices, updateChecks, send: payload => listeners.get('process-status')({ payload }) }
 }
+
+test('startup checks only an explicitly configured signed update channel', async () => {
+  for (const updateConfigured of [undefined, false, true]) {
+    const result = await open(null, [], { messages: [], updateConfigured, updateInstallReady: false })
+    assert.deepEqual(result.updateChecks, updateConfigured === true ? [false] : [])
+  }
+})
 
 const running = { kind: 'play', active: true, failed: false, message: 'Game running' }
 const failure = { kind: 'play', active: false, failed: true, message: 'original error', startupError: 'agility', crash: null }

@@ -17,6 +17,15 @@ mod inspect;
 mod mips;
 mod mods;
 mod pieces;
+mod public_launch;
+#[cfg(all(windows,feature="rebirth-local-qa"))]
+mod local_qa;
+#[cfg(windows)]
+#[path = "../../../crates/larp-core/src/rebirth_native_mod_policy.rs"]
+mod rebirth_native_mod_policy;
+#[cfg(windows)]
+#[path = "../../../crates/larp-core/src/rebirth_experimental_policy.rs"]
+mod rebirth_experimental_policy;
 mod rain;
 mod record_room;
 mod run;
@@ -28,7 +37,7 @@ mod weather;
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
 /// The process's allocator: mimalloc v3 (3.3.2), whose per-thread heaps
@@ -305,6 +314,10 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "rebirth-local-qa")]
+    if env!("CARGO_BIN_NAME")=="vodka-qa" {
+        std::hint::black_box(concat!("VODKA-REBIRTH-LOCAL-QA:",env!("VODKA_LOCAL_QA_ID"),";"));
+    }
     #[cfg(feature = "rebirth-playtest")]
     if env!("CARGO_BIN_NAME") == "vodka-playtest" {
         return internal_playtest::start();
@@ -314,9 +327,6 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     let cli = Cli::try_parse();
-    if let Ok(options) = &cli && !options.command.foundation_allows() {
-        anyhow::bail!("Rebirth 0.0.1 permits only offline inspection. Gameplay, pipeline preparation and driver changes await a validated build.");
-    }
     // The title's 32-bit graphics heap needs 185 MB in one piece below 4 GB.
     // Keep its place before the log's thread, the mods, the title's images
     // and the drivers can take it. Nothing but a run of the title needs it.
@@ -324,6 +334,16 @@ fn main() -> Result<()> {
         .as_ref()
         .is_ok_and(|cli| cli.command.starts_title())
         .then(larp_hle::modules::xmem::reserve_low4g_cushion);
+    let mut public = match &cli {
+        Ok(options) if !options.command.foundation_allows() => {
+            if matches!(&options.command, Command::ShaderKey { diff: None, require_equal: false }) {
+                None
+            } else {
+                Some(public_launch::authorize(&options.command)?)
+            }
+        }
+        _ => None,
+    };
     larp_gpu::overlay::set_version(larp_core::rebirth::VERSION);
     larp_core::logging::init();
     struct LogFlushGuard;
@@ -473,13 +493,13 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // Mods load before the title is mapped and started, as LarpCity's do.
-            if execute {
-                run::remember_window(&exe);
-                mods::start_ultrawide(exe.parent());
-                mods::load_mods();
-            }
-            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+            // Only the exact explicitly consented native inventory may load.
+            // It and the authenticated launcher leases stay held through Run.
+            let auth = public.as_mut().context("Missing public launch authorization")?;
+            let original = auth.original.take().context("Missing authorized public title image")?;
+            auth.load_native_mods()?;
+            auth.start_ultrawide(&original)?;
+            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args, Some(original))
         }
         Command::Config => show_config(),
         Command::Nvprofile => anyhow::bail!("Driver profile changes are disabled in Vodka Rebirth"),
@@ -577,7 +597,7 @@ mod tests {
         let body = &source[source.find("fn main() -> Result<()> {").unwrap()..];
         let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}"));
         let reserved = at("xmem::reserve_low4g_cushion");
-        for later in ["logging::init()", "wait_for_profiler()", "start_ultrawide(", "load_mods()", "run::run("] {
+        for later in ["public_launch::authorize(", "logging::init()", "wait_for_profiler()", "run::run("] {
             assert!(reserved < at(later), "{later}");
         }
         // The second try, before the device and its drivers.

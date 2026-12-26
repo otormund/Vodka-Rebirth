@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
@@ -14,7 +15,7 @@ function load(file, bindings, result) {
 
 function fixture(overrides = {}) {
   const calls = []
-  const idle = { active: false, cacheReady: false, downloading: false, virageInstalled: false, virageVersion: '0.7.3', runs: [] }
+  const idle = { active: false, cacheReady: false, downloading: false, virageInstalled: false, virageVersion: '1.0.0', runs: [] }
   const options = modules.find(module => module.fileName === 'render.ts').statements
     .find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'resolutionOptions')
   const resolutionOptions = runInNewContext(launcherScript(options.getText() + '\n;resolutionOptions'), {
@@ -30,9 +31,10 @@ function fixture(overrides = {}) {
     deleteBenchmarkRun: async id => calls.push(['delete', id]),
     benchmarkHistory: async () => idle, updateChrome() {}, definitions: new Map(),
     flushPendingWrites: async () => calls.push('flush'), startBenchmark: async () => calls.push('start'),
+    importBenchmarkPackage: async () => { calls.push('import'); return true },
     ...overrides,
-  }, '({ page, renderBenchmark, renderDetail, manageRun, refresh, start })')
-  api.page.history = { ...idle }
+  }, '({ page, renderBenchmark, renderDetail, manageRun, refresh, onClick, importLocal: typeof importLocal === \"function\" ? importLocal : undefined })')
+  api.page.history = { ...idle }; api.page.overviewKnown = true
   return { ...api, calls }
 }
 
@@ -46,55 +48,83 @@ test('Benchmark variants show all output groups and keep the selected size', () 
   assert.match(select, /value="2160x1440" selected/)
 })
 
-test('Benchmark explains the initial download and distinguishes it from running and stopping', () => {
+test('Benchmark advertises only explicit local package import, not automatic download or execution', () => {
   const { page, renderBenchmark } = fixture()
-  assert.match(renderBenchmark(), /First run downloads VIrage/)
-  Object.assign(page.history, { active: true, downloading: true })
-  assert.match(renderBenchmark(), /Downloading VIrage…/)
-  assert.doesNotMatch(renderBenchmark(), /First run downloads/)
-  Object.assign(page.history, { downloading: false, virageInstalled: true })
-  assert.match(renderBenchmark(), /Running…/)
-  page.stopping = true
-  assert.match(renderBenchmark(), /Stopping…/)
+  assert.match(renderBenchmark(), /data-bench-import/)
+  assert.match(renderBenchmark(), /No verified VIrage package/)
+  assert.match(renderBenchmark(), /data-bench-start disabled/)
+  assert.match(renderBenchmark(), /Benchmark execution is not available yet/)
+  assert.doesNotMatch(renderBenchmark(), /First run downloads|Downloading VIrage|GTA Hub/)
+  Object.assign(page.history, { virageInstalled: true, cacheReady: true })
+  assert.match(renderBenchmark(), /VIrage package verified/)
+  assert.match(renderBenchmark(), /data-bench-start disabled/)
+  page.overviewKnown = false
+  assert.doesNotMatch(renderBenchmark(), /VIrage package verified/)
 })
 
-test('A populated cache unlocks a restarted launcher and profile changes only add a hint', async () => {
+test('Cache availability and profile hints never unlock execution before the isolated controller', async () => {
   const { page, renderBenchmark, refresh } = fixture({
     shadersReady: () => false,
-    benchmarkHistory: async cacheDir => ({ active: false, cacheReady: cacheDir === 'cache', runs: [] }),
+    benchmarkHistory: async cacheDir => ({ active: false, cacheReady: cacheDir === 'cache', virageInstalled: true, runs: [] }),
   })
   assert.match(renderBenchmark(), /data-bench-start disabled/)
   await refresh()
-  assert.doesNotMatch(renderBenchmark(), /data-bench-start disabled/)
+  assert.match(renderBenchmark(), /data-bench-start disabled/)
   assert.match(renderBenchmark(), /Frame generation is always off/)
   const variant = { profile: 'series-x', resolution: 'current', upscaler: 'current', upscalerMode: 'current', textureDetail: 'current' }
   page.variants.push(variant)
   assert.doesNotMatch(renderBenchmark(), /different console profile/)
   variant.profile = 'series-s'
   assert.match(renderBenchmark(), /different console profile/)
-  assert.doesNotMatch(renderBenchmark(), /data-bench-start disabled/)
-  const baselineOnly = fixture({ shadersReady: profile => profile !== 'series-s' })
-  baselineOnly.page.variants.push(variant)
-  assert.match(baselineOnly.renderBenchmark(), /different console profile/)
-  const fresh = fixture()
-  fresh.page.variants.push(variant)
-  assert.doesNotMatch(fresh.renderBenchmark(), /different console profile/)
+  assert.match(renderBenchmark(), /data-bench-start disabled/)
 })
 
-test('Start waits for pending settings and aborts on write failure or Stop', async () => {
-  const ready = fixture()
-  await ready.start()
-  assert.deepEqual(ready.calls, ['flush', 'start'])
-  const failed = fixture({ flushPendingWrites: async () => { throw Error('write failed') } })
-  await failed.start()
-  assert.match(failed.page.error, /write failed/)
-  assert.equal(failed.page.pending, false)
-  assert.deepEqual(failed.calls, [])
-  const stopped = fixture({ flushPendingWrites: async () => { stopped.page.stopping = true } })
-  await stopped.start()
-  assert.deepEqual(stopped.calls, [])
+test('The stale Start button cannot call the legacy runner; local import is explicit and refreshes verified status', async () => {
+  let verified = false
+  const f = fixture({ benchmarkHistory: async()=>({ active:false, cacheReady:false, virageInstalled:verified, virageVersion:'1.0.0',runs:[] }) })
+  f.onClick({target:{closest:()=>({disabled:false,dataset:{benchStart:''}})}})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(f.calls,[])
+  assert.equal(typeof f.importLocal,'function')
+  verified=true
+  await f.importLocal()
+  assert.deepEqual(f.calls,['import'])
+  assert.equal(f.page.history.virageInstalled,true)
+  assert.match(f.renderBenchmark(),/VIrage package verified/)
+  assert.match(f.renderBenchmark(),/data-bench-start disabled/)
 })
 
+test('Import cancellation, failure and active-game denial cannot produce a verified package', async () => {
+  let calls = 0
+  const cancel=fixture({importBenchmarkPackage:async()=>{calls++;return false}})
+  assert.equal(typeof cancel.importLocal,'function')
+  await cancel.importLocal()
+  assert.equal(calls,1)
+  assert.equal(cancel.page.history.virageInstalled,false)
+  assert.equal(cancel.page.error,'')
+  const failed=fixture({importBenchmarkPackage:async()=>{throw Error('SHA-256 mismatch')}, backendText:String})
+  await failed.importLocal()
+  assert.match(failed.page.error,/SHA-256 mismatch/)
+  assert.equal(failed.page.importing,false)
+  assert.doesNotMatch(failed.renderBenchmark(),/VIrage package verified/)
+  const inGame=fixture({isBusyProcess:()=>true})
+  assert.match(inGame.renderBenchmark(),/data-bench-import disabled/)
+  await inGame.importLocal()
+  assert.deepEqual(inGame.calls,[])
+})
+
+test('The only benchmark installation IPC is the no-argument local native ZIP picker; execution remains unregistered',()=>{
+  const api=readFileSync(new URL('../src/api/benchmark.ts',import.meta.url),'utf8')
+  const main=readFileSync(new URL('../src-tauri/src/main.rs',import.meta.url),'utf8')
+  const foundation=readFileSync(new URL('../src-tauri/src/foundation.rs',import.meta.url),'utf8')
+  const handlers=main.split('tauri::generate_handler![')[1].split('];')[0]
+  assert.match(api,/invoke<boolean>\('import_benchmark_package', \{\}\)/)
+  assert.doesNotMatch(api,/invoke[^\n]+\('start_benchmark'/)
+  assert.match(handlers,/\bimport_benchmark_package,/)
+  assert.doesNotMatch(handlers,/\bstart_benchmark,/)
+  assert.match(main,/async fn import_benchmark_package[\s\S]*?blocking_pick_file\(\)[\s\S]*?change_local_install[\s\S]*?benchmark::import_local_package/)
+  assert.match(foundation,/command\s*==\s*"import_benchmark_package"[\s\S]*?map\.is_empty\(\)/)
+})
 test('Details show pacing, open the selected folder and drop deleted runs from comparisons', async () => {
   const { page, renderDetail, manageRun, calls } = fixture()
   const run = { id: 'run-1', started: 1, passes: [], track: 'atlantic', variant: 0, settings: { vsync: 'on', frame_pacing: 'off' } }
@@ -137,4 +167,7 @@ test('PNG report uses its translated heading and finite chart coordinates for in
   })
   assert.ok(labels.includes('Rapport · Atlantic'))
   assert.ok(labels.some(label => label.startsWith('Avec VIrage')))
+  assert.ok(labels.includes('Vodka Rebirth'))
+  assert.ok(labels.some(label => label.startsWith('Vodka Rebirth ')))
+  assert.ok(!labels.some(label => label.startsWith('VODKA')))
 })

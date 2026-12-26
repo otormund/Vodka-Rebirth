@@ -1,8 +1,6 @@
 //! Only explicit UI commands can change the fixed desktop entry. The shortcut
 //! targets this launcher, so moving settings or changing them needs no rewrite.
-use std::{fs, path::Path};
-#[cfg(test)]
-use std::path::PathBuf;
+use std::{fs, path::{Path, PathBuf}};
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -10,6 +8,31 @@ use tauri::{AppHandle, Manager, async_runtime};
 
 use crate::{Launcher, Reply, begin_operation, platform::shortcut as platform, reply};
 pub(crate) use crate::platform::instance::launcher_path;
+
+// A persistent shortcut must never target a checkout/debug executable or a
+// launcher that is not paired with the Rebirth core in the stable install.
+fn stable_target(base: &Path, current: &Path, build: &str) -> Result<PathBuf> {
+    ensure!(cfg!(windows), "Rebirth desktop shortcuts are available on Windows only");
+    ensure!(build != "dev", "Install a paired Rebirth release to create a desktop shortcut");
+    let expected = base.join("install").join("vodka-rebirth-launcher.exe");
+    crate::rebirth::check(&expected)?;
+    crate::rebirth::check(current)?;
+    ensure!(expected.is_file() && current.file_name().is_some_and(|name| name.eq_ignore_ascii_case("vodka-rebirth-launcher.exe"))
+        && current.parent().is_some_and(|dir| same_file::is_same_file(dir, expected.parent().unwrap()).unwrap_or(false))
+        && same_file::is_same_file(current, &expected).unwrap_or(false),
+        "Only the stable Rebirth launcher can create a desktop shortcut");
+    let core = crate::rebirth::runner(base)?.context("Install the Rebirth core first")?;
+    ensure!(
+        crate::updater::installed_build_id(&expected).as_deref() == Some(build)
+            && crate::updater::installed_build_id(&core).as_deref() == Some(build),
+        "Install a paired Rebirth release to create a desktop shortcut"
+    );
+    Ok(expected)
+}
+
+pub(crate) fn available(base: &Path) -> bool {
+    std::env::current_exe().ok().is_some_and(|exe| stable_target(base, &exe, env!("VODKA_BUILD_ID")).is_ok())
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,12 +67,13 @@ async fn change(app: AppHandle, remove: bool) -> Reply<Outcome> {
         let (_operation, settings) =
             begin_operation(&state, "Another launcher operation is in progress")?;
         drop(settings);
+        let current = reply(launcher_path(&app).context("Could not locate the launcher"))?;
+        let exe = reply(stable_target(&state.base, &current, env!("VODKA_BUILD_ID")))?;
         let desktop = reply(
             app.path()
                 .desktop_dir()
                 .context("Could not locate the desktop folder"),
         )?;
-        let exe = reply(launcher_path(&app).context("Could not locate the launcher"))?;
         reply(edit(&desktop, &exe, remove))
     })
     .await
@@ -84,15 +108,20 @@ fn edit(desktop: &Path, exe: &Path, remove: bool) -> Result<Outcome> {
         Some((Entry::QuickPlay, _)) => Ok(Outcome::Updated),
         None if remove => Ok(Outcome::Absent),
         None => {
-            let temp = tempfile::Builder::new()
-                .suffix(platform::NAME)
-                .tempfile_in(desktop)
-                .context("Creating a temporary desktop shortcut")?
-                .into_temp_path();
-            platform::write(&temp, exe, Entry::QuickPlay)
-                .context("Writing the desktop shortcut")?;
-            temp.persist_noclobber(&path)
-                .context("Saving the desktop shortcut")?;
+            #[cfg(windows)]
+            platform::create_new(&path, exe)?;
+            #[cfg(not(windows))]
+            {
+                let temp = tempfile::Builder::new()
+                    .suffix(platform::NAME)
+                    .tempfile_in(desktop)
+                    .context("Creating a temporary desktop shortcut")?
+                    .into_temp_path();
+                platform::write(&temp, exe, Entry::QuickPlay)
+                    .context("Writing the desktop shortcut")?;
+                temp.persist_noclobber(&path)
+                    .context("Saving the desktop shortcut")?;
+            }
             Ok(Outcome::Created)
         }
     }
@@ -176,6 +205,46 @@ mod tests {
         assert_eq!(edit(dir, &exe, true).unwrap(), Outcome::Removed);
         assert!(!path.exists());
         assert_eq!(edit(dir, &exe, true).unwrap(), Outcome::Absent);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rebirth_shortcuts_never_touch_the_old_vodka_desktop_entries() {
+        let (desktop, exe) = fixture();
+        let dir = desktop.path();
+        let old = dir.join("VODKA.lnk");
+        let old_quick = dir.join("VODKA (quick play).lnk");
+        fs::write(&old, b"original vodka launcher").unwrap();
+        fs::write(&old_quick, b"original vodka quick play").unwrap();
+        assert_eq!(edit(dir, &exe, false).unwrap(), Outcome::Created);
+        assert!(dir.join("Vodka Rebirth.lnk").is_file());
+        assert_eq!(edit(dir, &exe, true).unwrap(), Outcome::Removed);
+        assert_eq!(fs::read(old).unwrap(), b"original vodka launcher");
+        assert_eq!(fs::read(old_quick).unwrap(), b"original vodka quick play");
+        assert!(!dir.join("Vodka Rebirth.lnk").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shortcut_target_requires_a_stable_paired_rebirth_install() {
+        const BUILD: &str = "abcdef123456-20261225000000";
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("install");
+        fs::create_dir(&root).unwrap();
+        let launcher = root.join("vodka-rebirth-launcher.exe");
+        let core = root.join("vodka.exe");
+        let stamp = format!("MZ...VODKA-BUILD-ID:{BUILD};");
+        fs::write(&launcher, &stamp).unwrap();
+        assert!(stable_target(temp.path(), &launcher, BUILD).is_err());
+        fs::write(&core, &stamp).unwrap();
+        assert_eq!(stable_target(temp.path(), &launcher, BUILD).unwrap(), launcher);
+        assert!(stable_target(temp.path(), &launcher, "dev").is_err());
+        let elsewhere = temp.path().join("vodka-rebirth-launcher.exe");
+        fs::write(&elsewhere, &stamp).unwrap();
+        assert!(stable_target(temp.path(), &elsewhere, BUILD).is_err());
+        fs::write(&core, b"MZ...VODKA-BUILD-ID:abcdef123456-20261225000001;").unwrap();
+        assert!(stable_target(temp.path(), &launcher, BUILD).is_err());
+        assert!(!available(temp.path()));
     }
 
     #[cfg(windows)]

@@ -4,14 +4,14 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{Url, blocking::Client};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
@@ -19,7 +19,66 @@ use crate::config::Config;
 
 mod history;
 mod install;
-pub use history::previous_releases;
+// Signed metadata and explicit paired-forward transactions use the reviewed channel.
+// The inherited installer remains unavailable.
+#[allow(dead_code)]
+mod github;
+#[allow(dead_code)]
+mod signed;
+#[cfg(any(windows, test))]
+mod signed_helper;
+#[cfg(any(windows,test))]
+mod receipt;
+#[cfg(windows)]
+mod paired_tx;
+#[cfg(windows)]
+mod paired_worker;
+#[cfg(windows)]
+mod paired_bootstrap;
+#[cfg(windows)]
+pub(crate) use paired_bootstrap::{run_bootstrap_requested,install_ready,begin_authenticated_forward};
+#[cfg(not(windows))]
+pub(crate) fn install_ready(_: &Path, _: &Path)->bool { false }
+#[cfg(not(windows))]
+pub(crate) fn begin_authenticated_forward(_: &Path,_: &Path,_:&str,_:&str)->Result<()>{
+    bail!("Signed Rebirth updater requires Windows")
+}
+#[cfg(any(windows, test))]
+mod health_wire;
+#[cfg(windows)]
+mod health_candidate;
+#[cfg(windows)]
+pub(crate) use health_candidate::run_health_requested;
+
+/// Validate the explicit UI selection without access to files or networking.
+pub(crate) fn validate_forward_request(tag: &str, digest: &str) -> Result<()> {
+    signed::release_version(tag)?;
+    ensure!(signed::lowercase_hex(digest, 64) && digest.bytes().any(|b| b != b'0'),
+        "Expected the exact authenticated Rebirth manifest SHA-256");
+    Ok(())
+}
+// Developer QA uses the same plain, non-replaceable file pins as public receipts.
+#[cfg(all(windows,feature="rebirth-local-qa"))]
+pub(crate) fn qa_read_pinned_member(path:&Path,max:u64)->Result<(Vec<u8>,File)> {
+    signed::read_pinned_member(path,max)
+}
+/// Authenticate the installed receipt; caller holds the install lease before spawn.
+pub(crate) fn verify_public_install(base: &Path, core: &Path, launcher: &Path) -> Result<Vec<File>> {
+    let key = signed::pinned_key()?;
+    let root = base.join("install");
+    ensure!(core == root.join("vodka.exe") && launcher == root.join(signed::LAUNCHER_NAME),
+        "Choose the signed, paired Rebirth installation");
+    crate::rebirth::check(&root)?;
+    let receipt = base.join("updates/current");
+    let (raw, raw_pin) = signed::read_pinned_member(&receipt.join(signed::MANIFEST_NAME), signed::MANIFEST_LIMIT)
+        .context("Missing or unreadable signed installed release receipt")?;
+    let (sig, sig_pin) = signed::read_pinned_member(&receipt.join(signed::SIGNATURE_NAME), signed::SIGNATURE_LEN)?;
+    let manifest = signed::verify_installed_manifest(&raw, &sig, &key, concat!("v", env!("CARGO_PKG_VERSION")))?;
+    ensure!(manifest.matches_source_shader_inventory(), "The installed shader pack differs from this release's expected inventory");
+    let mut pins = manifest.verify_installed_members(&root, env!("VODKA_BUILD_ID"))?;
+    pins.extend([raw_pin, sig_pin]);
+    Ok(pins)
+}
 
 /// Read the release stamp without executing the configured runtime.
 pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
@@ -37,6 +96,7 @@ pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
     Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
 }
 
+#[cfg(test)]
 const NO_UPDATE_SOURCE: &str = "Vodka Rebirth has no update source configured.";
 
 // Historical URL-validation fixtures only; these hosts are not Rebirth release channels.
@@ -46,7 +106,9 @@ const RELEASE_HOST: &str = "git.gtahub.st";
 const RELEASE_API: &str = "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases";
 #[cfg(test)]
 const RELEASE_PAGE: &str = "https://git.gtahub.st/skuza/vodka/releases";
+#[cfg(test)]
 pub const ASSET_NAME: &str = "vodka-win64.zip";
+#[cfg(test)]
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -67,6 +129,11 @@ pub struct UpdateInfo {
     pub checksums_url: Option<String>,
     /// Release metadata host, independent of the ZIP delivery endpoint.
     pub source: String,
+    /// Only a verified, signed Rebirth release has this pair of fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -284,17 +351,8 @@ fn allowed_redirect(previous: &[Url], next: &Url) -> bool {
     original.as_str() == format!("{}/download/{tag}/{name}", RELEASE_PAGE)
 }
 
-#[cfg(not(test))]
-fn allowed_update_url(_: &str) -> bool {
-    false
-}
-
-#[cfg(not(test))]
-fn allowed_response_url(_: &Url) -> bool {
-    false
-}
-
-// Never construct a client, even if an old caller is re-enabled.
+// Historical test only: the inherited channel cannot construct a client.
+#[cfg(test)]
 fn http_client(_: Duration) -> Result<Client> {
     bail!(NO_UPDATE_SOURCE)
 }
@@ -324,20 +382,26 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-pub fn check() -> Result<UpdateInfo> {
-    history::release(None)
+pub(crate) const UPDATE_ARCHIVE: &str = signed::ZIP_NAME;
+
+/// Capability describes the trusted metadata channel, not installation.
+pub(crate) fn update_configured() -> bool {
+    cfg!(windows) && signed::pinned_key().is_ok()
 }
 
-fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes: u64, total: Option<u64>) {
-    let _ = app.emit(
-        "update-progress",
-        UpdateProgress {
-            stage: stage.to_owned(),
-            message: message.into(),
-            bytes,
-            total,
-        },
-    );
+pub(crate) fn authorize_update_check() -> Result<()> {
+    ensure!(cfg!(windows), "Rebirth release metadata checks are available on Windows only");
+    signed::pinned_key().map(drop)
+}
+
+pub fn check() -> Result<UpdateInfo> {
+    authorize_update_check()?;
+    github::check_authenticated()
+}
+
+pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
+    authorize_update_check()?;
+    github::previous_authenticated()
 }
 
 // Only for idempotent GETs before a response body or file transaction exists.
@@ -370,130 +434,6 @@ fn retry_interrupted_get_with<T, E: std::error::Error + 'static>(
         };
         cause = next;
     }
-}
-
-fn download_verified_zip(
-    app: &AppHandle,
-    client: &Client,
-    info: &UpdateInfo,
-    dir: &Path,
-) -> Result<NamedTempFile> {
-    let asset_url = info
-        .asset_url
-        .as_deref()
-        .context("Release is missing vodka-win64.zip")?;
-    ensure!(
-        allowed_update_url(asset_url),
-        "Refusing download from an unknown host"
-    );
-
-    let checksums_url = info
-        .checksums_url
-        .as_deref()
-        .context("Release is missing SHA256SUMS.txt — cannot verify update integrity")?;
-    ensure!(
-        allowed_update_url(checksums_url),
-        "Refusing checksums from an unknown host"
-    );
-
-    emit_progress(
-        app,
-        "checking",
-        format!("Fetching checksums for v{}…", info.latest_version),
-        0,
-        info.asset_size,
-    );
-    let sums_resp = retry_interrupted_get(|| client.get(checksums_url).send())
-        .context("Downloading SHA256SUMS.txt")?;
-    ensure!(
-        sums_resp.status().is_success(),
-        "SHA256SUMS.txt download returned HTTP {}",
-        sums_resp.status()
-    );
-    let sums_text = history::response_text(sums_resp, 64 * 1024).context("Reading SHA256SUMS.txt")?;
-    let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
-        .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
-
-    emit_progress(
-        app,
-        "downloading",
-        format!("Downloading VODKA v{}…", info.latest_version),
-        0,
-        info.asset_size,
-    );
-    let mut response = retry_interrupted_get(|| client.get(asset_url).send())
-        .context("Downloading vodka-win64.zip")?;
-    ensure!(
-        response.status().is_success(),
-        "Update download returned HTTP {}",
-        response.status()
-    );
-    ensure!(
-        allowed_response_url(response.url()),
-        "Unexpected download host"
-    );
-    let total = response.content_length().or(info.asset_size);
-    if let Some(len) = total {
-        ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
-    }
-
-    let mut temp = NamedTempFile::new_in(dir)
-        .or_else(|_| NamedTempFile::new())
-        .context("Creating temporary download file")?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    let mut downloaded = 0u64;
-    let mut last_emit = Instant::now();
-    loop {
-        let n = response
-            .read(&mut buffer)
-            .context("Reading update archive")?;
-        if n == 0 {
-            break;
-        }
-        downloaded += n as u64;
-        ensure!(
-            downloaded <= MAX_RELEASE_ZIP,
-            "Update archive exceeded size limit"
-        );
-        hasher.update(&buffer[..n]);
-        temp.write_all(&buffer[..n])
-            .context("Writing update archive")?;
-        if last_emit.elapsed() >= Duration::from_millis(100) {
-            emit_progress(
-                app,
-                "downloading",
-                format!("Downloading VODKA v{}…", info.latest_version),
-                downloaded,
-                total,
-            );
-            last_emit = Instant::now();
-        }
-    }
-    if let Some(expected) = info.asset_size {
-        ensure!(downloaded == expected, "Release size differs from the published metadata");
-    }
-    temp.flush().context("Flushing update archive")?;
-    temp.as_file_mut().seek(SeekFrom::Start(0))?;
-
-    emit_progress(
-        app,
-        "verifying",
-        "Verifying SHA-256 checksum…",
-        downloaded,
-        total,
-    );
-    verify_checksum(hasher, &expected_hash)?;
-    Ok(temp)
-}
-
-fn verify_checksum(hasher: Sha256, expected_hash: &str) -> Result<()> {
-    let actual_hash = format!("{:x}", hasher.finalize());
-    ensure!(
-        actual_hash.eq_ignore_ascii_case(expected_hash),
-        "SHA-256 mismatch for {ASSET_NAME}: expected {expected_hash}, got {actual_hash}"
-    );
-    Ok(())
 }
 
 // Restrict shader-pack extraction to an explicit safe allowlist of current and
@@ -725,7 +665,7 @@ impl CloseGate {
 
     fn begin_install(&self) -> Result<std::sync::MutexGuard<'_, bool>> {
         let closing = self.0.try_lock().map_err(|_| anyhow!("Another update is in progress"))?;
-        ensure!(!*closing, "VODKA is closing");
+        ensure!(!*closing, "Vodka Rebirth is closing");
         Ok(closing)
     }
 }
@@ -802,64 +742,25 @@ impl UpdateTarget<'_> {
     }
 }
 
-/// Resolve the selected tag again from GTA Hub before installing.
-pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
-    let info = match version {
-        Some(tag) => history::rollback(tag)?,
-        None => check()?,
-    };
-    if version.is_none() && !info.update_available {
-        bail!("VODKA v{} is already up to date", info.current_version);
-    }
-
-    let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
-    let target = UpdateTarget {
-        base,
-        current: &current_exe,
-        selected: core_exe,
-        rollback: version.is_some(),
-    };
-    let install_dir = target.root()?;
-
-    let client = http_client(Duration::from_secs(300))?;
-    let temp = download_verified_zip(app, &client, &info, &install_dir)?;
-    let shaders = shader_inventory(temp.reopen()?)?;
-    let archive = temp.reopen().context("Reopening downloaded update archive")?;
-    let package = install::unpack(archive, version)?;
-    drop(temp);
-
-    let transaction = begin_file_transaction()?;
-    emit_progress(
-        app,
-        "installing",
-        format!("Installing VODKA v{}…", info.latest_version),
-        0,
-        None,
-    );
-    crate::save_import::before_update(base, &info.latest_version)
-        .context("Backing up saves before installing the update")?;
-    target.apply(&install_dir, package, |exe| {
-        emit_progress(
-            app,
-            "restarting",
-            format!("Installed v{} - restarting VODKA...", info.latest_version),
-            0,
-            None,
-        );
-        restart_with_clean_pack(&install_dir, &shaders, || crate::instance::restart(app, exe))
-    })?;
-    drop(transaction);
-    app.exit(0);
-    Ok(info)
+/// The inherited installer is not safe for the new Rebirth release contract.
+/// Do not resolve metadata, download or touch files from this legacy caller.
+pub fn install_and_restart(_: &AppHandle, _: &Path, _: &Path, _: Option<&str>) -> Result<UpdateInfo> {
+    bail!("Installing signed Vodka Rebirth releases is not available in this build")
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn rebirth_update_operations_fail_without_any_transport() {
-        assert_eq!(check().unwrap_err().to_string(), NO_UPDATE_SOURCE);
-        assert_eq!(previous_releases().unwrap_err().to_string(), NO_UPDATE_SOURCE);
+    fn rebirth_update_operations_fail_before_transport_with_unconfigured_pin() {
+        // No test makes a network request when a real signing key is later
+        // pinned. The current empty pin must refuse before creating a client.
+        if include_str!("updater/update-public-key.hex").trim().is_empty() && cfg!(windows) {
+            assert!(check().unwrap_err().to_string().contains("signing key is configured"));
+            assert!(previous_releases().unwrap_err().to_string().contains("signing key is configured"));
+        }
+        assert_eq!(history::release(None).unwrap_err().to_string(), NO_UPDATE_SOURCE);
         assert_eq!(history::rollback("v0.9.2").unwrap_err().to_string(), NO_UPDATE_SOURCE);
+        assert_eq!(history::previous_releases().unwrap_err().to_string(), NO_UPDATE_SOURCE);
         assert_eq!(http_client(Duration::from_secs(1)).unwrap_err().to_string(), NO_UPDATE_SOURCE);
     }
 
@@ -1392,7 +1293,7 @@ mod tests {
         for ext in [
             "bak", "tmp", "old", "new", "exe", "dll", "bat", "cmd", "lnk", "vbs", "scr",
             "com", "msi", "pif", "reg", "sh", "py", "js", "ps1", "hlsl", "dxil.bak",
-            "a", "abcdefghijklm", "meta2", "Meta", "meta ", "meta::$DATA", "méta",
+            "a", "abcdefghijklm", "meta2", "Meta", "meta ", "meta::$DATA", "mÃƒÆ’Ã‚Â©ta",
         ] {
             let path = format!("shader-replace/0123456789abcdef.compute.{ext}");
             assert!(allowed_release_entry(&path).is_none(), "{path}");
@@ -1682,23 +1583,4 @@ mod tests {
         assert!(!allowed_redirect(&[mirror.clone(), attachment], &mirror));
     }
 
-    /// Network: `cargo test -- --ignored mirror_release_is_usable`.
-    #[test]
-    #[ignore]
-    fn mirror_release_is_usable() {
-        let info = check().expect("mirror answers");
-        assert_eq!(info.source, "git.gtahub.st");
-        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
-        assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
-        println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);
-
-        let client = http_client(Duration::from_secs(20)).unwrap();
-        let sums = client.get(info.checksums_url.unwrap()).send().unwrap();
-        assert!(sums.status().is_success());
-        let text = history::response_text(sums, 64 * 1024).unwrap();
-        assert!(parse_checksum(&text, ASSET_NAME).is_some());
-        let zip = client.head(info.asset_url.unwrap()).send().unwrap();
-        assert!(zip.status().is_success());
-        assert!(allowed_response_url(zip.url()));
-    }
 }

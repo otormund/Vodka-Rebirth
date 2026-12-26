@@ -7,9 +7,9 @@ import { launcherScript, modules, statements } from './launcher-source.mjs'
 import { defaultUpscalerMode, launchFields, outputSize, segmentedTitleControls } from '../src/controls.ts'
 
 const source = modules.find(m => m.fileName === 'graphics-presets.ts')
-const names = ['runtimeInstallStatus', 'runtimePercent', 'drawRuntimeProgress', 'frameGenProvider', 'warnNeuralRendering', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'selectedFrameGenProvider', 'neuralRenderingWarning', 'settingValue', 'dlssFgStackState', 'renderPresetRow', 'graphicsSummary',
+const names = ['officialRuntimeOffer','runtimeInstallStatus', 'runtimePercent', 'drawRuntimeProgress', 'frameGenProvider', 'warnNeuralRendering', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'selectedFrameGenProvider', 'neuralRenderingWarning', 'settingValue', 'dlssFgStackState', 'renderPresetRow', 'graphicsSummary',
   'presetControls', 'verdict', 'renderGraphicsTop', 'showPreset', 'focusRow', 'runAction',
-  'applySetupFix', 'recommendedPreset', 'frameGenerationOptions', 'frameGeneratorNotes', 'selectedRuntimes', 'runtimePlan', 'vendor', 'isTitleModified',
+  'applySetupFix', 'recommendedPreset', 'frameGenerationOptions', 'frameGeneratorOptions', 'frameGeneratorNotes', 'selectedRuntimes', 'runtimePlan', 'vendor', 'isTitleModified',
   'renderConsoleProfileControl', 'renderChoices', 'renderSegmentedHtml', 'renderLaunchFieldRow', 'fields',
   'displayChoice', 'isAutoDefault', 'defaultChoiceLabel', 'renderPlayProfiles', 'renderDlssRuntimeCallouts', 'defaultResolutionLabel', 'formatChoiceLabel']
 const nodes = [
@@ -26,14 +26,14 @@ function fixture(arch = 'ampere') {
   const app = {
     config: { activeProfile: 'Default', profiles: {}, launch: { console: 'series-s', resolution: 'default',
       useMfgUnlocker: false, dlssInt8: 'off' }, paths: { dataDir: 'data', larpExe: 'test' } },
-    settingsLoaded: true, hardwarePending: false, hardware: { arch, vramBytes: 12 * 2 ** 30, displayWidth: 1920, displayHeight: 1080 },
+    settingsLoaded: true, hardwarePending: false, hardware: { arch, vendorId: arch === 'rdna3' ? 0x1002 : arch === 'unknown' ? undefined : 0x10de, vramBytes: 12 * 2 ** 30, displayWidth: 1920, displayHeight: 1080 },
     definitions: new Map(advanced.map(([, key]) => [key, { key, advanced: true }])),
     values: { frame_rate: '40', motion_blur: 'on', depth_of_field: 'off', hdr: 'on', gamma: '10', panel_scale: '75%' },
     hdrSliderFields: [], writes: [], pendingSettingWrites: {}, packages: [], runtimesChecked: true,
     t, tx: t, listSeparator: () => ', ', esc: String, icons: {}, launchFields, consoleField: launchFields.find(f => f.key === 'console'),
     isLaunchModified: () => false, defaultUpscalerMode, outputSize, segmentedTitleControls,
-    isNvidiaGpu: () => arch !== 'rdna3', isBusyProcess: () => false, getFieldDimState: () => ({ disabled: false }),
-    clearTrimUndo() {}, compactGpuName: String, renderFitHint: () => '', renderResolutionSelectHtml: () => app.defaultResolutionLabel(),
+    isNvidiaGpu: () => arch !== 'rdna3' && arch !== 'unknown', isIntelGpu: () => false, isBusyProcess: () => false, getFieldDimState: () => ({ disabled: false }),
+    notices: [], setNotice(text) { app.notices.push(text) }, clearTrimUndo() {}, compactGpuName: String, renderFitHint: () => '', renderResolutionSelectHtml: () => app.defaultResolutionLabel(),
     renderProfileSelect: () => '<select>',
     forkDefaultProfile() { app.config.activeProfile = 'Mine' },
     refreshSettingsViewPreservingFocus() {}, saveConfig: async () => {},
@@ -338,25 +338,22 @@ test('previous 0.9.0 Pro profiles keep generation-specific ownership on downgrad
   assert.equal(reloaded.settingValue('bvh_quality'), 'default')
 })
 
-test('Radeon treats imported DLSS generation as Auto, limits it to 2× and keeps the saved preference for Undo', () => {
+test('Radeon legacy DLSS multiplier stays saved but unavailable until an explicit supported preset replaces it', () => {
   const app = fixture('rdna3')
-  app.hardware.vendorId = 0x1002
-  app.packages = ['fsr', 'streamline', 'mfg'].map(id => ({ id, status: 'Missing' }))
-  Object.assign(app.values, { frame_generator: 'dlss', frame_generation: '4x', upscaler: 'off' })
-  assert.equal(app.settingValue('frame_generator'), 'default')
-  assert.equal(app.isTitleModified('frame_generator'), true)
+  Object.assign(app.values, { frame_generator: 'dlss', frame_generation: '4x' })
+  assert.equal(app.settingValue('frame_generator', 'saved'), 'dlss')
+  assert.equal(app.settingValue('frame_generation'), '4x')
   const options = app.frameGenerationOptions()
-  assert.deepEqual(options.filter(o => o.disabled).map(o => o.value), ['3x', '4x'])
-  const render = (key, choices) => app.renderSegmentedHtml('setting', key, app.settingValue(key), choices)
-  assert.match(render('frame_generation', options), /data-seg-value="2x"\s+aria-checked="true"/)
-  assert.match(render('frame_generator', segmentedTitleControls.frame_generator), /data-seg-value="default"\s+aria-checked="true"/)
-  assert.deepEqual(Array.from(app.selectedRuntimes().recommended, pkg => pkg.id), ['fsr'])
-  assert.match(app.frameGeneratorNotes('frame_generator').info[0], /FSR Frame Generation supports 2× only/)
-  assert.equal(app.selectedFrameGenProvider(), 'none')
+  assert.equal(options.find(o => o.value === '4x').disabled, true)
+  const html = app.renderSegmentedHtml('setting', 'frame_generation', '4x', options)
+  assert.match(html, /data-seg-value="4x"[^>]*aria-checked="true"[^>]*disabled/)
   app.applyGraphicsPreset('balanced')
+  assert.equal(app.values.frame_generator, 'fsr')
+  assert.equal(app.values.frame_generation, '2x')
   app.undoGraphicsPreset()
-  assert.equal(app.values.frame_generator, 'dlss')
-  assert.equal(app.values.frame_generation, '4x')
+  assert.equal(app.values.frame_generator, 'fsr')
+  assert.equal(app.values.frame_generation, '2x')
+  assert.match(app.notices.at(-1), /Frame generation option unavailable/)
 })
 
 test('Recommended settings clear Pro when switching to Series S and preserve ordinary Series X tweaks', async () => {
@@ -387,9 +384,8 @@ test('smart 2x requires verified runtimes for older RTX, respects Linux pins and
     for (const status of ['Missing', 'Verified']) {
       app.packages = [{ id: 'streamline', status: 'Verified' }, { id: 'mfg', status }]
       const fg = app.smartFrameGeneration()
-      const unlock = status === 'Verified' && ['turing', 'ampere'].includes(arch)
-      assert.equal(fg.launch.useMfgUnlocker, unlock)
-      assert.equal(fg.settings.frame_generator, unlock || ['ada', 'blackwell'].includes(arch) ? 'dlss' : 'fsr')
+      assert.ok(!('useMfgUnlocker' in fg.launch))
+      assert.equal(fg.settings.frame_generator, ['ada', 'blackwell'].includes(arch) ? 'dlss' : 'fsr')
     }
     const off = app.smartFrameGeneration(false)
     assert.ok(!('useMfgUnlocker' in off.launch), 'turning frame generation off preserves the unlocker preference')
@@ -412,29 +408,30 @@ test('smart presets use Streamline and preserve neural rendering when choosing 2
     for (const mode of ['off', 'm-int8', 'auto-performance']) {
       app.config.launch.dlssInt8 = mode
       app.packages = app.packages.filter(pkg => pkg.id !== 'streamline')
-      assert.equal(app.smartFrameGeneration().settings.frame_generator, 'fsr')
+      assert.equal(app.smartFrameGeneration().settings.frame_generator, arch === 'unknown' ? undefined : 'fsr')
       app.packages.push({ id: 'streamline', status: 'Verified' })
       const native = ['ada', 'blackwell'].includes(arch)
-      const int8 = ['turing', 'ampere'].includes(arch) && mode !== 'off'
       const fg = app.smartFrameGeneration()
-      assert.equal(fg.settings.frame_generator, native || int8 ? 'dlss' : 'fsr', arch + mode)
-      assert.equal(fg.settings.frame_generation, '2x')
-      assert.equal(fg.launch.useMfgUnlocker, false)
+      assert.equal(fg.settings.frame_generator, arch === 'unknown' ? undefined : native ? 'dlss' : 'fsr', arch + mode)
+      assert.equal(fg.settings.frame_generation, arch === 'unknown' ? undefined : '2x')
+      assert.ok(!('useMfgUnlocker' in fg.launch))
       app.applyGraphicsPreset('balanced')
-      assert.equal(app.config.launch.useMfgUnlocker, false)
+      assert.equal(app.config.launch.useMfgUnlocker, true, 'legacy preference is not silently changed')
       assert.equal(app.values.neural_rendering, 'on')
       assert.doesNotMatch(app.neuralRenderingWarning(), /openNR/)
     }
   }
 })
 
-test('Play warns about a manual DLSS conflict before launch and clears it at native 2x', () => {
+test('Play warns about active Neural Rendering with any FG and clears it when FG is off', () => {
   const app = fixture('ada')
   Object.assign(app.values, { neural_rendering: 'on', frame_generation: '3x' })
-  assert.match(app.neuralRenderingWarning(), /role="note".*openNR.*GPU hang/s)
+  assert.match(app.neuralRenderingWarning(), /role="note".*Frame Generation must be Off/s)
   app.values.frame_generation = '2x'
   app.config.launch.useMfgUnlocker = true
-  assert.doesNotMatch(app.neuralRenderingWarning(), /openNR/)
+  assert.match(app.neuralRenderingWarning(), /Frame Generation must be Off/)
+  app.values.frame_generation = 'off'
+  assert.equal(app.neuralRenderingWarning(), '')
 })
 
 test('Graphics shows the active preset, gated Pro and a profile-scoped one-step Undo', () => {
@@ -524,31 +521,34 @@ test('console switch and Undo leave Quality, independent frame generation, and t
   assert.doesNotMatch(app.fields(['console']), /undo-preset/)
 })
 
-test('INT8 install is offered once when DLSS uses it for both upscaling and frame generation', () => {
+test('missing INT8 is directed to the manual Runtimes page without legacy install IPC', () => {
   const app = fixture('ampere')
   app.config.launch.dlssInt8 = 'auto-precision'
   app.packages = [{ id: 'dlss-int8', status: 'Missing' }]
-  assert.match(app.renderDlssRuntimeCallouts(), /data-runtime="dlss-int8"/)
+  assert.match(app.renderDlssRuntimeCallouts(), /Missing: DLSS INT8.*Open Runtimes/)
+  assert.doesNotMatch(app.renderDlssRuntimeCallouts(), /data-runtime=/)
   app.values.frame_generation = '2x'
   assert.equal(app.renderDlssRuntimeCallouts(), '')
   assert.ok(app.dlssFgStackState().missingIds.includes('dlss-int8'))
   app.values.frame_generator = 'fsr'
-  assert.match(app.renderDlssRuntimeCallouts(), /data-runtime="dlss-int8"/)
+  assert.match(app.renderDlssRuntimeCallouts(), /Missing: DLSS INT8.*Open Runtimes/)
+  assert.doesNotMatch(app.renderDlssRuntimeCallouts(), /data-runtime=/)
 })
 
-test('the Frame Warp install offer follows the active generator and upscaler', () => {
+test('signed Frame Warp is not advertised as an unavailable legacy install', () => {
   const app = fixture()
   app.hardware.vendorId = 0x10de
   app.packages = [{ id: 'dlss-latewarp', status: 'Missing' }]
   Object.assign(app.values, { frame_warp: 'on', upscaler: 'dlss', frame_generation: '2x', frame_generator: 'fsr' })
   assert.equal(app.renderDlssRuntimeCallouts(), '')
   app.values.frame_generator = 'dlss'
-  assert.match(app.renderDlssRuntimeCallouts(), /data-runtime="dlss-latewarp"/)
+  assert.equal(app.renderDlssRuntimeCallouts(), '')
+  assert.doesNotMatch(app.renderDlssRuntimeCallouts(), /data-runtime=/)
   app.values.upscaler = 'off'
   assert.equal(app.renderDlssRuntimeCallouts(), '')
 })
 
-test('experimental reset keeps curated Pro controls and targeted runtime installs track the GPU', () => {
+test('experimental reset keeps curated Pro controls and staged runtimes out of legacy callouts', () => {
   for (const arch of ['blackwell', 'ada']) {
     const app = fixture(arch)
     app.hardware.vendorId = 0x10de
@@ -561,11 +561,8 @@ test('experimental reset keeps curated Pro controls and targeted runtime install
     app.values.frame_warp = 'on'
     app.packages = ['dlss-nr', 'dlss-nr-compat', 'dlss-latewarp'].map(id => ({ id, status: 'Missing' }))
     const html = app.renderDlssRuntimeCallouts()
-    assert.match(html, /Install Neural Rendering/)
-    assert.doesNotMatch(html, /DLSS 5/)
-    assert.ok(html.includes('data-runtime="' + (arch === 'blackwell' ? 'dlss-nr' : 'dlss-nr-compat') + '"'))
-    assert.equal(html.match(/data-runtime=/g).length, 2)
-    assert.match(html, /data-runtime="dlss-latewarp"/)
+    assert.equal(html, '')
+    assert.doesNotMatch(html, /DLSS 5|data-runtime=/)
     for (const pkg of app.packages) pkg.status = 'Verified'
     assert.equal(app.renderDlssRuntimeCallouts(), '')
   }
@@ -667,4 +664,60 @@ test('Custom respects new Linux pins and ignores unrelated keys from storage', (
   assert.equal(next.writes[0].draw_scale, '90%')
   for (const key of ['upscaler', 'frame_generation', 'reflex']) assert.ok(!(key in next.writes[0]))
   assert.equal(next.config.launch.console, 'series-s')
+})
+
+test('RTX 40 higher multipliers need explicit verified MFG and native platform support', () => {
+  const app = fixture('ada')
+  app.hardware.vendorId = 0x10de
+  app.packages = [{ id: 'streamline', status: 'Verified' }, { id: 'mfg', status: 'Verified' }]
+  app.config.launch.useMfgUnlocker = true
+  Object.assign(app.values, { frame_generator: 'dlss', frame_generation: '3x' })
+  const options = app.frameGenerationOptions()
+  assert.equal(Boolean(options.find(o => o.value === '2x').disabled), false)
+  assert.equal(Boolean(options.find(o => o.value === '3x').disabled), true)
+  assert.equal(Boolean(options.find(o => o.value === '4x').disabled), true)
+  const html = app.renderSegmentedHtml('setting', 'frame_generation', '3x', options)
+  assert.match(html, /data-seg-value="3x"[^>]*aria-checked="true"[^>]*disabled/)
+  assert.match(html, /data-seg-value="2x"[^>]*aria-checked="false"/)
+  assert.equal(app.values.frame_generation, '3x')
+  app.boot = { platform: { experimentalRuntimeImport: true } }
+  assert.equal(Boolean(app.frameGenerationOptions().find(o => o.value === '4x').disabled), false)
+  app.packages[1].status = 'Installed'
+  assert.equal(Boolean(app.frameGenerationOptions().find(o => o.value === '4x').disabled), true)
+  app.packages[1].status = 'Verified'
+  app.config.launch.useMfgUnlocker = false
+  assert.equal(Boolean(app.frameGenerationOptions().find(o => o.value === '4x').disabled), true)
+})
+
+test('smart preset never automatically enables the community unlocker even if its files were verified', () => {
+  const app = fixture('ampere')
+  app.hardware.vendorId = 0x10de
+  app.packages = [{ id: 'streamline', status: 'Verified' }, { id: 'mfg', status: 'Verified' }]
+  const preset = app.smartFrameGeneration()
+  assert.notEqual(preset.launch.useMfgUnlocker, true)
+  assert.equal(preset.settings.frame_generator, 'fsr')
+  assert.equal(preset.settings.frame_generation, '2x')
+  app.applyPreset(preset)
+  assert.equal(app.config.launch.useMfgUnlocker, false)
+})
+
+test('official higher multipliers require eligible hardware and verified official runtime, not merely a vendor name', () => {
+  const nvidia = fixture('blackwell')
+  nvidia.hardware.vendorId = 0x10de
+  nvidia.values.frame_generator = 'dlss'
+  nvidia.packages = [{ id: 'streamline', status: 'Missing' }]
+  assert.equal(Boolean(nvidia.frameGenerationOptions().find(o => o.value === '4x').disabled), true)
+  nvidia.packages[0].status = 'Verified'
+  assert.equal(Boolean(nvidia.frameGenerationOptions().find(o => o.value === '4x').disabled), false)
+
+  const intel = fixture('unknown')
+  intel.hardware.vendorId = 0x8086
+  intel.hardware.gpu = 'Intel UHD Graphics'
+  intel.isNvidiaGpu = () => false
+  intel.isIntelGpu = () => true
+  intel.values.frame_generator = 'xess'
+  intel.packages = [{ id: 'xess', status: 'Verified' }]
+  assert.equal(Boolean(intel.frameGenerationOptions().find(o => o.value === '3x').disabled), true)
+  intel.hardware.gpu = 'Intel Arc B580'
+  assert.equal(Boolean(intel.frameGenerationOptions().find(o => o.value === '3x').disabled), false)
 })

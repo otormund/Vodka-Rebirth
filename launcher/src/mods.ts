@@ -13,6 +13,9 @@ type Vise = {
 }
 export interface ModList {
   profiles?: ModProfiles | null
+  nativeConsent?: NativeConsentStatus
+  nativeConsentError?: string
+  nativeConsentLoading?: boolean
   folders: { path: string; exists: boolean; default: boolean; fromEnv: boolean }[]
   mods: NativeMod[]
   noMods: boolean
@@ -21,19 +24,23 @@ export interface ModList {
   updates: Record<string, ModSource | null>
 }
 
+export type NativeConsentStatus = { available: boolean; approved: boolean; reviewRequired: boolean }
+export type NativeConsentPreview = { buildId: string; inventoryDigest: string; entries: { name: string; size: number; blake3: string }[] }
+
 // Each row is bound to the exact file shown. A rescan or reordering never
 // retargets a click to another file at the same position.
 export type ModChange =
-  | { kind: 'native' | 'vise' }
+  | { kind: 'native' }
+  | { kind: 'vise' }
   | { kind: 'file'; path: string }
   | { kind: 'plugin' | 'script'; name: string }
 
 export function renderMods(list: ModList | undefined, extra: string, nativeOff: boolean, busy: boolean,
-  { checks, progress }: { checks?: ModChecks; progress?: string } = {}) {
+  { checks, progress, localOnly = false }: { checks?: ModChecks; progress?: string; localOnly?: boolean } = {}) {
   const refresh = `<button type="button" class="btn" id="mods-refresh" data-action="mods-refresh">${icons.refresh}${esc(t('Refresh'))}</button>`
   if (!list) return refresh
   const openButton = (kind: string, label: string, style = '') =>
-    `<button type="button" class="btn ${style}" data-action="mods-open" data-folder="${kind}" id="mods-open-${kind}">${icons.folder}${esc(label)}</button>`
+    `<button type="button" class="btn ${style}" data-action="mods-open" data-folder="${kind}" id="mods-open-${kind}"${localOnly && busy ? ' disabled' : ''}>${icons.folder}${esc(label)}</button>`
   function folder(kind: string, path: string, title: string) {
     return `<div class="mod-folder">
       <div><strong>${esc(title)}</strong><bdi class="mod-path" dir="ltr">${esc(path)}</bdi></div>
@@ -45,6 +52,64 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
     const path = change.kind === 'file' ? change.path : ''
     return `<label class="mod-row"${path ? ` title="${esc(path)}"` : ''}><span><bdi>${esc(label)}</bdi>${note ? `<small>${esc(note)}</small>` : ''}</span>
       ${renderSwitch('mod', key, label, checked, busy || locked)}</label>`
+  }
+
+  // Reuse the original VISE groups and switch keys. The local route adds no
+  // repository actions and distinguishes selected files from authorized execution.
+  function renderVise(authorized: boolean, decorate = (_file: ModFile, toggle: string) => toggle) {
+    const vise = list?.vise
+    if (!vise) return ''
+    const group = (kind: 'plugin' | 'script', path: string, files: ModFile[]) => {
+      const title = kind === 'plugin' ? t('Plugins') : t('Scripts')
+      const inactive = !authorized || (localOnly && !vise.canToggle) || !vise.enabled || (kind === 'script' &&
+        !vise.plugins.some(file => file.enabled && file.name.toLowerCase() === 'vise-luau.asi'))
+      return folder(kind + 's', path, title) + files.map(file =>
+        decorate(file, row(file.name, { kind, name: file.name }, file.enabled,
+          file.conflict ? t('File conflict') : inactive ? t('Inactive') : '', file.conflict || (localOnly && !vise.canToggle))),
+      ).join('')
+    }
+    return `
+      <section class="mod-group">
+        ${row('VISE', { kind: 'vise' }, vise.enabled,
+          !vise.canToggle ? t('Check the VISE installation.') : !authorized ? t('Inactive') : '', !vise.canToggle)}
+        ${group('plugin', vise.pluginsDir, vise.plugins)}
+        ${group('script', vise.scriptsDir, vise.scripts)}
+        ${vise.scripts.length ? `<p class="mod-note">${esc(t('Scripts require vise-luau.asi.'))} ${vise.watch ? '' : esc(t('Live reload is off.'))}</p>` : ''}
+      </section>`
+  }
+  // Local Rebirth file selection never exposes an extra-folder override or
+  // repository controls. VISE appears only when native inventory advertises it.
+  if (localOnly) {
+    const folders = list.folders.filter(dir => dir.default && !dir.fromEnv)
+    const files = list.mods.filter(file => folders.some(dir => dir.path === file.folder))
+    const consent = list.nativeConsentLoading || list.nativeConsentError ? undefined : list.nativeConsent
+    const available = consent?.available === true
+    const approved = available && consent?.approved === true && consent?.reviewRequired === false
+    const review = consent?.reviewRequired === true
+    const message = list.nativeConsentLoading ? t('Checking…')
+      : !consent ? [t('Status unavailable'), list.nativeConsentError || (busy ? t('Stop the current operation before changing mods.') : ''), t('Refresh')].filter(Boolean).join(' · ')
+      : review ? t('Native mod permission needs review. Review the selection again or disable native mods.')
+      : !available ? t('Native mod loading is not available in this build.')
+      : approved ? t('Approved native mods will be loaded on the next Play.') : t('Mods are off')
+    return `<div class="mods-page">
+      ${profileBar(list.profiles, busy, true, available)}
+      <div class="page-head"><p>${esc(message)}</p>
+        ${row(t('Native mods'), { kind: 'native' }, approved, message, !available)}
+        ${review ? `<button type="button" class="btn" data-action="mods-revoke-consent" ${busy ? 'disabled' : ''}>${esc(t('Disable native mods'))}</button>` : ''}</div>
+      <div class="page-cols"><div class="page-main mod-list">
+        ${busy ? `<p class="callout" role="status">${esc(progress || t('Stop the current operation before changing mods.'))}</p>` : ''}
+        ${list.warnings.length ? `<details class="mod-warning"><summary>${esc(t('Check your mod folders.'))}</summary>${list.warnings.map(warning => `<bdi class="mod-path">${esc(t(warning))}</bdi>`).join('')}</details>` : ''}
+        <section class="mod-group">
+        ${files.length ? files.map(file => row(file.name, { kind: 'file', path: file.path }, file.enabled,
+          file.conflict ? t('File conflict') : approved && file.enabled ? (file.viaViceHook ? 'ViceHook' : '') : t('Inactive'), file.conflict || file.shadowed)).join('') : `<p class="mod-note">${esc(t('No native mods found.'))}</p>`}
+        </section>
+        ${renderVise(approved)}
+      </div><aside class="side-card"><h2>${esc(t('Mods folder'))}</h2>
+        ${folders.map(dir => `<bdi class="mod-path" dir="ltr">${esc(dir.path)}</bdi>`).join('')}
+        <div class="mod-buttons">${folders.length && !busy ? openButton('default', t('Open mods folder')) : ''}${refresh}</div>
+        <details class="mod-manual"><summary>${esc(t('Add a mod'))}</summary>
+          <p>${esc(t('Only add mods you trust. Copy .dll or .asi files directly into the mods folder.'))}</p></details>
+      </aside></div></div>`
   }
   const disabled = nativeOff || list.noMods
   const sources = list.updates ?? {}
@@ -81,22 +146,7 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       return entry(file, row(file.name, { kind: 'file', path: file.path }, file.enabled, note, file.conflict))
     }).join('')
   }).join('')
-  const vise = list.vise
-  function group(kind: 'plugin' | 'script', path: string, files: ModFile[]) {
-    const title = kind === 'plugin' ? t('Plugins') : t('Scripts')
-    const inactive = !vise?.enabled || (kind === 'script' &&
-      !vise.plugins.some(file => file.enabled && file.name.toLowerCase() === 'vise-luau.asi'))
-    return folder(kind + 's', path, title) + files.map(file =>
-      entry(file, row(file.name, { kind, name: file.name }, file.enabled, file.conflict ? conflict : inactive ? paused : '', file.conflict)),
-    ).join('')
-  }
-  const visePanel = vise ? `
-    <section class="mod-group">
-      ${row('VISE', { kind: 'vise' }, vise.enabled, vise.canToggle ? '' : t('Check the VISE installation.'), !vise.canToggle)}
-      ${group('plugin', vise.pluginsDir, vise.plugins)}
-      ${group('script', vise.scriptsDir, vise.scripts)}
-      ${vise.scripts.length ? `<p class="mod-note">${esc(t('Scripts require vise-luau.asi.'))} ${vise.watch ? '' : esc(t('Live reload is off.'))}</p>` : ''}
-    </section>` : ''
+  const visePanel = renderVise(true, entry)
   const on = list.mods.filter(file => file.enabled && !file.conflict && !file.shadowed).length
   return `<div class="mods-page">
     ${profileBar(list.profiles, busy)}
@@ -142,7 +192,7 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
 
 export type ModProfiles = { active: string; saved: string[]; pending: boolean }
 
-function profileBar(profiles: ModProfiles | null | undefined, busy: boolean) {
+function profileBar(profiles: ModProfiles | null | undefined, busy: boolean, localOnly = false, nativeAvailable = false) {
   const active = profiles?.active ?? 'Default'
   const names = [...new Set([active, ...(profiles?.saved ?? [])])]
   const disabled = busy ? 'disabled' : ''
@@ -164,6 +214,6 @@ function profileBar(profiles: ModProfiles | null | undefined, busy: boolean) {
       ${buttons.join('')}
       <button type="button" class="btn" id="mods-new" data-action="mods-new" ${disabled}>+ ${esc(t('New profile'))}</button>${manage}
     </div>
-    <p>${esc(t('Toggles save to this profile automatically. Changes apply next launch.'))}</p>
+    <p>${esc(t(nativeAvailable ? 'Profile changes disable native mod loading until you review the files again.' : localOnly ? 'Profiles change local file selections only. Native mod loading remains disabled.' : 'Toggles save to this profile automatically. Changes apply next launch.'))}</p>
   </div>`
 }

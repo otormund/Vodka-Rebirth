@@ -118,6 +118,28 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
     }
 }
 
+/// Run the original per-folder host planner on an already authorized, held
+/// list only. Public startup stops after the first actual load error; do not
+/// execute fallback ASIs after a failed host or discover additional paths.
+pub(crate) fn load_approved_paths(paths:Vec<PathBuf>,mut load:impl FnMut(&Path)->anyhow::Result<()>)->anyhow::Result<()> {
+    let mut failed=None;
+    load_folders(vec![paths],|path|{
+        if failed.is_some(){return Err(1);}
+        match load(path) {
+            Ok(())=>Ok(()),
+            Err(error)=>{
+                failed=Some(error.context(format!("Loading approved native mod {}",path.display())));
+                Err(1)
+            }
+        }
+    },|event|match event {
+        ModEvent::Loaded(path)=>tracing::info!(mod_name=?path.file_name(),"approved native mod loaded"),
+        ModEvent::LeftToHost{asi,host}=>tracing::info!(mod_name=?asi.file_name(),host=?host.file_name(),"approved ASI left to its plugin host"),
+        ModEvent::Failed(_,_)=>(),
+    });
+    failed.map_or(Ok(()),Err)
+}
+
 fn mod_dirs() -> Vec<PathBuf> {
     mod_dirs_from(
         std::env::var_os("LARP_MODS_DIR").map(PathBuf::from),
@@ -177,6 +199,90 @@ fn resolution_path(requested: Option<(u32, u32)>, toggled: bool) -> ResolutionPa
         Some(size) => ResolutionPath::Hosted(size),
         None if toggled => ResolutionPath::Ini,
         None => ResolutionPath::Title,
+    }
+}
+
+#[cfg(windows)]
+enum PublicUltrawideKind {Hosted((u32,u32)),Ini(String)}
+
+#[cfg(windows)]
+pub(crate) struct PublicUltrawide {
+    title:PathBuf,
+    ini:PathBuf,
+    kind:PublicUltrawideKind,
+}
+
+/// Snapshot only the canonical local install's editable options. Existing
+/// files are never overwritten. Held plain ancestors and a create_new file
+/// prevent automatic writes through links or an already-existing filename.
+#[cfg(windows)]
+fn public_ini(install:&Path)->anyhow::Result<String> {
+    use std::{fs,io::{Read,Write},os::windows::fs::OpenOptionsExt};
+    use anyhow::{Context,ensure};
+    use crate::rebirth_native_mod_policy::windows_files::{pin_chain,pin_file};
+    const LIMIT:u64=256*1024;
+    let _install=pin_chain(install)?;
+    let dir=install.join("ultrawide");
+    match fs::create_dir(&dir) {
+        Ok(())=>(),
+        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>(),
+        Err(e)=>return Err(e).context("Creating the local Ultrawide options folder"),
+    };
+    let _dir=pin_chain(&dir)?;
+    let path=dir.join("uw-options.ini");
+    let mut file=match pin_file(&path) {
+        Ok(file)=>file,
+        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::NotFound)=>{
+            let defaults=larp_ultrawide::public_default_ini();
+            let mut created=fs::File::options().write(true).create_new(true).share_mode(1)
+                .custom_flags(0x00200000).open(&path).context("Creating missing local uw-options.ini without replacing any file")?;
+            created.write_all(defaults.as_bytes())?;
+            created.sync_all()?;
+            return Ok(defaults);
+        }
+        Err(e)=>return Err(e).context("Opening the local Ultrawide options"),
+    };
+    let metadata=file.metadata()?;
+    ensure!(metadata.len()<=LIMIT,"Local uw-options.ini exceeds size limit");
+    let mut bytes=Vec::new();
+    (&mut file).take(LIMIT+1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64==metadata.len(),"Local uw-options.ini changed while reading");
+    String::from_utf8(bytes).context("Local uw-options.ini must be valid UTF-8")
+}
+
+/// Public paired Run uses a typed install and title path supplied only by
+/// the authorization boundary. A title-listed output never accesses INI.
+#[cfg(windows)]
+pub(crate) fn public_ultrawide(install:&Path,title:&Path,requested:Option<(u32,u32)>,toggled:bool)
+    ->anyhow::Result<Option<PublicUltrawide>> {
+    let kind=match resolution_path(requested,toggled) {
+        ResolutionPath::Title=>return Ok(None),
+        ResolutionPath::Hosted(size)=>PublicUltrawideKind::Hosted(size),
+        ResolutionPath::Ini=>PublicUltrawideKind::Ini(public_ini(install)?),
+    };
+    Ok(Some(PublicUltrawide{title:title.to_owned(),ini:install.join("ultrawide/uw-options.ini"),kind}))
+}
+
+#[cfg(windows)]
+impl PublicUltrawide {
+    pub(crate) fn start(&self,original:&[u8])->anyhow::Result<()> {
+        // The title path has already been checked against the selected
+        // canonical game folder. Reuse its window placement before
+        // calculating the auto display size, as in the original loader.
+        crate::run::remember_window(&self.title);
+        let input=match &self.kind {
+            PublicUltrawideKind::Hosted(size)=>larp_ultrawide::PublicOptions::Hosted(*size),
+            PublicUltrawideKind::Ini(text)=>larp_ultrawide::PublicOptions::Ini(text),
+        };
+        let started=larp_ultrawide::start_public(self.ini.clone(),original,input,
+            ||larp_gpu::windowplace::target().map(|t|t.size))?;
+        if started.patching && let Some(output)=started.res {
+            let _=ULTRAWIDE_TARGET.set(UltrawideTarget{output,ui:started.ui.unwrap_or(output),hosted:started.hosted});
+            larp_hle::settings::any_size_patches(larp_ultrawide::settle);
+        }
+        let res=started.res.map_or("the title's own".to_owned(),|(w,h)|format!("{w}x{h}"));
+        tracing::info!(res=%res,patching=started.patching,hosted=started.hosted,"built-in public Ultrawide selected");
+        Ok(())
     }
 }
 
@@ -277,6 +383,45 @@ mod tests {
         }
         assert_eq!(resolution_path(None, true), Ini);
         assert_eq!(resolution_path(None, false), Title);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn public_ultrawide_only_auto_toggle_reads_local_ini_and_never_game() {
+        use super::{public_ultrawide,PublicUltrawideKind};
+        use std::fs;
+        use std::sync::atomic::{AtomicU64,Ordering};
+        static NEXT:AtomicU64=AtomicU64::new(0);
+        let exe=std::env::current_exe().unwrap();
+        let root=exe.parent().unwrap().join(format!("rebirth-uw-fixture-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+        let install=root.join("install");
+        let game=root.join("game");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&install).unwrap();
+        fs::create_dir(&game).unwrap();
+        let title=game.join("game_scarlett_master.exe");
+        let backup=game.join("game_scarlett_master.exe.bak-uw");
+        fs::write(&title,b"synthetic title untouched").unwrap();
+        fs::write(&backup,b"synthetic legacy backup untouched").unwrap();
+        assert!(public_ultrawide(&install,&title,Some((1280,720)),true).unwrap().is_none());
+        let hosted=public_ultrawide(&install,&title,Some((2560,1600)),true).unwrap().unwrap();
+        assert!(matches!(hosted.kind,PublicUltrawideKind::Hosted((2560,1600))));
+        assert!(!install.join("ultrawide").exists());
+        assert!(public_ultrawide(&install,&title,None,false).unwrap().is_none());
+        let auto=public_ultrawide(&install,&title,None,true).unwrap().unwrap();
+        assert_eq!(auto.title,title);
+        assert_eq!(auto.ini,install.join("ultrawide/uw-options.ini"));
+        assert!(matches!(auto.kind,PublicUltrawideKind::Ini(_)));
+        let user=b"auto_res=false\nres_x=3440\nres_y=1440\nignore_gamever=true\n";
+        fs::write(&auto.ini,user).unwrap();
+        let edited=public_ultrawide(&install,&title,None,true).unwrap().unwrap();
+        assert!(matches!(edited.kind,PublicUltrawideKind::Ini(ref value) if value.as_bytes()==user));
+        assert_eq!(fs::read(&auto.ini).unwrap(),user);
+        assert_eq!(fs::read(&title).unwrap(),b"synthetic title untouched");
+        assert_eq!(fs::read(&backup).unwrap(),b"synthetic legacy backup untouched");
+        fs::remove_file(auto.ini).unwrap();fs::remove_dir(install.join("ultrawide")).unwrap();
+        fs::remove_file(title).unwrap();fs::remove_file(backup).unwrap();
+        fs::remove_dir(game).unwrap();fs::remove_dir(install).unwrap();fs::remove_dir(root).unwrap();
     }
 
     #[test]

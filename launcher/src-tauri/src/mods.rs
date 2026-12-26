@@ -2,6 +2,8 @@
 //! Only rename files discovered in a fresh scan. Never load a mod into the launcher.
 
 pub(crate) mod profiles;
+pub(crate) mod local;
+pub(crate) mod consent;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -157,7 +159,7 @@ fn check_dir(dir: &Path) -> Result<bool> {
 
 fn runner(config: &Config) -> Result<&Path> {
     let exe = &config.paths.larp_exe;
-    let dir = exe.parent().context("Choose the VODKA core in Settings → Launcher → Folders first.")?;
+    let dir = exe.parent().context("Choose the Vodka Rebirth core in Settings → Launcher → Folders first.")?;
     ensure!(
         check_dir(dir)?
             && exe
@@ -640,7 +642,11 @@ fn vise(config: &Config, warnings: &mut Vec<String>) -> Result<Option<Vise>> {
     let Some(dir) = vise_root(config)? else {
         return Ok(None);
     };
-    let settings = vise_config(dir)?;
+    vise_with_settings(dir, vise_config(dir)?, warnings)
+}
+
+// The local IPC path resolves and pins these exact directories before listing.
+fn vise_with_settings(dir: &Path, settings: ViseConfig, warnings: &mut Vec<String>) -> Result<Option<Vise>> {
     let (enabled, can_toggle) = match proxy(dir) {
         Ok(path) => (path == dir.join(PROXY), true),
         Err(e) => {
@@ -823,6 +829,10 @@ pub fn set_enabled(config: &Config, path: &Path, enabled: bool) -> Result<PathBu
 
 pub fn set_vise_enabled(config: &Config, enabled: bool) -> Result<()> {
     let dir = vise_root(config)?.context("VISE is not installed")?;
+    set_vise_enabled_in(dir, enabled)
+}
+
+fn set_vise_enabled_in(dir: &Path, enabled: bool) -> Result<()> {
     let source = proxy(dir)?;
     let target = dir.join(if enabled { PROXY } else { PROXY_OFF });
     ensure!(
@@ -832,18 +842,31 @@ pub fn set_vise_enabled(config: &Config, enabled: bool) -> Result<()> {
     move_file(&source, &target)
 }
 
+pub(crate) fn valid_vise_item(kind: &str, name: &str) -> bool {
+    safe_name(name) && match kind {
+        "plugin" => ext_is(name, "asi"),
+        "script" => ext_is(name, "luau"),
+        _ => false,
+    }
+}
+
+fn vise_item_folder<'a>(settings: &'a ViseConfig, kind: &str, name: &str) -> Result<(&'a Path, &'static str)> {
+    ensure!(valid_vise_item(kind, name), "Invalid VISE {kind} name");
+    match kind {
+        "plugin" => Ok((&settings.plugins, "asi")),
+        "script" => Ok((&settings.scripts, "luau")),
+        _ => bail!("Unknown VISE item kind"),
+    }
+}
+
 pub fn set_vise_item_enabled(config: &Config, kind: &str, name: &str, enabled: bool) -> Result<()> {
     let settings = vise_config(vise_root(config)?.context("VISE is not installed")?)?;
-    let (folder, ext) = match kind {
-        "plugin" => (settings.plugins, "asi"),
-        "script" => (settings.scripts, "luau"),
-        _ => bail!("Unknown VISE item kind"),
-    };
-    ensure!(
-        safe_name(name) && ext_is(name, ext),
-        "Invalid VISE {kind} name"
-    );
-    let item = scan(&folder, Some(ext))?
+    let (folder, ext) = vise_item_folder(&settings, kind, name)?;
+    set_vise_item_enabled_in(folder, ext, name, enabled)
+}
+
+fn set_vise_item_enabled_in(folder: &Path, ext: &str, name: &str, enabled: bool) -> Result<()> {
+    let item = scan(folder, Some(ext))?
         .into_iter()
         .find(|i| i.name == name)
         .context("VISE item no longer listed. Refresh and try again.")?;
@@ -852,14 +875,19 @@ pub fn set_vise_item_enabled(config: &Config, kind: &str, name: &str, enabled: b
         item.enabled != enabled,
         "VISE item state changed. Refresh and try again."
     );
+    let mut parked_guard = None;
     let target = if enabled {
         folder.join(name)
     } else {
         let disabled = folder.join(".disabled");
         create_dir(&disabled)?;
+        parked_guard = local::pin_existing_dir(&disabled)?;
+        ensure!(parked_guard.is_some(), "VISE disabled directory disappeared");
         disabled.join(name)
     };
-    move_file(&item.path, &target)
+    let result = move_file(&item.path, &target);
+    drop(parked_guard);
+    result
 }
 
 #[cfg(test)]
@@ -877,6 +905,8 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("install");
             let mut config = Config::initial(temp.path());
+            // Explicit legacy fixture: exercise historical on/off profile recovery.
+            config.launch.disable_native_mods = false;
             config.paths.larp_exe = root.join("vodka.exe");
             config.paths.mods_dir.clear();
             config.paths.game_dir = temp.path().join("game");

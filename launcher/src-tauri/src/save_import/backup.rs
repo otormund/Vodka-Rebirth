@@ -199,6 +199,15 @@ pub(super) fn install(staged: &Path, title: &Path, reason: Reason) -> Result<Opt
             discard_empty(title, &backup);
             return Err(error);
         }
+        // Check the exact displaced tree, not a newly created active path.
+        // A save arriving between the check and rename must not be replaced.
+        if import && let Err(error) = check_empty_save_tree(&backup.path) {
+            fs::rename(&backup.path, &active).with_context(|| format!(
+                "{error}. The previous saves were retained at {}", backup.path.display()
+            ))?;
+            discard_empty(title, &backup);
+            return Err(error);
+        }
         Some(backup)
     } else {
         None

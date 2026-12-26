@@ -252,8 +252,10 @@ dependencies = [
  "memchr",
  "mimalloc",
  "rebirth-playgate",
+ "serde_json",
  "tracing",
  "walkdir",
+ "windows-sys",
 ]
 
 [[package]]

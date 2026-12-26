@@ -95,6 +95,7 @@ impl Status {
             cancelled: false,
             startup_error: None,
             crash: None,
+            working_experimental_runtime: None,
         }
     }
 }
@@ -104,6 +105,7 @@ impl Operation {
     // Keep the slot reserved until that event has been published.
     fn finish(self, mut status: Status, message: String, emit: impl FnOnce(&Status)) {
         status.active = false;
+        status.working_experimental_runtime = None;
         status.message = message;
         emit(&status);
     }
@@ -129,6 +131,7 @@ impl std::error::Error for Cancelled {}
 struct EndOnPanic {
     history: Arc<Mutex<crate::diagnostics::History>>,
     attempt: u32,
+    status_on_panic: Option<(AppHandle, Kind)>,
 }
 
 impl Drop for EndOnPanic {
@@ -142,7 +145,22 @@ impl Drop for EndOnPanic {
                     self.attempt,
                     crate::diagnostics::Outcome::Failed(why.into()),
                 );
+            if let Some((app, kind)) = &self.status_on_panic {
+                let mut status = Status::starting(*kind);
+                status.active = false;
+                status.failed = true;
+                status.message = why.into();
+                let _ = app.emit("process-status", &status);
+            }
         }
+    }
+}
+
+/// Publish only transitions, not every heartbeat. Never persist proof.
+fn set_working_experimental_runtime(output: &mut Output, lane: Option<&str>) {
+    if output.status.working_experimental_runtime.as_deref() != lane {
+        output.status.working_experimental_runtime = lane.map(str::to_owned);
+        let _ = output.app.emit("process-status", &output.status);
     }
 }
 
@@ -228,15 +246,37 @@ impl Runner {
         let root = runtime_dir(&config.paths.larp_exe)?;
         let launcher = crate::shortcut::launcher_path(&app)?;
         let installation = crate::instance::lock_runner(&app, &root, &launcher)?;
+        let verified_members = public_launch::pin_readiness(&config.paths.larp_exe)?;
+        public_launch::validate_launch(&config, kind)?;
+        let state_pins=crate::rebirth::pin_state_pair(base,&config.paths.data_dir,&config.paths.cache_dir,Some(&config.paths.game_dir))?;
+        let native_selection = if kind == Kind::Play {
+            crate::mods::consent::approved_launch(base, crate::qa_pair::activation_id())?
+        } else {
+            None
+        };
         let hardware = crate::hardware::detect();
+        let experimental_selection = if kind == Kind::Play {
+            crate::experimental_activation::approved_launch(base, crate::qa_pair::activation_id(), &hardware)?
+        } else {
+            None
+        };
         let vendor = hardware.vendor_id;
         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
         self.check_cancelled()?;
-        let mut first = planned(&ctx, &config, &root, kind, false)?;
+        let changes = if kind == Kind::Play { ctx.settings_changes(&config, changes) } else { Values::new() };
+        let effective = settings::preview(&config.paths.data_dir, &changes)?;
+        crate::experimental_activation::validate_settings(experimental_selection.as_ref(),&effective)?;
+        let mut first = planned_public(&ctx,&config,&root,kind,&effective)?;
         self.check_cancelled()?;
         let overrides = if kind == Kind::Play {
-            let changes = ctx.settings_changes(&config, changes);
-            Some(settings::save(&config.paths.data_dir, &changes)?)
+            let saved = settings::save(&config.paths.data_dir, &changes)?;
+            // A concurrent settings edit may have merged into the saved
+            // values. Never spawn with a stale explicit frame-gen choice.
+            if saved != effective {
+                crate::experimental_activation::validate_settings(experimental_selection.as_ref(),&saved)?;
+                first = planned_public(&ctx,&config,&root,kind,&saved)?;
+            }
+            Some(saved)
         } else {
             None
         };
@@ -254,7 +294,7 @@ impl Runner {
             attempt,
         };
         let base = base.to_owned();
-        let user_details = std::env::var_os(gpu_details::SWITCH);
+        let user_details: Option<std::ffi::OsString> = None;
         if gpu_details::apply(&mut first, kind, &config.launch, &base, user_details.as_deref()) {
             output.note("Light GPU crash details are on for this run (LARP_D3D12_DRED=hw) because an earlier one ended in a graphics failure. You can turn this off in Settings → Advanced.");
             output
@@ -269,8 +309,12 @@ impl Runner {
         let ends = EndOnPanic {
             history: self.history.clone(),
             attempt,
+            status_on_panic: Some((output.app.clone(), kind)),
         };
         thread::spawn(move || {
+            // Keep verified inputs immutable throughout this child lifetime.
+            let _verified_members = verified_members;
+            let _registered_state_pins=state_pins;
             // Dropped before the operation is released, even on a panic.
             let _ends = ends;
             output.note(format!(
@@ -289,7 +333,10 @@ impl Runner {
             for line in crate::diagnostics::startup_memory_lines(&hardware) {
                 output.note(line);
             }
-            let result = runner.run(&ctx, first, &config, &root, nvidia, &mut output);
+            // The selection owns no-write/no-delete file pins. Keep those
+            // through process exit; the core independently verifies them.
+            let result = runner.run(&ctx, first, &config, &root, nvidia, native_selection.as_ref(), experimental_selection.as_ref(), &mut output);
+            set_working_experimental_runtime(&mut output, None);
             if kind == Kind::Play
                 && config.launch.auto_minimize
                 && let Some(window) = output.app.get_webview_window("main")
@@ -417,29 +464,11 @@ impl Runner {
         config: &Config,
         root: &Path,
         _nvidia: bool,
+        native_selection: Option<&crate::rebirth_native_mod_policy::Selection>,
+        experimental_selection: Option<&crate::rebirth_experimental_policy::Selection>,
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
-        if apply_truekeys_compat(
-            &mut first,
-            kind,
-            &config.paths.game_dir,
-            ctx.mouse_override().as_deref(),
-        ) {
-            output.note(
-                "TrueKeys files detected. Selected game-window mouse input for this launch (LARP_MOUSE_RAW_THREAD=0).",
-            );
-            output
-                .history
-                .lock()
-                .unwrap()
-                .adjusted(output.attempt, "LARP_MOUSE_RAW_THREAD=0 (TrueKeys)");
-        }
-        if matches!(kind, Kind::Play | Kind::Shaders) {
-            crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
-            warn_foreign_shaders(config, root, output);
-            warn_shader_pack_mismatch(config, root, output);
-        }
         if kind == Kind::Play {
             let bindings = &config.paths.bindings;
             if !bindings.as_os_str().is_empty() && !bindings.exists() {
@@ -454,28 +483,9 @@ impl Runner {
             first,
             output,
             kind == Kind::Play && config.launch.auto_minimize,
+            native_selection,
+            experimental_selection,
         )?;
-        if kind == Kind::Profile
-            && report.exit.code() == Some(2)
-            && !self.active.lock().unwrap().cancelled
-        {
-            output.message("Applying NVIDIA shader profile (UAC prompt)…");
-            if run_nvprofile_elevated(&config.paths.larp_exe, root) {
-                let recheck = planned(ctx, config, root, kind, false)?;
-                return self.execute(recheck, output, false);
-            }
-        }
-        if self.should_translate(kind, &report, &config.launch.prepare_mode)? {
-            output.status.done = None;
-            output.status.total = None;
-            output.message("Translating shaders in compatibility mode");
-            output.note("This runtime uses translate. Compatibility mode may leave the gameplay cache unchanged.");
-            self.check_cancelled()?;
-            let fallback = planned(ctx, config, root, kind, true)?;
-            let mut report = self.execute(fallback, output, false)?;
-            report.compatibility_mode = true;
-            return Ok(report);
-        }
         Ok(report)
     }
 
@@ -490,13 +500,13 @@ impl Runner {
         }
         if report.diagnostics.preparation.console_rejected {
             anyhow::bail!(
-                "The selected vodka.exe is from an older release that does not support --console. Choose the bundled vodka.exe in Settings → Launcher → Folders → VODKA core."
+                "The selected vodka.exe is from an older release that does not support --console. Choose the bundled vodka.exe in Settings → Launcher → Folders → Vodka Rebirth core."
             );
         }
         if report.unknown_prepare {
             ensure!(
                 mode != "balanced",
-                "Balanced requires a newer VODKA core. Update or choose Fast or Full."
+                "Balanced requires a newer Vodka Rebirth core. Update or choose Fast or Full."
             );
         }
         Ok(report.unknown_prepare)
@@ -504,9 +514,11 @@ impl Runner {
 
     fn execute(
         &self,
-        command: Command,
+        mut command: Command,
         output: &mut Output,
         minimize_window: bool,
+        native_selection: Option<&crate::rebirth_native_mod_policy::Selection>,
+        experimental_selection: Option<&crate::rebirth_experimental_policy::Selection>,
     ) -> Result<RunReport> {
         self.check_cancelled()?;
         let started = SystemTime::now()
@@ -515,6 +527,10 @@ impl Runner {
             .as_secs();
         #[cfg(target_os = "linux")]
         let core = proton_core(&command);
+        let community_pins = public_launch::sanitize_command(&mut command, &output.app.state::<crate::Launcher>().base, output.status.kind, native_selection, experimental_selection)?;
+        let mut proof = experimental_proof::prepare(
+            &mut command, output.status.kind, native_selection.is_some() || !community_pins.is_empty(), experimental_selection.map(|selection| selection.lane),
+        )?;
         let mut running = crate::platform::RunningChild::spawn(command, &mut output.installation)?;
         let mut playtime = crate::playtime::Session::start(
             &output.app.state::<crate::Launcher>().base,
@@ -550,8 +566,8 @@ impl Runner {
         }
         let (send, receive) = mpsc::sync_channel(256);
         let error_send = send.clone();
-        thread::spawn(move || read_lines(stdout, "stdout", send));
-        thread::spawn(move || read_lines(stderr, "stderr", error_send));
+        thread::spawn(move || read_process_lines(stdout, "stdout", send));
+        thread::spawn(move || read_process_lines(stderr, "stderr", error_send));
         let mut unknown_prepare = false;
         let mut diagnostics = Diagnostics::default();
         let mut guest_started = false;
@@ -560,20 +576,31 @@ impl Runner {
         let mut disconnected = false;
         let mut exited_at = None;
         while exit.is_none() || !disconnected {
-            let mut lines = Vec::new();
+            let mut records = Vec::new();
             match receive.recv_timeout(Duration::from_millis(60)) {
-                Ok(line) => lines.push(line),
+                Ok(line) => records.push(line),
                 Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             for _ in 0..255 {
                 match receive.try_recv() {
-                    Ok(line) => lines.push(line),
+                    Ok(line) => records.push(line),
                     Err(mpsc::TryRecvError::Disconnected) => {
                         disconnected = true;
                         break;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            let mut lines = Vec::new();
+            let mut proof_records = Vec::new();
+            for record in records {
+                if experimental_proof::is_reserved_record(&record.line) {
+                    if proof.is_some() {
+                        proof_records.push(record);
+                    }
+                } else {
+                    lines.push(record.line);
                 }
             }
             let mut update = None;
@@ -643,6 +670,7 @@ impl Runner {
                         thread::spawn(move || {
                             let _ = running.child.wait();
                         });
+                        set_working_experimental_runtime(output, None);
                         return Err(error);
                     }
                 };
@@ -650,6 +678,20 @@ impl Runner {
                     output.installation.reaped();
                     exited_at = Some(Instant::now());
                 }
+            }
+            // Poll the actual child before accepting a heartbeat, even if
+            // inherited pipes retain records after exit. Stop clears proof
+            // during the close grace period, not when the child finally exits.
+            if let Some(proof) = &mut proof {
+                let now = Instant::now();
+                let active = self.active.lock().unwrap();
+                let live = exit.is_none() && !disconnected && !active.cancelled;
+                if live {
+                    for record in &proof_records {
+                        proof.observe(record, now);
+                    }
+                }
+                set_working_experimental_runtime(output, proof.working(now, live));
             }
             if lines.is_empty()
                 && exited_at.is_some_and(|time| time.elapsed() > Duration::from_secs(1))
@@ -834,10 +876,12 @@ fn a_worker_panic_ends_its_attempt_as_failed() {
     drop(EndOnPanic {
         history: runner.history.clone(),
         attempt,
+        status_on_panic: None,
     });
     let ends = EndOnPanic {
         history: runner.history.clone(),
         attempt,
+        status_on_panic: None,
     };
     let worker = thread::spawn(move || {
         let _ends = ends;
@@ -860,6 +904,8 @@ fn terminal_event_precedes_release_even_after_stop() {
     for cancelled in [false, true] {
         let guard = runner.reserve(Kind::Play).unwrap();
         let mut status = Status::starting(Kind::Play);
+        assert!(status.working_experimental_runtime.is_none());
+        status.working_experimental_runtime = Some("dlss-nr".into());
         if cancelled {
             runner.stop().unwrap();
         }
@@ -875,5 +921,6 @@ fn terminal_event_precedes_release_even_after_stop() {
         assert_eq!(events[0]["active"], false);
         assert_eq!(events[0]["cancelled"], cancelled);
         assert_eq!(events[0]["message"], "finished");
+        assert_eq!(events[0]["workingExperimentalRuntime"], serde_json::Value::Null);
     }
 }

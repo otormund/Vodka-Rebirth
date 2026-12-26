@@ -3,7 +3,7 @@ import { optionAvailable, syncDropdowns } from '../../dropdown'
 import { getLanguage, t } from '../../i18n'
 import {
   el, formatSliderReadout, getFieldDimState, isIntelGpu, isNvidiaGpu,
-  selectedFrameGenProvider, settingValue, tx,
+  frameGenerationOptions, settingValue, tx,
 } from '../../render'
 import { state } from '../../state'
 import { esc } from '../../ui'
@@ -221,26 +221,21 @@ function frameGeneratorNotes(key: string): { info: string[]; warn: string[] } {
   const warn: string[] = []
   if (key !== 'frame_generator' && key !== 'frame_generation') return { info, warn }
   const fg = settingValue('frame_generation')
-  if (selectedFrameGenProvider('2x', 'dlss') === 'unlocker') {
-    info.push(t('On RTX 20/30, switching to DLSS Frame Generation later requires a game restart to load the unlocker.'))
+  if (state.config.launch.mfgUnlocker) {
+    warn.push(t('Use the installed MFG-Unlocker in System → Runtimes. Clear any custom DLL override.'))
   }
   if (fg === 'default' || fg === 'off') return { info, warn }
-  const gen = settingValue('frame_generator')
-  const nonDlss = gen === 'fsr' || gen === 'xess' || (!isNvidiaGpu() && gen === 'default')
+  const gen = settingValue('frame_generator', 'saved')
+  if (frameGenerationOptions(gen).some(o => o.value === fg && o.disabled)) {
+    warn.push(t('Frame generation option unavailable for this hardware or verified runtime.'))
+  }
   if (gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')) {
     info.push(t('FSR Frame Generation supports 2× only.'))
   } else if (gen === 'xess' && !isIntelGpu()) {
     info.push(t('Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'))
-  } else {
-    const provider = selectedFrameGenProvider()
-    if (provider === 'unlocker' && settingCopy.useMfgUnlocker?.description) {
-      info.push(t(settingCopy.useMfgUnlocker.description))
-    } else if (provider === 'int8' && settingCopy.dlssInt8?.description) {
-      info.push(t(settingCopy.dlssInt8.description))
-    }
   }
-  if (nonDlss && settingValue('frame_warp') === 'on') {
-    warn.push(t('Frame Warp with Frame Generation requires DLSS Frame Generation.'))
+  if (settingValue('frame_warp') === 'on' || settingValue('neural_rendering') === 'on') {
+    warn.push(t('Frame Generation must be Off for this experimental component.'))
   }
   return { info, warn }
 }

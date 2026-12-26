@@ -39,6 +39,7 @@ fn main() {
     }
     replacements();
     build_id();
+    local_qa_identity();
 }
 
 /// Embeds `VODKA_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
@@ -49,6 +50,53 @@ fn build_id() {
     println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
     let id = std::env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty());
     println!("cargo:rustc-env=VODKA_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
+}
+
+/// Local unsigned QA is a distinct compiled target. The clean public recipe
+/// never supplies this feature or identity. No shader source/key changes.
+fn local_qa_identity() {
+    println!("cargo:rerun-if-env-changed=VODKA_LOCAL_QA_ID");
+    println!("cargo:rerun-if-env-changed=VODKA_LOCAL_QA_SOURCE_STATE");
+    if std::env::var_os("CARGO_FEATURE_REBIRTH_LOCAL_QA").is_none() {return;}
+    let qa=std::env::var("VODKA_LOCAL_QA_ID").expect("Missing local QA identity");
+    let source=std::env::var("VODKA_LOCAL_QA_SOURCE_STATE").expect("Missing local QA source state");
+    let lower=|s:&str,n|s.len()==n && s.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    assert!(qa.strip_prefix("qa-").and_then(|s|s.split_once('-')).is_some_and(|(commit,date)|
+        lower(commit,12) && date.len()==14 && date.bytes().all(|b|b.is_ascii_digit())), "Invalid local QA identity");
+    assert!(lower(&source,64),"Invalid local QA source state");
+    assert_eq!(std::env::var("VODKA_BUILD_ID").as_deref(),Ok("dev"),"Local QA requires explicit dev build");
+    let manifest=PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let key=manifest.join("../../launcher/src-tauri/src/updater/update-public-key.hex");
+    println!("cargo:rerun-if-changed={}",key.display());
+    assert!(std::fs::read_to_string(key).expect("Missing production key placeholder").trim_end_matches(['\r','\n']).is_empty(),
+        "Local QA is unavailable with a production release key");
+    println!("cargo:rustc-env=VODKA_LOCAL_QA_ID={qa}");
+    println!("cargo:rustc-env=VODKA_LOCAL_QA_SOURCE_STATE={source}");
+    // Match the launcher/package inventory exactly, including the one
+    // distinct NVIDIA variant. Retired replacements never enter the QA pair.
+    mod retired { include!("../../crates/larp-gpu/src/retired_shaders.rs"); pub(super) fn has(stem:&str)->bool{RETIRED.contains(&stem)} }
+    let dir=manifest.join("../../shaders/replace");
+    println!("cargo:rerun-if-changed={}",dir.display());
+    println!("cargo:rerun-if-changed=../../crates/larp-gpu/src/retired_shaders.rs");
+    let mut paths=vec!["vodka.exe".to_owned(),"vodka-rebirth-launcher.exe".to_owned(),
+        "shader-replace/nvidia-od/191ecaed66eea3b1.compute.dxil".to_owned()];
+    for entry in std::fs::read_dir(&dir).expect("Missing QA shader sources") {
+        let path=entry.expect("Unreadable QA shader source").path();
+        if !path.is_file(){continue;}
+        let Some(ext)=path.extension().and_then(|e|e.to_str()) else{continue;};
+        let ship=match ext.to_ascii_lowercase().as_str(){
+            "hlsl"=>path.with_extension("dxil"),
+            "views"|"interface"|"cbvs"|"srvs"|"tsrvs"|"tuavs"=>path,
+            _=>continue,
+        };
+        let name=ship.file_name().and_then(|n|n.to_str()).expect("Invalid QA shader source").to_ascii_lowercase();
+        let (stem,_)=name.rsplit_once('.').expect("Invalid QA shader name");
+        if !retired::has(stem){paths.push(format!("shader-replace/{name}"));}
+    }
+    paths.sort();paths.dedup();
+    let code=format!("const EXPECTED_PATHS: &[&str] = &{paths:?};\n");
+    let out=PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("local_qa_paths.rs"),code).expect("Could not write local QA inventory");
 }
 
 /// A replacement's stage names and dxc's target profiles.

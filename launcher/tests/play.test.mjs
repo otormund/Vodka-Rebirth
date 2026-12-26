@@ -7,7 +7,7 @@ import { ShaderStats } from '../src/shaderStats.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
-const names = ['gameFileWarning', 'runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'getFieldDimState', 'runAction',
+const names = ['officialRuntimeOffer', 'gameFileWarning', 'runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'getFieldDimState', 'runAction',
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
@@ -255,7 +255,7 @@ test('inline downloads require a known missing runtime and never offer DLSS on a
   s.values.frame_generator = 'dlss'
   assert.equal(s.runtimeNote('dlss'), '')
   s.values.frame_generation = '3x'
-  assert.match(s.runtimeNote('dlss'), /data-action="install-dlss-fg"/)
+  assert.match(s.runtimeNote('dlss'), /data-runtime="streamline"/)
   assert.match(s.runtimeNote('xess'), /data-runtime="xess"/)
   s.packages = ['streamline', 'mfg', 'dlss', 'xess'].map(id => ({ id, status: 'Verified' }))
   assert.equal(s.runtimeNote('dlss'), '')
@@ -288,7 +288,7 @@ test('inline install targets only the active provider, including Auto and a cust
     for (const values of [{ frame_generator: 'fsr' }, { frame_generator: 'dlss', frame_generation: 'off' }]) {
       Object.assign(s.values, values)
       assert.deepEqual([...s.dlssFgStackState().missingIds], standby ? ['streamline', ...expected] : [], arch)
-      assert.equal(s.runtimeNote('dlss').includes('data-action="install-dlss-fg"'), standby, arch)
+      assert.equal(s.runtimeNote('dlss').includes('data-runtime="streamline"'), standby, arch)
     }
     // openNR keeps the unlocker out. INT8 stays.
     s.values.neural_rendering = 'on'
@@ -299,7 +299,7 @@ test('inline install targets only the active provider, including Auto and a cust
   }
 })
 
-test('Play and Settings install only missing components and preserve a custom graphics mix', async () => {
+test('Play and Settings offer only individual official runtimes, preserve graphics and reject stale bulk clicks', async () => {
   for (const tab of ['Play', 'Settings']) {
     const s = fixture()
     s.tab = tab
@@ -316,13 +316,18 @@ test('Play and Settings install only missing components and preserve a custom gr
       for (const pkg of s.packages) if (ids.includes(pkg.id)) pkg.status = 'Verified'
     }
     const note = s.runtimeNote('dlss')
-    assert.match(note, /Install Streamline \+ MFG Unlocker/)
-    assert.equal(note.match(/data-action="install-dlss-fg"/g)?.length, 1)
+    assert.match(note, /data-runtime="streamline"/)
+    assert.match(note, /Missing: MFG Unlocker.*Open Runtimes/)
+    assert.doesNotMatch(note, /data-action="install-dlss-fg"|data-runtime="mfg"/)
+    const notices = []
+    s.setNotice = (message, error) => notices.push({ message, error })
     await s.runAction('install-dlss-fg', { dataset: {} })
-    assert.deepEqual(installs, ['streamline', 'mfg'])
+    assert.equal(notices.length, 1)
+    assert.match(notices[0].message, /Install audited components individually/)
+    assert.deepEqual(installs, [])
     assert.deepEqual([s.config, s.values], before)
     assert.deepEqual(s.writes, [])
-    assert.equal(s.runtimeNote('dlss'), '')
+    assert.match(s.runtimeNote('dlss'), /data-runtime="streamline"/)
   }
 })
 

@@ -1,5 +1,6 @@
 import { closeDropdown, dropdownTarget, syncDropdowns } from './dropdown'
 import { backendText } from './backend-text'
+import { officialRuntimeOffer } from './official-runtime'
 import {
   allowsNative,
   automaticSwitchOptions,
@@ -28,7 +29,7 @@ import {
 } from './controls'
 import { gameDisplayOptions } from './displays'
 import { getLanguage, t } from './i18n'
-import { frameGenProvider, launchHook, runtimePlan, vendor, warnNeuralRendering } from './runtimePlan'
+import { frameGenProvider, launchHook, runtimePlan, vendor } from './runtimePlan'
 import { state } from './state'
 import { type Definition, type LaunchOptions, type Paths, type SetupCheck, type Values } from './types'
 import { esc, renderChoices, renderSwitch } from './ui'
@@ -125,46 +126,56 @@ function isNvidiaGpu(): boolean {
   return vendor(state.hardware) === 'nvidia'
 }
 
-// Keep workstation models and suffixes in sync with dlss/nr/runtime.rs.
-function neuralRenderingGpu(gpu: string): boolean {
-  const name = gpu.replace(/\0+$/, '').replace(/[ \t\n\r\f]+/g, ' ').replace(/^ | $/g, '')
-  if (!/^(?:NVIDIA )?RTX /i.test(name)) {
-    const match = /(?:^| )GeForce (.*)$/i.exec(name)
-    return match !== null && /^RTX [2-5]0[1-9]\d(?:Ti|D)?(?: |$)/i.test(match[1])
-  }
-  const workstation = name.replace(/^(?:NVIDIA )?RTX /i, '')
-  if (/^PRO (?:6000 Blackwell (?:Max-Q )?Workstation|4000 Blackwell SFF) Edition$/i.test(workstation)) return true
-  const model = workstation.replace(/ (?:Laptop|Mobile)(?: GPU)?$/i, '')
-  return /^(?:A400|A500|A1000(?: 6GB)?|A2000(?: (?:8|12)GB)?|A3000(?: 12GB)?|A4000|A4500|A5000|A5500|A6000)$/i.test(model)
-    || /^(?:2000|3000|3500|4000(?: SFF)?|5000|6000) Ada(?: Generation)?$/i.test(model)
-    || /^PRO (?:500|1000|2000|3000|4000|4500|5000(?: (?:48|72)GB)?|6000) Blackwell(?: Generation)?$/i.test(model)
-}
-
 function isIntelGpu(): boolean {
   return vendor(state.hardware) === 'intel'
 }
 
 function selectedRuntimes() {
-  return runtimePlan(state.packages, state.hardware, {
+  // Staged experimental downloads and separate consent are not installs.
+  return runtimePlan(state.packages.filter(pkg => !!officialRuntimeOffer(pkg.id)), state.hardware, {
     upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
     generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),
-    int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker,
-    customUnlocker: !!state.config.launch.mfgUnlocker,
-    frameWarp: settingValue('frame_warp'),
   }, state.boot?.platform?.agility)
 }
 
-function frameGenerationOptions(): SegmentedOption[] {
-  const gen = settingValue('frame_generator')
-  const xessNonIntel = gen === 'xess' && !isIntelGpu()
-  const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
-  const reason = fsrOnly2x
-    ? 'FSR Frame Generation supports 2× only.'
-    : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
-  return segmentedTitleControls.frame_generation.map(opt =>
-    opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
-  )
+function frameGenerationOptions(generator = settingValue('frame_generator', 'saved')): SegmentedOption[] {
+  // Source eligibility, not a guarantee that the installed driver will
+  // initialize FG. Community providers need the explicit option and verified files.
+  const gen = generator === 'default' ? (isNvidiaGpu() ? 'dlss' : 'fsr') : generator
+  const arch = state.hardware?.arch ?? ''
+  const known = !state.hardwarePending && !!state.hardware && (isNvidiaGpu() || vendor(state.hardware) !== 'unknown')
+  const verified = (id: string) => state.runtimesChecked && state.packages.some(p => p.id === id && p.status === 'Verified')
+  const blackwell = ['blackwell', 'rtx50'].includes(arch)
+  const ada = ['ada', 'rtx40'].includes(arch)
+  const older = ['ampere', 'rtx30', 'turing', 'rtx20'].includes(arch)
+  const nativeDlss = isNvidiaGpu() && (blackwell || ada)
+  const community = isNvidiaGpu() && state.boot?.platform?.experimentalRuntimeImport === true && !state.config?.linux && verified('streamline')
+  const launch = state.config?.launch
+  const int8Requested = !!launch?.dlssInt8 && launch.dlssInt8 !== 'off'
+  const mfg = community && launch?.useMfgUnlocker && !launch.mfgUnlocker && verified('mfg')
+  const int8 = community && int8Requested && verified('dlss-int8')
+  const olderFg = older && (int8Requested ? int8 : mfg)
+  const intelArc = gen === 'xess' && isIntelGpu() && /\barc\b/i.test(state.hardware?.gpu ?? '')
+  const two = known && (gen === 'fsr' || gen === 'xess' || gen === 'dlss' && (nativeDlss || olderFg))
+  const multi = two && (gen === 'dlss' && (blackwell && verified('streamline') || olderFg || ada && mfg) || intelArc && verified('xess'))
+  const reason = gen === 'fsr' && two ? 'FSR Frame Generation supports 2× only.'
+    : gen === 'xess' && !isIntelGpu() && two ? 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
+    : 'Frame generation option unavailable for this hardware or verified runtime.'
+  return segmentedTitleControls.frame_generation.map(option => {
+    const supported = option.value === 'default' || option.value === '2x' && two || multi
+    return supported ? option : { ...option, disabled: true, title: reason }
+  })
+}
+
+function frameGeneratorOptions(): SegmentedOption[] {
+  const selected = settingValue('frame_generation')
+  // Permit selecting a provider while FG is off, so older RTX systems are
+  // not trapped behind their unsupported automatic DLSS choice.
+  const required = selected === 'default' || selected === 'off' ? '2x' : selected
+  return segmentedTitleControls.frame_generator.map(option => {
+    const supported = frameGenerationOptions(option.value).some(multiplier => multiplier.value === required && !multiplier.disabled)
+    return supported ? option : { ...option, disabled: true, title: 'Frame generation option unavailable for this hardware or verified runtime.' }
+  })
 }
 
 function larpRootDir(): string {
@@ -246,10 +257,9 @@ function dlssFgStackState(multiplier = settingValue('frame_generation'), generat
 }
 
 function neuralRenderingWarning(): string {
-  if (state.config.linux || !warnNeuralRendering(settingValue('neural_rendering') === 'on',
-    selectedFrameGenProvider(), settingValue('frame_generation'), state.config.launch.useMfgUnlocker)) return ''
+  if (state.config.linux || settingValue('neural_rendering') !== 'on' || ['default', 'off'].includes(settingValue('frame_generation'))) return ''
   return `<div class="quick-runtime experimental-warning" role="note">
-    <span>${tx('With MFG Unlocker, openNR (DLSS 5) pauses automatically to prevent a known GPU hang. On RTX 40, use native 2×. On RTX 20/30, use DLSS INT8 or FSR Frame Generation.')}</span>
+    <span>${tx('Frame Generation must be Off for this experimental component.')}</span>
   </div>`
 }
 
@@ -275,7 +285,7 @@ function runtimeNote(id: 'dlss' | 'xess'): string {
     const status = runtimeInstallStatus(id, 'Intel XeSS')
     if (status !== undefined) return status && `<div class="quick-runtime" role="note">${status}</div>`
     return `<div class="quick-runtime" role="note">
-      <span>${tx('Install {0} to use this option.', 'Intel XeSS')}</span>
+      <span>${tx('Missing: {0}', 'Intel XeSS')}</span>
       <button class="btn sm" type="button" data-runtime="xess" data-unavailable="${!state.config.paths.larpExe}">${tx('Install XeSS')}</button>
     </div>`
   }
@@ -288,10 +298,12 @@ function runtimeNote(id: 'dlss' | 'xess'): string {
   if (progress) return `<div class="quick-runtime" role="note">${progress.status}</div>`
   const manual = pending.filter(item => item.status === undefined)
   if (!manual.length) return ''
-  return `<div class="quick-runtime" role="note">
-    <span>${tx('Install {0} to use this option.', manual.map(item => names[item.id]).join(' + '))}</span>
-    <button class="btn sm" type="button" data-action="install-dlss-fg">${tx('Install')}</button>
-  </div>`
+  return manual.map(({ id }) => `<div class="quick-runtime" role="note">
+    ${officialRuntimeOffer(id)
+      ? `<span>${tx('Missing: {0}', names[id])}</span>
+         <button class="btn sm" type="button" data-runtime="${esc(id)}" data-unavailable="${!state.config.paths.larpExe}">${tx('Install {0}', names[id])}</button>`
+      : `<span>${tx('Missing: {0}', names[id])}. ${tx('Open Runtimes')}</span>`}
+  </div>`).join('')
 }
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
@@ -299,8 +311,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) {
     return { disabled: true, offHint: t('Pinned in Settings → Launcher') }
   }
-  if (key === 'ultrawide' && state.config.launch.resolution !== 'default') {
-    return { disabled: true, offHint: t('An explicit resolution sets aspect and UI itself.') }
+  if (key === 'ultrawide') {
+    return state.config.launch.resolution === 'default' ? { disabled: false }
+      : { disabled: !state.config.launch.ultrawide, offHint: t('An explicit resolution sets aspect and UI itself.') }
   }
   // Each trigger's own strength and Always on stiffness.
   const ownTriggers = ['controller_trigger_aim', 'controller_trigger_shoot', 'controller_trigger_brake', 'controller_trigger_gas', 'controller_trigger_stiffness']
@@ -322,51 +335,58 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
-  const gen = settingValue('frame_generator')
-
-  if (key === 'frame_warp' || key === 'frame_warp_reach') {
-    // A saved conflict can be switched off, but its reach cannot be adjusted.
-    const enabled = settingValue('frame_warp') === 'on'
-    if (key === 'frame_warp' && enabled) {
-      // The launcher labels the game's built-in upscaler (off) as TAAU.
-      return isNvidiaGpu() && up === 'off'
-        ? { disabled: false, offHint: t('Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.') }
-        : { disabled: false }
-    }
-    if (!isNvidiaGpu()) return { disabled: true, offHint: t(friendlyDescriptions.frame_warp) }
-    if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
-    const dlssGen = gen === 'dlss' || gen === 'default' // Auto selects DLSS on NVIDIA.
-    if (!fgOff && !dlssGen) {
-      return { disabled: true, offHint: t('Frame Warp with Frame Generation requires DLSS Frame Generation.') }
-    }
-    if (key === 'frame_warp_reach' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Reflex Frame Warp')) }
+  // The backend checks the paired release, exact bytes, consent, adapter
+  // and driver. The legacy installed DLL inventory is not authorization.
+  const warp = key === 'frame_warp' || key === 'frame_warp_reach'
+  const nr = key === 'neural_rendering' || key.startsWith('neural_rendering_')
+  if (warp || nr) {
+    const primary = warp ? 'frame_warp' : 'neural_rendering'
+    const laneIds = warp ? ['dlss-latewarp'] : ['dlss-nr', 'dlss-nr-compat']
+    const enabled = settingValue(primary) === 'on'
+    const clearable = key === primary && enabled
+    const blocked = (message: string) => ({ disabled: !clearable, offHint: t(message) })
+    const status = state.experimentalActivation
+    const lanes = status?.lanes.filter(row => laneIds.includes(row.id)) ?? []
+    const lane = lanes.find(row => row.id === status?.selected) ?? lanes.find(row => row.reason === 'ready') ??
+      lanes.find(row => row.reason !== 'unsupportedHardware') ?? lanes[0]
+    if (state.boot?.platform?.experimentalRuntimeImport !== true || state.config.linux)
+      return blocked('Activation status unavailable')
+    if (state.hardwarePending || state.experimentalActivationLoading) return blocked('Checking.')
+    if (lane?.reason === 'unsupportedHardware') return blocked('Not supported on this GPU.')
+    if (lane?.reason === 'driverRequired') return blocked('A compatible NVIDIA driver is required.')
+    if (lane?.reason === 'notDownloaded') return blocked('Download or import the exact component first.')
+    if (lane?.reason === 'releaseRequired') return blocked('A verified signed release is required to activate this component.')
+    if (!status?.available || status.reviewRequired || status.selected !== lane?.id || !lane?.eligible || lane.reason !== 'ready')
+      return blocked(lane?.id === 'dlss-nr-compat' ? 'Enable the component in System → Runtimes first.' : 'Enable the signed component in System → Runtimes first.')
+    if (!['default', 'dlss', 'fsr', 'xess'].includes(up))
+      return blocked('Choose DLSS, FSR or XeSS to adjust this.')
+    if (!fgOff) return blocked('Frame Generation must be Off for this experimental component.')
+    if (key !== primary && !enabled)
+      return { disabled: true, offHint: t('Turn on {0} first.', t(warp ? 'Reflex Frame Warp' : 'Neural Rendering')) }
   }
-  const isNrChild = key.startsWith('neural_rendering_')
-  if (key === 'neural_rendering' || isNrChild) {
-    // A stale preference must always be switchable off. The runtime checks
-    // the selected adapter, model signature and driver before collecting guides.
-    const enabled = settingValue('neural_rendering') === 'on'
-    if (key === 'neural_rendering' && enabled) return { disabled: false }
-    if (state.boot?.platform?.runnerChoices?.length !== 0) {
-      return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
-    }
-    if (state.hardware?.vendorId !== 0x10de || !neuralRenderingGpu(state.hardware.gpu ?? '')) {
-      return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
-    }
-    if (!['default', 'dlss', 'fsr', 'xess'].includes(up)) {
-      return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
-    }
-    if (isNrChild && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
+  if (key === 'mfgUnlocker') return { disabled: true, offHint: t('Use the installed MFG-Unlocker in System → Runtimes. Clear any custom DLL override.') }
+  if (key === 'useMfgUnlocker' || key === 'dlssInt8') {
+    const active = key === 'useMfgUnlocker' ? state.config.launch.useMfgUnlocker : !!state.config.launch.dlssInt8 && state.config.launch.dlssInt8 !== 'off'
+    const blocked = (message: string) => ({ disabled: !active, offHint: t(message) })
+    const arch = state.hardware?.arch ?? ''
+    const older = ['ampere', 'rtx30', 'turing', 'rtx20'].includes(arch)
+    const compatible = isNvidiaGpu() && (older || key === 'useMfgUnlocker' && ['ada', 'rtx40'].includes(arch))
+    if (state.config.linux || state.boot?.platform?.experimentalRuntimeImport !== true) return blocked('Activation status unavailable')
+    if (state.hardwarePending || state.runtimeLoading || !state.runtimesChecked) return blocked('Checking.')
+    if (!compatible) return blocked('Not supported on this GPU.')
+    if (key === 'useMfgUnlocker' && state.config.launch.mfgUnlocker)
+      return blocked('Use the installed MFG-Unlocker in System → Runtimes. Clear any custom DLL override.')
+    const runtimeId = key === 'useMfgUnlocker' ? 'mfg' : 'dlss-int8'
+    if (state.packages.find(pkg => pkg.id === runtimeId)?.status !== 'Verified') return blocked('Download or import the exact component first.')
+    return { disabled: false }
   }
-  if (!isNvidiaGpu() && ['dlssPreset', 'rrPreset', 'dlssInt8', 'ray_reconstruction', 'raw_reflections', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
+  if (!isNvidiaGpu() && ['dlssPreset', 'rrPreset', 'ray_reconstruction', 'raw_reflections', 'reflex'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
   }
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
   }
-  // INT8 can supply DLSS frame generation independently of the upscaler.
-  if (key === 'dlssInt8' && frameGenProvider(state.hardware?.arch, true, fg, gen) === 'int8') return { disabled: false }
-  if (['dlssPreset', 'rrPreset', 'ray_reconstruction', 'raw_reflections', 'dlssInt8'].includes(key)) {
+  if (['dlssPreset', 'rrPreset', 'ray_reconstruction', 'raw_reflections'].includes(key)) {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto.') }
     }
@@ -390,16 +410,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
       return { disabled: true, offHint: t('Only when Upscaler Sharpening is on.') }
     }
   }
-  if (key === 'frame_generator') {
-    if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose DLSS, FSR, or XeSS.') }
-    // Resolve Auto at click time so the generator and multiplier share one save.
-    if (state.hardwarePending) return { disabled: true, offHint: t('Detecting…') }
-  }
-  if (key === 'useMfgUnlocker') {
-    if (unlockerRelevant()) return { disabled: false }
-    if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }
-    if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
-    return { disabled: true }
+  if (key === 'frame_generator' && state.hardwarePending) return { disabled: true, offHint: t('Detecting…') }
+  if (key === 'frame_generation' && frameGenerationOptions().some(o => o.value === fg && o.disabled)) {
+    return { disabled: false, offHint: t('Frame generation option unavailable for this hardware or verified runtime.') }
   }
   if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') {
     return { disabled: true, offHint: t('Turn on HDR10 above to adjust this.') }
@@ -434,11 +447,10 @@ function renderSegmentedHtml(
   disabled = false,
 ): string {
   const label = kind === 'setting' ? state.definitions.get(key)?.label : launchFields.find(f => f.key === key)?.label
-  if (!isNvidiaGpu() && (key === 'upscaler' || key === 'frame_generator')) {
+  if (!isNvidiaGpu() && key === 'upscaler') {
     options = options.filter(option => option.value !== 'dlss')
     if (key === 'upscaler' && current === 'dlss') current = 'default'
   }
-  if (key === 'frame_generation' && options.some(opt => opt.value === current && opt.disabled)) current = '2x'
   if (key === 'upscaler_sharpener' && (settingValue('upscaler') === 'fsr' || !isNvidiaGpu())) {
     // FSR uses its built-in RCAS for saved DLSS CAS profiles.
     options = options.filter(option => option.value !== 'cas')
@@ -620,7 +632,7 @@ function renderTitleSettingRow(def: Definition): string {
     : undefined
   const label = decoration?.label ?? def.label
   const isRes = def.launchOnly && def.key === 'resolution'
-  const current = isRes ? state.config.launch.resolution : displayChoice(def.key)
+  const current = isRes ? state.config.launch.resolution : def.key === 'frame_generator' ? settingValue(def.key, 'saved') : displayChoice(def.key)
   const modified = isRes ? isLaunchModified('resolution') : isTitleModified(def.key)
   const dim = getFieldDimState(def.key)
   const id = 'setting-' + def.key
@@ -653,7 +665,7 @@ function renderTitleSettingRow(def: Definition): string {
   } else if (titleSwitchOff[def.key]) {
     controlHtml = renderSwitch('title-switch', def.key, label, current === 'on', dim.disabled)
   } else if (segmentedTitleControls[def.key]) {
-    const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
+    const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : def.key === 'frame_generator' ? frameGeneratorOptions() : segmentedTitleControls[def.key]
     controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
   } else if (isBinarySwitchDef(def)) {
     controlHtml = renderSegmentedHtml('setting', def.key, current, automaticSwitchOptions, dim.disabled)
@@ -712,7 +724,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): s
   const modified = isLaunchModified(field.key)
   const dim = getFieldDimState(field.key)
 
-  let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
+  let desc = dim.offHint && (dim.disabled || ['useMfgUnlocker', 'dlssInt8', 'mfgUnlocker', 'ultrawide'].includes(field.key)) ? dim.offHint : field.description
 
   if (field.key === 'dsInput' && val === 'native') {
     desc = t('Other controllers pause while a PlayStation controller is connected.')
@@ -744,10 +756,9 @@ function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): s
             title="${tx('Clear {0}', t(field.label))}" aria-label="${tx('Clear {0}', t(field.label))}">${icons.revert}</button>
         </div>
         <div class="path-input-group">
-          <input class="input" id="${id}" data-path="mfgUnlocker" spellcheck="false"
-            value="${esc(strVal)}" placeholder="${tx('Auto · uses built-in mfg/MFGUnlocker.dll')}" title="${esc(strVal)}">
+          <input class="input" id="${id}" readonly spellcheck="false"
+            value="${esc(strVal)}" title="${esc(strVal)}">
           ${strVal ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="mfgUnlocker" title="${tx('Clear override')}" aria-label="${tx('Clear override')}">${icons.close}</button>` : ''}
-          <button type="button" class="btn sm" id="browse-mfgUnlocker" data-pick="mfgUnlocker">${icons.folder}<span>${tx('Browse')}</span></button>
         </div>
       </div>`
   }
@@ -770,12 +781,12 @@ function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): s
     controlHtml = `
       <div class="select-wrap">
         <select id="${id}" class="select-native" data-option="${esc(field.key)}"${dim.disabled ? ' disabled' : ''}>
-          ${options.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
+          ${options.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}${field.key === 'dlssInt8' && v !== 'off' && !!dim.offHint ? ' disabled' : ''}>${esc(l)}</option>`).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
   } else if (field.control === 'toggle') {
-    const checked = Boolean(val) && !(field.key === 'useMfgUnlocker' && dim.disabled)
+    const checked = Boolean(val)
     controlHtml = renderSwitch('option', field.key, field.label, checked, dim.disabled)
   } else {
     cellClass += field.key === 'mipBias' ? ' wide' : ' num-cell'
@@ -829,8 +840,11 @@ function renderPathSettingRow(key: keyof Paths): string {
   const help = fixed ? t('The core is bundled with the launcher.') : file ? t('Choose the game executable or its folder') : t(field.help)
   const val = key === 'cacheDir' && state.cacheEdit ? state.cacheEdit.value : state.config.paths[key]
   const status = pathIndicator(key)
+  const defaultState = key === 'dataDir' ? facts?.defaultDataDir : key === 'cacheDir' ? facts?.defaultCacheDir : undefined
   const clearBtn =
-    field.optional && val
+    defaultState && state.config.paths[key] !== defaultState
+      ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="${field.key}" title="${tx('Use defaults')}" aria-label="${tx('Use defaults')}">${icons.revert}</button>`
+      : field.optional && val
       ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="${field.key}" title="${tx('Clear {0}', t(field.label))}" aria-label="${tx('Clear {0}', t(field.label))}">${icons.close}</button>`
       : ''
 
@@ -890,7 +904,7 @@ function replaceContent(host: HTMLElement, html: string | DocumentFragment): voi
 // Opening links and removing files require an explicit click on their own row.
 // Pagefile and DXR changes are reviewed one by one in their own preview.
 function isBulkSetupFix(check: SetupCheck): boolean {
-  return Boolean(check.fix) && !['gpu', 'driver', 'shaders', 'shader-folder', 'pagefile', 'dxr'].includes(check.id)
+  return Boolean(check.fix) && !['gpu', 'driver', 'preset', 'shaders', 'shader-folder', 'pagefile', 'dxr'].includes(check.id)
 }
 
 // Shader files from an older release in the folder chosen in Settings.
@@ -917,6 +931,7 @@ export {
   formatSliderReadout,
   formatTimestamp,
   frameGenerationOptions,
+  frameGeneratorOptions,
   getFieldDimState,
   isBulkSetupFix,
   isBusyProcess,

@@ -29,7 +29,7 @@ fn direct_core_does_not_adopt_game_cwd_legacy_dirs_or_environment() {
     fs::create_dir(&appdata).unwrap();
     fs::write(old.join("data/test-save"), b"old").unwrap();
     let exe = env::current_exe().unwrap();
-    for attempt in ["fresh", "reject", "log", "mfg", "restart"] {
+    for attempt in ["fresh", "reject", "log", "mfg", "mfg-local", "restart"] {
         let mut c = Command::new(&exe);
         c.current_dir(&old)
             .args(["--exact", "child_config_probe", "--nocapture"])
@@ -47,6 +47,9 @@ fn direct_core_does_not_adopt_game_cwd_legacy_dirs_or_environment() {
         }
         if attempt == "mfg" {
             c.env("LARP_MFG_UNLOCKER", old.join("plugin.dll"));
+        }
+        if attempt == "mfg-local" {
+            c.env("LARP_MFG_UNLOCKER", appdata.join(rebirth::ID).join("install/mfg/MFGUnlocker.dll"));
         }
         if attempt == "reject" {
             c.env("LARP_DATA_DIR", old.join("data"));

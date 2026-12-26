@@ -4240,6 +4240,28 @@ fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
         adapters.sort_by_key(|(_, desc)| std::cmp::Reverse(desc.DedicatedVideoMemory));
     }
 
+    if crate::streamline::public_community_selected() {
+        if usage != HostUse::Gameplay {
+            return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, "Community runtime is Play-only").into());
+        }
+        // Choose one actual eligible candidate before the process-wide hook.
+        // Do not fall back to any other GPU after attempting to load it.
+        let (adapter, desc) = adapters.into_iter()
+            .find(|(_, desc)| crate::streamline::public_community_adapter_eligible(desc))
+            .ok_or_else(|| windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, "No eligible actual adapter for the selected community runtime"))?;
+        crate::streamline::preload_public_community(&desc).map_err(|error| {
+            tracing::error!(%error, "Community runtime startup refused");
+            windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, format!("{error:#}"))
+        })?;
+        let (device, integrated) = checked_device(&adapter, desc.VendorId, usage)?;
+        // SAFETY: live device. Confirm it belongs to the exact adapter
+        // whose architecture, driver and route were checked before loading.
+        if integrated || unsafe { device.GetAdapterLuid() } != desc.AdapterLuid {
+            return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, "Community runtime adapter identity changed").into());
+        }
+        return Ok((device, adapter, desc));
+    }
+
     let mut last_error = None;
     let usable = adapters.into_iter().filter_map(|(adapter, desc)| {
         match checked_device(&adapter, desc.VendorId, usage) {
@@ -23117,6 +23139,7 @@ impl Host {
         // Select one scene for generation, both warp paths, readbacks and direct
         // presentation. The title keeps its unmodified image and temporal history.
         let enhanced = crate::dlss::nr::present(self, shown, size, format);
+        let experimental_nr_used = enhanced.is_some();
         let photo = crate::capture::photo::claim_pending();
         let diagnostic_capture = crate::capture::wanted(frame);
         let read_now = diagnostic_capture || crate::capture::listed(frame) || photo.is_some();
@@ -23156,6 +23179,7 @@ impl Host {
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, target);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
+            crate::rebirth_experimental::invalidate_proof(None);
             crate::frame::hold_to_vblanks(None);
             p.meter.frame(p.hwnd, std::time::Instant::now());
             return Some(false);
@@ -23238,6 +23262,7 @@ impl Host {
             } else {
                 None
             };
+            let experimental_warp_used = direct_warped.is_some();
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
             // The plain SDR path draws precisely the correction the private
             // intermediate used to hold, but onto the final render target.
@@ -23368,6 +23393,15 @@ impl Host {
                 };
                 crate::reflex::present_call_end(reflex_frame);
                 presented(hr);
+                // Evidence attaches only to the actual selected output and
+                // accepted direct present, then waits passively for its
+                // existing submission retirement. No GPU wait or readback.
+                if crate::rebirth_experimental::proof_requested() {
+                    crate::rebirth_experimental::observe_present(
+                        experimental_nr_used && sl_warped.is_none() && !direct_drawn,
+                        experimental_warp_used && !direct_drawn,
+                        hr.0, flown, FINISHED.load(Ordering::Acquire));
+                }
                 #[cfg(feature = "rebirth-present")]
                 if let Some(asked) = cadence_asked {
                     crate::rebirth_present::record(frame, entry, hr.0, xefg, asked.max(crate::dlssfg::asked()));

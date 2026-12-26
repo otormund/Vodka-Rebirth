@@ -1,9 +1,10 @@
 import { icons, launchFields } from '../../controls'
 import { activeConsoleProfile, needsMoreVram, customPreset, graphicsPresets, matchesPreset, presetHistory } from '../../graphics-presets'
 import { t } from '../../i18n'
+import { officialRuntimeOffer } from '../../official-runtime'
 import {
   getFieldDimState, isBusyProcess, isNvidiaGpu, renderSegmentedHtml, runtimeInstallStatus,
-  selectedFrameGenProvider, selectedRuntimes, settingValue, tx,
+  selectedFrameGenProvider, settingValue, tx,
 } from '../../render'
 import { state } from '../../state'
 import { esc } from '../../ui'
@@ -31,10 +32,6 @@ function renderDlssRuntimeCallouts(): string {
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
   const features = [
     { enabled: isNvidiaGpu() && ['default', 'dlss'].includes(settingValue('upscaler')), id: 'dlss', label: 'DLSS' },
-    { enabled: isNvidiaGpu() && !state.config.linux && settingValue('neural_rendering') === 'on',
-      id: state.hardware?.arch === 'blackwell' ? 'dlss-nr' : 'dlss-nr-compat', label: t('Neural Rendering') },
-    { enabled: selectedRuntimes().recommended.some(pkg => pkg.id === 'dlss-latewarp'),
-      id: 'dlss-latewarp', label: t('Reflex 2 Frame Warp') },
     { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: t('DLSS Ray Reconstruction') },
     // The frame generator row already offers a single install for its entire stack.
@@ -48,7 +45,8 @@ function renderDlssRuntimeCallouts(): string {
     .map(({ id, label }) => {
       const status = runtimeInstallStatus(id, label)
       if (status === '') return ''
-      const action = status ? '' : `
+      const offer = officialRuntimeOffer(id)
+      const action = status || !offer ? '' : `
         <div class="callout-actions">
           <button type="button" class="btn sm primary" data-runtime="${esc(id)}" data-unavailable="${unavailable}"${disabled ? ' disabled' : ''}>
             ${icons.download}<span>${tx('Install {0}', label)}</span>
@@ -58,7 +56,8 @@ function renderDlssRuntimeCallouts(): string {
         <div class="callout" role="note">
           <div class="callout-body">
             <span class="callout-icon">${icons.info}</span>
-            <p class="callout-text">${status ?? tx('Install {0} to use this option.', label)}</p>
+            <p class="callout-text">${status ?? (offer ? tx('Missing: {0}', label) :
+              tx('Missing: {0}', label) + '. ' + tx('Open Runtimes'))}</p>
           </div>
           ${action}
         </div>`

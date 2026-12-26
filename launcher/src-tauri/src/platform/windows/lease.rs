@@ -47,6 +47,11 @@ pub(crate) fn spawn<'a>(
 ) -> io::Result<(Child, Option<ChildStdin>)> {
     // Only the duplicate handles are inheritable, and only across spawn.
     // The runner redirects all three standard streams, enabling inheritance.
-    let _handles = files.map(inheritable).collect::<io::Result<Vec<_>>>()?;
+    let handles = files.map(inheritable).collect::<io::Result<Vec<_>>>()?;
+    // Public core independently checks these two exclusive file identities.
+    if handles.len() == 2 {
+        command.env("REBIRTH_LAUNCH_INSTALL_HANDLE", (handles[0].as_raw_handle() as usize).to_string());
+        command.env("REBIRTH_LAUNCH_SESSION_HANDLE", (handles[1].as_raw_handle() as usize).to_string());
+    }
     Ok((command.spawn()?, None))
 }

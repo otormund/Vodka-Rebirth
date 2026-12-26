@@ -23,7 +23,7 @@ function fixture() {
     firstRunPending: true, setupBusy: null, setupResults: {}, setupChecks: [{ title: 'Driver', status: 'bad' }],
     calls, buttons, elements, pathsReady, pathFields, icons: { check: '✓', setup: '', folder: '', shaders: '' },
     ready: true, pathStates: Object.fromEntries(Object.keys(paths).map(k => [k, { state: 'ok', detail: 'Ready' }])),
-    saveSources: [{ label: 'Source <1>', dataDir: '/source', newest: 42, slots: 2, importable: true }],
+    saveSources: [{ label: 'Source <1>', dataDir: '/source', newest: 42, slots: 2, importable: true, checked: true, chosen: true }],
     configQueue: Promise.resolve(), savingCount: 0, updateRevision: 0, structuredClone,
     t: (key, ...args) => key.replace(/\{(\d+)\}/g, (_, pos) => String(args[pos])),
     backendText: String, saveDate: String, shadersReady: () => false, el: id => elements[id], updateChrome() {}, renderPane() {},
@@ -76,13 +76,20 @@ test('only missing required paths start setup on an existing install and version
   let valid = true
   s.invoke = async (cmd, args) => {
     if (cmd === 'inspect_game_dir') return '1.2.3.4'
-    if (args.key === 'larpExe' && !valid) throw 'Missing core'
+    if (cmd === 'launch_readiness') {
+      assert.equal(args.larpExe, s.config.paths.larpExe)
+      if (!valid) throw 'Missing authenticated core receipt'
+      return
+    }
+    assert.equal(cmd, 'check_path')
+    assert.notEqual(args.key, 'larpExe', 'nonempty core needs authenticated launch readiness, not a path check')
   }
   await s.refreshReady()
   assert.equal(s.showFirstRun(), false)
   valid = false
   await s.refreshReady()
   assert.equal(s.firstRunReady(), false)
+  assert.equal(s.pathStates.larpExe.detail, 'Missing authenticated core receipt')
   assert.match(s.renderFirstRunSetup(), /choose-core/)
   valid = true
   await s.refreshReady()
@@ -133,19 +140,18 @@ test('only a successful shared import for the current destination advances setup
   assert.doesNotMatch(s.renderFirstRunSetup(), /setup-prepare/)
 })
 
-test('a folder with saves of its own is switched away from, never imported into', async () => {
+test('a nonempty destination never redirects paths or imports through stale first-run actions', async () => {
   const s = fixture()
   const args = { source: '/source', destination: '/current' }
   s.saveSources[0].importable = false
   s.importSaveSource = () => assert.fail('imported')
-  assert.match(s.renderFirstRunSetup(), /Import is only possible[^]*data-onboard="use"[^]*Use this folder/)
-  s.useSaveSource = async () => { s.setNotice('No story saves', true); return false }
+  assert.match(s.renderFirstRunSetup(), /Import is only possible/)
+  assert.doesNotMatch(s.renderFirstRunSetup(), /data-onboard="(?:import|use)"/)
+  assert.match(s.renderFirstRunSetup(), /data-onboard="browse-saves"/)
   await s.click('use', args)
-  assert.match(s.renderFirstRunSetup(), /No story saves/)
+  await s.click('import', args)
+  assert.equal(s.config.paths.dataDir,'/current')
   assert.doesNotMatch(s.renderFirstRunSetup(), /setup-prepare/)
-  s.useSaveSource = async src => { s.config.paths.dataDir = src.dataDir; return true }
-  await s.click('use', args)
-  assert.match(s.renderFirstRunSetup(), /Using the saves in \/source\.[^]*setup-prepare/)
 })
 
 test('preparation blocks path changes and import, while Skip and Finish remain available', async () => {

@@ -121,7 +121,9 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
       resetBinding(state.bindingsState, key)
       bindingsChanged = true
     } else if (Object.hasOwn(state.boot.defaultLaunch, key)) {
-      Object.assign(state.config.launch, { [key]: state.boot.defaultLaunch[key as keyof typeof state.boot.defaultLaunch] })
+      const safeDefault = key === 'useMfgUnlocker' || key === 'ultrawide' ? false : key === 'dlssInt8' ? 'off' : key === 'mfgUnlocker' ? ''
+        : state.boot.defaultLaunch[key as keyof typeof state.boot.defaultLaunch]
+      Object.assign(state.config.launch, { [key]: safeDefault })
       launchChanged = true
     } else if (state.definitions.has(key)) {
       delete state.values[key]

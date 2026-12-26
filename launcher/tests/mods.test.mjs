@@ -26,6 +26,216 @@ function fixture() {
 }
 const inputs = html => html.match(/<input[^>]*>/g) ?? []
 
+test('Rebirth local management ignores legacy folders, remote links and absent VISE; execution remains off', () => {
+  const list = fixture()
+  list.vise = null
+  list.noMods = false // an old or stale status cannot claim execution support
+  list.nativeConsent = { available: false, approved: false, reviewRequired: false }
+  list.updates = { [list.mods[0].path]: { repo: 'other/old', version: '1.0' } }
+  const html = renderMods(list, 'other', false, false, { localOnly: true })
+  assert.match(html, /Native mod loading is not available in this build/)
+  assert.match(html, /&lt;x&gt;&amp;\.asi/)
+  assert.match(html, /data-action="mods-open"[^>]*data-folder="default"/)
+  assert.doesNotMatch(html, /data-action="mods-(browse|clear|link|check)"|other\/a\.dll|other\/old|one\.luau|data-folder="(?:plugins|scripts|extra)"/)
+  const nativeSwitch = inputs(html).find(input => input.includes('Native mods'))
+  assert.ok(nativeSwitch && nativeSwitch.includes('disabled') && !nativeSwitch.includes(' checked'))
+})
+
+test('Rebirth local native execution requires explicit reviewed consent status', () => {
+  const list = fixture()
+  list.mods[0].shadowed = false
+  list.nativeConsent = { available: true, approved: false, reviewRequired: false }
+  const render = () => renderMods(list, 'other', true, false, { localOnly: true })
+  const toggle = () => inputs(render()).find(input => input.includes('Native mods'))
+  assert.ok(toggle() && !toggle().includes('disabled') && !toggle().includes(' checked'))
+  list.nativeConsent.approved = true
+  assert.ok(toggle().includes(' checked'))
+  list.nativeConsent.reviewRequired = true
+  list.nativeConsent.approved = false
+  assert.ok(!toggle().includes(' checked'))
+  assert.match(render(), /data-action="mods-revoke-consent"/)
+  assert.doesNotMatch(render(), /data-action="mods-(link|browse|check)"|data-folder="extra"/)
+})
+
+test('Native consent transient failure is not a claim of an unsupported build', () => {
+  const list = fixture()
+  const render = () => renderMods(list, '', true, false, { localOnly: true })
+  const nativeInput = () => inputs(render()).find(input => input.includes('Native mods'))
+  assert.match(render(), /Status unavailable/)
+  assert.doesNotMatch(render(), /Native mod loading is not available in this build/)
+  assert.ok(nativeInput().includes('disabled') && !nativeInput().includes(' checked'))
+  list.nativeConsentError = 'An operation is in progress <retry>'
+  assert.match(render(), /An operation is in progress &lt;retry&gt;/)
+  assert.match(render(), /Refresh/)
+  assert.doesNotMatch(render(), /Native mod loading is not available in this build|<retry>/)
+  list.nativeConsentLoading = true
+  assert.ok(render().includes(t('Checking…')))
+  assert.ok(nativeInput().includes('disabled'))
+  delete list.nativeConsentLoading
+  delete list.nativeConsentError
+  list.nativeConsent = { available: false, approved: false, reviewRequired: false }
+  assert.match(render(), /Native mod loading is not available in this build/)
+  assert.ok(nativeInput().includes('disabled'))
+})
+
+test('Native consent refresh reports busy read failure, retries once when idle, and never mutates mods', async () => {
+  const { runInNewContext } = await import('node:vm')
+  const { launcherScript, statements } = await import('./launcher-source.mjs')
+  const handler = statements.find(node => node.name?.text === 'refreshMods' &&
+    node.getSourceFile().fileName === 'pages/mods.ts')
+  const calls = [], timers = [], notices = []
+  let busy = true, fail = true
+  const app = {
+    modsRequest: 0, tab: 'Mods', config: { paths: { larpExe: 'install/vodka.exe', modsDir: '' } },
+    mods: { ...fixture(), nativeConsent: { available: true, approved: true, reviewRequired: false } },
+    t, modsLocked: () => busy, setNotice: error => notices.push(error), renderPane() {},
+    setTimeout(callback) { timers.push(callback); return timers.length },
+    async invoke(command) {
+      calls.push(command)
+      if (command === 'list_mods') return fixture()
+      if (command === 'list_mod_profiles') return { active: 'Default', saved: [], pending: false }
+      assert.equal(command, 'native_mod_status')
+      if (fail) throw 'An operation is in progress'
+      return { available: true, approved: true, reviewRequired: false }
+    },
+  }
+  runInNewContext(launcherScript(handler.getText()), app)
+  const pending = app.refreshMods()
+  assert.equal(app.mods.nativeConsent, undefined, 'previous approval is not used while refreshing')
+  assert.equal(app.mods.nativeConsentLoading, true)
+  await pending
+  assert.equal(app.mods.nativeConsent, undefined)
+  assert.equal(app.mods.nativeConsentError, 'An operation is in progress')
+  assert.equal(timers.length, 1)
+  busy = false
+  fail = false
+  await timers.shift()()
+  assert.equal(app.mods.nativeConsent.available, true)
+  assert.equal(app.mods.nativeConsent.approved, true)
+  assert.equal(app.mods.nativeConsentError, undefined)
+  assert.equal(timers.length, 0)
+  assert.ok(calls.every(command => ['list_mods', 'native_mod_status', 'list_mod_profiles'].includes(command)))
+  assert.equal(calls.filter(command => command === 'native_mod_status').length, 2)
+  const html = renderMods(app.mods, '', true, false, { localOnly: true })
+  assert.match(html, /Approved native mods will be loaded on the next Play/)
+  assert.ok(inputs(html).find(input => input.includes('Native mods')).includes(' checked'))
+
+  fail = true
+  await app.refreshMods()
+  assert.equal(timers.length, 1)
+  await timers.shift()()
+  assert.equal(timers.length, 0, 'failed retry does not schedule a polling loop')
+  assert.equal(app.mods.nativeConsent, undefined)
+  busy = true
+  await app.refreshMods()
+  const statusCalls = calls.filter(command => command === 'native_mod_status').length
+  await timers.shift()()
+  assert.equal(calls.filter(command => command === 'native_mod_status').length, statusCalls, 'no retry while busy')
+  busy = false
+  fail = false
+  await app.refreshMods()
+  assert.equal(app.mods.nativeConsentError, undefined, 'manual Refresh recovers after a long operation')
+  assert.equal(app.mods.nativeConsent.available, true)
+  assert.equal(notices.length, 0)
+})
+
+test('Rebirth local VISE renders only advertised local plugins/scripts and respects native consent and locks', () => {
+  const list = fixture()
+  list.vise = { enabled: true, canToggle: true, pluginsDir: 'install/VISE/plugins', scriptsDir: 'install/VISE/scripts',
+    watch: false, plugins: [{ name: 'vise-luau.asi', enabled: true, conflict: false },
+      { name: 'bad<plug>.asi', enabled: false, conflict: true }],
+    scripts: [{ name: 'one.luau', enabled: true, conflict: false }] }
+  list.nativeConsent = { available: true, approved: false, reviewRequired: false }
+  list.mods[0].shadowed = false
+  list.mods[0].viaViceHook = true
+  list.updates = { 'unused': { repo: 'outside/repo', version: '1' } }
+  const html = renderMods(list, 'outside', true, false, { localOnly: true })
+  assert.match(html, /data-folder="plugins"/)
+  assert.match(html, /data-folder="scripts"/)
+  assert.match(html, /bad&lt;plug&gt;\.asi/)
+  assert.match(html, /Scripts require vise-luau\.asi\./)
+  assert.match(html, /one\.luau<\/bdi><small>Inactive<\/small>/)
+  assert.doesNotMatch(html, /VISE and repository downloads|outside\/repo|data-action="mods-(browse|link|check|clear)"|data-folder="extra"/)
+  const switches = inputs(html)
+  const keyed = Object.fromEntries(switches.map(input => [JSON.stringify(JSON.parse(decodeURIComponent(input.match(/data-mod="([^"]+)"/)[1]))), input]))
+  assert.ok(keyed[JSON.stringify({ kind: 'vise' })].includes(' checked'))
+  assert.ok(!keyed[JSON.stringify({ kind: 'vise' })].includes(' disabled'))
+  assert.ok(keyed[JSON.stringify({ kind: 'plugin', name: 'bad<plug>.asi' })].includes(' disabled'))
+  assert.ok(!keyed[JSON.stringify({ kind: 'script', name: 'one.luau' })].includes(' disabled'))
+  assert.ok(inputs(renderMods(list, 'outside', true, true, { localOnly: true })).every(input => input.includes(' disabled')))
+  list.nativeConsent.approved = true
+  assert.match(renderMods(list, '', true, false, { localOnly: true }), /<small>ViceHook<\/small>/)
+  assert.doesNotMatch(renderMods(list, '', true, false, { localOnly: true }), /one\.luau<\/bdi><small>Inactive<\/small>/)
+  list.vise.plugins[0].enabled = false
+  assert.match(renderMods(list, '', true, false, { localOnly: true }), /one\.luau<\/bdi><small>Inactive<\/small>/)
+  list.vise.canToggle = false
+  const blocked = inputs(renderMods(list, '', true, false, { localOnly: true }))
+  for (const label of ['VISE', 'vise-luau.asi', 'one.luau']) {
+    assert.match(blocked.find(input => input.includes('aria-label="' + label + '"')), / disabled/)
+  }
+})
+
+test('Rebirth VISE selections require known local rows and send only fixed IPC fields', async () => {
+  const { runInNewContext } = await import('node:vm')
+  const { launcherScript, statements } = await import('./launcher-source.mjs')
+  const handler = statements.find(node => node.name?.text === 'setMod' &&
+    node.getSourceFile().fileName === 'pages/mods.ts')
+  const calls = []
+  const warnings = []
+  const list = fixture()
+  list.vise = { enabled: false, canToggle: true,
+    plugins: [{ name: 'vise-luau.asi', enabled: false }, { name: 'conflict.asi', enabled: false, conflict: true }],
+    scripts: [{ name: 'one.luau', enabled: true }] }
+  const app = { mods: list, modsRequest: 1, config: { paths: { larpExe: 'install/vodka.exe' } },
+    t, tx: t, esc: String, confirmAction: async (...args) => { warnings.push(args); return true },
+    invoke: async (command, args) => { calls.push([command, { ...args }]) } }
+  runInNewContext(launcherScript(handler.getText()), app)
+  await app.setMod({ kind: 'vise' }, true)
+  await app.setMod({ kind: 'plugin', name: 'vise-luau.asi' }, true)
+  await app.setMod({ kind: 'script', name: 'one.luau' }, false)
+  assert.deepEqual(calls, [
+    ['toggle_vise', { enabled: true }],
+    ['toggle_vise_item', { kind: 'plugin', name: 'vise-luau.asi', enabled: true }],
+    ['toggle_vise_item', { kind: 'script', name: 'one.luau', enabled: false }],
+  ])
+  assert.equal(warnings.length, 2)
+  assert.ok(warnings.every(args => args[1].includes('arbitrary code')))
+  await app.setMod({ kind: 'plugin', name: '../outside.asi' }, true)
+  await app.setMod({ kind: 'plugin', name: 'conflict.asi' }, true)
+  await app.setMod({ kind: 'script', name: 'one.luau' }, true) // unchanged
+  app.mods.vise.canToggle = false
+  await app.setMod({ kind: 'plugin', name: 'vise-luau.asi' }, true)
+  await app.setMod({ kind: 'vise' }, true)
+  assert.equal(calls.length, 3)
+  app.mods.vise.canToggle = true
+  app.confirmAction = async () => false
+  await app.setMod({ kind: 'vise' }, true)
+  assert.equal(calls.length, 3)
+  app.confirmAction = async () => { ++app.modsRequest; return true }
+  await app.setMod({ kind: 'vise' }, true)
+  assert.equal(calls.length, 3)
+})
+
+test('Rebirth Mods opens only known local VISE directories and blocks legacy actions', async () => {
+  const { runInNewContext } = await import('node:vm')
+  const { launcherScript, statements } = await import('./launcher-source.mjs')
+  const handler = statements.find(node => node.name?.text === 'runModAction' &&
+    node.getSourceFile().fileName === 'pages/mods.ts')
+  const list = fixture()
+  const calls = []
+  const app = { mods: list, modsLocked: () => false, invoke: async (command, args) => calls.push([command, { ...args }]) }
+  runInNewContext(launcherScript(handler.getText()), app)
+  for (const kind of ['default', 'plugins', 'scripts', 'extra', 'C:/other']) {
+    await app.runModAction('mods-open', { dataset: { folder: kind } })
+  }
+  await app.runModAction('mods-browse', { dataset: {} })
+  await app.runModAction('mods-link', { dataset: { path: 'external' } })
+  assert.deepEqual(calls, ['default', 'plugins', 'scripts'].map(kind => ['open_mods_folder', { kind }]))
+  app.mods.vise = null
+  await app.runModAction('mods-open', { dataset: { folder: 'plugins' } })
+  assert.equal(calls.length, 3)
+})
+
 test('GitHub actions are separate from switches and only available on managed files', () => {
   const list = fixture()
   const path = list.mods[0].path
@@ -188,7 +398,7 @@ test('only recommend packages needed by the selected GPU and features', () => {
   assert.deepEqual(plan(0x8086, { upscaler: 'xess' }), ['agility', 'sdl', 'xess'])
   assert.deepEqual(plan(0x10de, { upscaler: 'off' }), ['agility', 'sdl'])
   assert.deepEqual(plan(0x10de, { rr: 'on', int8: true, frameWarp: 'on', generation: '3x', unlocker: true }, 'ada'),
-    ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'dlss-latewarp', 'streamline', 'mfg'])
+    ['agility', 'sdl', 'dlss', 'dlss-rr', 'streamline'])
   assert.equal(vendor({ vendorId: 0x1002, gpu: 'NVIDIA' }), 'amd')
   assert.equal(vendor({ gpu: 'Intel Arc' }), 'intel')
   assert.equal(vendor(), 'unknown')
@@ -236,7 +446,7 @@ test('RTX 20/30 load the unlocker only for active DLSS, while INT8 stays availab
   }
 })
 
-test('only the INT8 proxy needs standby packages', () => {
+test('public runtime plans never recommend standby packages for unaudited overrides', () => {
   const fg = ['streamline', 'mfg', 'dlss-int8', 'xess']
   const plan = (arch, overrides, vendorId = 0x10de) => runtimePlan(packages, { vendorId, arch },
     { ...settings, upscaler: 'fsr', unlocker: true, ...overrides }).recommended.map(pkg => pkg.id).filter(id => fg.includes(id))
@@ -247,11 +457,11 @@ test('only the INT8 proxy needs standby packages', () => {
       assert.deepEqual(plan(arch, { generation, customUnlocker: true }), [])
       assert.deepEqual(plan(arch, { generation, neuralRendering: true }), [])
       for (const unlocker of [true, false]) {
-        assert.deepEqual(plan(arch, { generation, int8: true, neuralRendering: true, unlocker }), ['dlss-int8', 'streamline'])
+        assert.deepEqual(plan(arch, { generation, int8: true, neuralRendering: true, unlocker }), [])
       }
     }
     assert.deepEqual(plan(arch, { generation: '2x', generator: 'fsr' }), [])
-    assert.deepEqual(plan(arch, { generation: '2x', neuralRendering: true }), ['streamline', 'mfg'])
+    assert.deepEqual(plan(arch, { generation: '2x', neuralRendering: true }), ['streamline'])
     // Streamline stays out of an XeSS run.
     assert.deepEqual(plan(arch, { generation: '2x', generator: 'xess' }), ['xess'])
   }
@@ -262,10 +472,10 @@ test('only the INT8 proxy needs standby packages', () => {
   assert.deepEqual(plan('ampere', { int8: true }, 0x1002), [])
 })
 
-test('FG package recommendations ignore stale unlocker flags and include INT8 even with FSR upscaling', () => {
+test('FG package recommendations never recommend community hooks, including with FSR upscaling', () => {
   for (const [arch, generation, int8, extra] of [
-    ['ada', '2x', false, []], ['ada', '3x', false, ['mfg']], ['blackwell', '4x', false, []],
-    ['ampere', '2x', true, ['dlss-int8']], ['turing', '2x', false, ['mfg']],
+    ['ada', '2x', false, []], ['ada', '3x', false, []], ['blackwell', '4x', false, []],
+    ['ampere', '2x', true, []], ['turing', '2x', false, []],
   ]) {
     const gpu = { arch, vendorId: 0x10de }
     const plan = runtimePlan(packages, gpu, { ...settings, upscaler: 'fsr', generation, int8, unlocker: true })

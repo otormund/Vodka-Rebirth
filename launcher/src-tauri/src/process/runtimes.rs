@@ -4,7 +4,7 @@ pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
     config::validate_path("larpExe", exe)?;
     Ok(exe
         .parent()
-        .context("The VODKA executable needs a parent directory")?
+        .context("The Vodka Rebirth executable needs a parent directory")?
         .to_owned())
 }
 
@@ -125,9 +125,13 @@ pub(super) fn resolve_mfg_unlocker(
     launch: &config::LaunchOptions,
     runtime: DlssFg,
 ) -> Result<Option<PathBuf>> {
-    let _ = (root, game_dir, launch);
-    if runtime == DlssFg::Unlocker { anyhow::bail!("Third-party MFG unlockers are disabled until independently reviewed for Rebirth"); }
-    Ok(None)
+    let _ = game_dir;
+    if runtime != DlssFg::Unlocker { return Ok(None); }
+    ensure!(launch.mfg_unlocker.as_os_str().is_empty(), "Use the installed MFG runtime, not a custom DLL path");
+    let path=root.join("mfg/MFGUnlocker.dll");
+    crate::rebirth::check(&path)?;
+    ensure!(path.is_file(), "Install or repair MFG Unlocker through System");
+    Ok(Some(path))
 }
 
 /// The MFG Unlocker's overlay settings, beside the working directory.

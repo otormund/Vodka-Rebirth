@@ -1,3 +1,4 @@
+import { messageCatalogKey } from '../src/i18n.ts'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readdirSync, readFileSync } from 'node:fs'
@@ -36,6 +37,9 @@ function fixture(storage = new Map()) {
       switch (command) {
         case 'runtime_status':
           return { packages: [{ id: 'dlss', status: 'Missing' }], mismatch: args.larpExe === old ? s.offer : null }
+        case 'launch_readiness':
+          assert.equal(args.larpExe, bundled)
+          return // The selected bundled core has an authenticated pair and verified inventory.
         case 'check_path': return
         case 'save_config':
           assert.equal(s.config.paths.larpExe, old)
@@ -74,6 +78,7 @@ test('startup publishes both paths before automatic installs, switch commits onl
   assert.equal(s.host.hidden, true)
   assert.equal(s.setupChecks[0].detail, bundled)
   assert.equal(s.pathStates.larpExe.state, 'ok')
+  assert.equal(s.calls.filter(x => x === 'launch_readiness').length, 1)
   assert.equal(s.runtimesChecked, true)
   assert.equal(s.automaticRuntimeIds('startup', s, s.packages).length, 1)
   assert.equal(s.calls.filter(x => x === 'save_config').length, 1)
@@ -121,7 +126,7 @@ test('all launcher catalogs cover the native navigation and pairing messages', a
   const hint = native.match(/"(The selected vodka\.exe is from an older release[^"]+)"/)[1]
   for (const file of files) {
     const { default: catalog } = await import(new URL(file, dir))
-    assert.ok(catalog[hint]?.includes('--console'), file)
+    assert.ok(catalog[messageCatalogKey(hint)]?.includes('--console'), file)
     for (const message of [
       'Check the VODKA core in Settings → Launcher → Folders.',
       'That is the launcher itself. Check the VODKA core in Settings → Launcher → Folders.',

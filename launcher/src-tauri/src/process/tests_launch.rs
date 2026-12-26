@@ -145,7 +145,7 @@ isolated_launch_test!(title_executable_is_never_the_runner_for_play_or_preparati
     cfg.paths.larp_exe = title.clone();
     assert!(!config::migrate_core_exe(&mut cfg.paths, Some(&folder)));
     assert_eq!(cfg.paths.larp_exe, title);
-    let message = "Check the VODKA core in Settings → Launcher → Folders.";
+    let message = "Check the Vodka Rebirth core in Settings → Launcher → Folders.";
     assert!(runtime_dir(&title).is_err());
     for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
         let err = prepare_command(&cfg, root, kind).unwrap_err();
@@ -334,6 +334,7 @@ isolated_launch_test!(balanced_matches_play_manifest_inputs_without_play_side_ef
         &cfg,
         &[
             "LARP_RT",
+            "LARP_NO_MODS",
             "LARP_ULTRAWIDE",
             "LARP_DLSS_PATH",
             "LARP_FSR_PATH",
@@ -353,6 +354,8 @@ isolated_launch_test!(balanced_matches_play_manifest_inputs_without_play_side_ef
     }
     cfg.paths.mods_dir = root.join("mods");
     fs::create_dir(&cfg.paths.mods_dir).unwrap();
+    // Exercise legacy dry-run planning explicitly, not the public spawn gate.
+    cfg.launch.disable_native_mods = false;
     cfg.launch.dlss_int8 = "m-int8".into();
     cfg.launch.resolution = "1920x1080".into();
     cfg.launch.ultrawide = true;
@@ -567,7 +570,7 @@ isolated_launch_test!(ada_uses_only_one_ngx_hook_when_int8_upscaling_is_selected
             assert!(child_env(&child, "LARP_DLSS_INT8").is_some());
             assert!(child_env(&child, "LARP_DLSS_INT8_FG").is_none());
         } else {
-            assert!(prepared.unwrap_err().to_string().contains("disabled"));
+            assert!(prepared.unwrap_err().to_string().contains("custom DLL path"));
         }
     }
 });
@@ -614,65 +617,99 @@ isolated_launch_test!(int8_frame_generation_is_independent_of_the_unlocker_toggl
 });
 
 // Both launch kinds must agree on the saved selection.
-isolated_launch_test!(play_rejects_and_preparation_omits_the_disabled_unlocker, |root| {
-    let mut cfg = shader_config(root);
-    cfg.launch.prepare_mode = "balanced".into();
-    for (dir, file) in [
-        ("mfg", "MFGUnlocker.dll"),
-        ("streamline", "sl.interposer.dll"),
-    ] {
+isolated_launch_test!(public_play_plans_only_selected_compatible_canonical_mfg_and_prepare_omits_it, |root| {
+    let mut cfg=shader_config(root);
+    cfg.launch.prepare_mode="balanced".into();
+    let mfg=root.join("mfg/MFGUnlocker.dll");
+    for (dir,file) in [("mfg","MFGUnlocker.dll"),("streamline","sl.interposer.dll")] {
         fs::create_dir(root.join(dir)).unwrap();
-        fs::write(root.join(dir).join(file), b"marker").unwrap();
+        // A planning marker is deliberately NOT a verified runtime.
+        fs::write(root.join(dir).join(file),b"marker").unwrap();
     }
-    type Arch = fn() -> Option<String>;
-    let older: [Arch; 2] = [|| Some("turing".into()), || Some("ampere".into())];
-    let others: [Arch; 4] = [
-        || Some("ada".into()),
-        || Some("blackwell".into()),
-        || Some("unknown".into()),
-        || None,
+    type Arch=fn()->Option<String>;
+    let arches:[(&str,Arch,bool,bool);6]=[
+        ("turing",||Some("turing".into()),true,true),
+        ("ampere",||Some("ampere".into()),true,true),
+        ("ada",||Some("ada".into()),false,true),
+        ("blackwell",||Some("blackwell".into()),false,false),
+        ("unknown",||Some("unknown".into()),false,false),
+        ("non NVIDIA",||None,false,false),
     ];
-    cfg.launch.use_mfg_unlocker = true; // Unvalidated selection: Play fails closed; preparation never loads MFG.
-    for (neural, generator, mult, ready) in [
-        ("off", "default", "off", false),
-        ("off", "dlss", "off", false),
-        ("off", "fsr", "2x", false),
-        ("off", "default", "2x", true),
-        ("on", "default", "off", false),
-        ("on", "fsr", "2x", false),
-        // The player saved DLSS frame generation and was warned about openNR.
-        ("on", "dlss", "2x", true),
+    for (generator,mult) in [
+        ("default","off"),("dlss","off"),("fsr","2x"),("xess","2x"),
+        ("default","2x"),("dlss","2x"),("dlss","3x"),("dlss","4x"),
     ] {
-        settings::save(
-            &cfg.paths.data_dir,
-            &Values::from([
-                ("neural_rendering".into(), neural.into()),
-                ("frame_generator".into(), generator.into()),
-                ("frame_generation".into(), mult.into()),
-            ]),
-        )
-        .unwrap();
-        for kind in [Kind::Play, Kind::Shaders] {
-            let label = format!("{neural} {generator} {mult} {kind:?}");
-            for arch in older {
-                let result = prepare_command_for_gpu(&cfg, root, kind, None, arch);
-                if ready && kind == Kind::Play {
-                    assert!(result.unwrap_err().to_string().contains("disabled"), "{label}");
-                } else {
-                    let child = result.unwrap();
-                    assert!(child_env(&child, "LARP_MFG_UNLOCKER").is_none(), "{label}");
-                    assert!(child_env(&child, "LARP_DLSS_INT8_FG").is_none());
+        let effective=Values::from([
+            ("frame_generator".into(),generator.into()),
+            ("frame_generation".into(),mult.into()),
+        ]);
+        for enabled in [false,true] {
+            cfg.launch.use_mfg_unlocker=enabled;
+            for kind in [Kind::Play,Kind::Shaders] {
+                for (arch,probe,support_2x,support_multi) in arches {
+                    let expected=enabled&&kind==Kind::Play&&matches!(generator,"default"|"dlss")
+                        && match mult {"2x"=>support_2x,"3x"|"4x"=>support_multi,_=>false};
+                    let child=prepare_public_command_for_gpu(&cfg,root,kind,&effective,probe).unwrap();
+                    let label=format!("{arch} {generator} {mult} {kind:?} selected={enabled}");
+                    assert_eq!(child_env(&child,"LARP_MFG_UNLOCKER"),expected.then_some(mfg.as_os_str()),"{label}");
+                    assert_eq!(child_env(&child,"REBIRTH_COMMUNITY_MFG_MULTIPLIER"),
+                        expected.then_some(std::ffi::OsStr::new(mult.trim_end_matches('x'))),"{label}");
+                    assert!(child_env(&child,"LARP_DLSS_INT8_FG").is_none(),"{label}");
+                    assert!(child_env(&child,"LARP_FRAME_GENERATION").is_none(),"no graphics/F10 override");
                 }
-            }
-            for arch in others {
-                let child = prepare_command_for_gpu(&cfg, root, kind, None, arch).unwrap();
-                assert!(child_env(&child, "LARP_MFG_UNLOCKER").is_none(), "{label}");
-                assert!(child_env(&child, "LARP_STREAMLINE_DIR").is_some());
             }
         }
     }
+    let active=Values::from([("frame_generator".into(),"dlss".into()),("frame_generation".into(),"3x".into())]);
+    cfg.launch.use_mfg_unlocker=true;
+    let mut child=prepare_public_command_for_gpu(&cfg,root,Kind::Play,&active,||Some("ada".into())).unwrap();
+    assert_eq!(child_env(&child,"LARP_MFG_UNLOCKER"),Some(mfg.as_os_str()));
+    // A marker at the correct name is enough to plan, never enough to spawn:
+    // the real public sanitizer must refuse its invalid catalog bytes.
+    let error=public_launch::sanitize_command(&mut child,root.parent().unwrap(),Kind::Play,None,None).unwrap_err();
+    assert!(format!("{error:#}").contains("Invalid installed runtime size"));
+    fs::remove_file(&mfg).unwrap(); // Only this owned fixture marker.
+    assert!(prepare_public_command_for_gpu(&cfg,root,Kind::Play,&active,||Some("ada".into())).unwrap_err()
+        .to_string().contains("Install or repair MFG Unlocker"));
+    let prepared=prepare_public_command_for_gpu(&cfg,root,Kind::Shaders,&active,||Some("ada".into())).unwrap();
+    assert!(child_env(&prepared,"LARP_MFG_UNLOCKER").is_none());
+    cfg.launch.use_mfg_unlocker=false;
+    let disabled=prepare_public_command_for_gpu(&cfg,root,Kind::Play,&active,||Some("ada".into())).unwrap();
+    assert!(child_env(&disabled,"LARP_MFG_UNLOCKER").is_none());
+    assert!(!root.join(MFG_UI_INI).exists());
 });
-
+isolated_launch_test!(public_int8_fg_hook_requires_an_explicit_active_dlss_request, |root| {
+    let mut cfg=shader_config(root);
+    cfg.launch.prepare_mode="balanced".into();
+    cfg.launch.dlss_int8="m-int8".into();
+    for (dir,file) in [("dlss-int8","dlssg_sm86.dll"),("streamline","sl.interposer.dll")] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join(file),b"planner marker").unwrap();
+    }
+    for (generator,mult,fg) in [
+        ("default","off",false),("dlss","off",false),("fsr","2x",false),
+        ("xess","2x",false),("default","2x",true),("dlss","2x",true),
+        ("dlss","3x",true),("dlss","4x",true),
+    ] {
+        let effective=Values::from([
+            ("frame_generator".into(),generator.into()),("frame_generation".into(),mult.into())
+        ]);
+        let older:[fn()->Option<String>;2]=[||Some("turing".into()),||Some("ampere".into())];
+        for probe in older {
+            let child=prepare_public_command_for_gpu(&cfg,root,Kind::Play,&effective,probe).unwrap();
+            assert_eq!(child_env(&child,"LARP_DLSS_INT8"),Some(std::ffi::OsStr::new("m-int8")));
+            assert_eq!(child_env(&child,"LARP_DLSS_INT8_DIR"),Some(root.join("dlss-int8").as_os_str()));
+            assert_eq!(child_env(&child,"LARP_DLSS_INT8_FG"),fg.then_some(std::ffi::OsStr::new("1")),"{generator} {mult}");
+            assert!(child_env(&child,"LARP_MFG_UNLOCKER").is_none());
+            let prepare=prepare_public_command_for_gpu(&cfg,root,Kind::Shaders,&effective,probe).unwrap();
+            assert!(child_env(&prepare,"LARP_DLSS_INT8").is_none());
+            assert!(child_env(&prepare,"LARP_DLSS_INT8_FG").is_none());
+        }
+        let ada=prepare_public_command_for_gpu(&cfg,root,Kind::Play,&effective,||Some("ada".into())).unwrap();
+        assert!(child_env(&ada,"LARP_DLSS_INT8").is_none());
+        assert!(child_env(&ada,"LARP_DLSS_INT8_FG").is_none());
+    }
+});
 /// Linux passes the launcher's own environment on, so a variable can start
 /// XeSS whatever the settings say. No DLSS hook may load beside it.
 #[test]
@@ -779,7 +816,7 @@ fn mfg_first_launch_menu_is_marked_seen() {
 }
 
 #[test]
-fn mfg_unlocker_is_not_resolved_even_with_a_legacy_opt_in() {
+fn mfg_unlocker_only_resolves_the_original_canonical_installed_package() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("bin");
     let game = temp.path().join("game");
@@ -789,7 +826,7 @@ fn mfg_unlocker_is_not_resolved_even_with_a_legacy_opt_in() {
 
     let mut launch = config::LaunchOptions::default();
     assert!(!launch.use_mfg_unlocker);
-    launch.use_mfg_unlocker = true; // Even a stale, explicit opt-in cannot resolve an external DLL.
+    launch.use_mfg_unlocker = true; // Explicit opt-in uses only the canonical installed DLL.
     let resolve =
         |launch: &config::LaunchOptions, streamline, arch: Option<&str>, generator: &str, mult: &str| {
             let saved = Values::from([
@@ -817,7 +854,7 @@ fn mfg_unlocker_is_not_resolved_even_with_a_legacy_opt_in() {
     ] {
         let result = resolve(&launch, true, Some(arch), "dlss", mult);
         if expected {
-            assert!(result.unwrap_err().to_string().contains("disabled"), "{arch} {mult}");
+            assert_eq!(result.unwrap(), Some(mfg.clone()), "{arch} {mult}");
         } else {
             assert_eq!(result.unwrap(), None, "{arch} {mult}");
         }
@@ -1050,7 +1087,6 @@ fn unmanaged_larp_overrides_pass_through() {
         "LARP_RT_FAST_TRACE",
         "LARP_SLFG_NO_CAMERA",
         "LARP_SHADER_OPT",
-        "LARP_NO_MODS",
         "LARP_WARP",
         "LARP_D3D12_DRED",
     ] {
@@ -1062,6 +1098,7 @@ fn unmanaged_larp_overrides_pass_through() {
     // (a managed key matches whatever case the variable was set in)
     assert!(is_managed_larp_env("LARP_RESOLUTION"));
     assert!(is_managed_larp_env("LARP_CACHE_DIR"));
+    assert!(is_managed_larp_env("LARP_NO_MODS"));
 }
 
 isolated_launch_test!(unreadable_mfg_settings_are_left_alone, |root| {

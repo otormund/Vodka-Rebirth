@@ -9,6 +9,7 @@ pub mod prompts;
 pub mod settings;
 pub mod sgd5;
 pub mod subrender;
+pub mod title_identity;
 
 /// A single machine-code patch within a known build image.
 #[derive(Debug, Clone, Copy)]
@@ -40,9 +41,9 @@ pub struct KnownBuild {
 
 /// Builds for which we have checked denoiser offsets.
 pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
-    title_id: 0x7952_987A,
+    title_id: title_identity::TITLE_ID,
     label: "Series X 1.0.2.1",
-    blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    blake3: title_identity::SUPPORTED_BLAKE3,
     key_prompts: prompts::HookOffsets {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
         string_assign: prompts::CodeOffset(0xeb_ba60),

@@ -1,6 +1,7 @@
 import { t } from './i18n'
+import { setNotice } from './feedback'
 import { flushSettingWrites, forkDefaultProfile, saveConfig } from './persistence'
-import { dlssFgStackState, isNvidiaGpu, settingValue } from './render'
+import { dlssFgStackState, frameGenerationOptions, isNvidiaGpu, settingValue } from './render'
 import { state } from './state'
 import type { LaunchOptions, Values } from './types'
 import { views } from './views'
@@ -148,16 +149,17 @@ export function presetOverrides() {
 }
 
 export function smartFrameGeneration(enabled = true): GraphicsPreset {
-  // Keep the saved unlocker preference for the next DLSS launch.
+  // Do not rewrite a legacy unlocker preference when choosing native FG.
   if (!enabled) return { launch: {}, settings: { frame_generation: 'default' } }
-  const multiplier = state.config.linux?.pins.frame_generation ?? '2x'
-  const { provider, streamlineReady, mfgReady } = dlssFgStackState(multiplier, 'dlss')
-  // Never trade away the player's neural rendering preference in an automatic preset.
-  const unlock = provider === 'unlocker' && streamlineReady && mfgReady && settingValue('neural_rendering') !== 'on'
-  const dlss = streamlineReady && (provider === 'native' || provider === 'int8' || unlock)
+  const native = dlssFgStackState('2x', 'dlss')
+  const dlss = native.provider === 'native' && native.streamlineReady
+  const generator = dlss ? 'dlss' : 'fsr'
+  if (!frameGenerationOptions(generator).some(option => option.value === '2x' && !option.disabled)) {
+    return { launch: {}, settings: {} }
+  }
   return {
-    launch: { useMfgUnlocker: unlock },
-    settings: { frame_generator: dlss ? 'dlss' : 'fsr', frame_generation: '2x' },
+    launch: {},
+    settings: { frame_generator: generator, frame_generation: '2x' },
   }
 }
 
@@ -190,9 +192,26 @@ export function needsMoreVram(id: string): boolean {
   return id === 'ps5-pro' && bytes != null && bytes > 0 && bytes < 11.5 * 2 ** 30
 }
 
+export function presetFrameGenerationAllowed(settings: Values, notify = true): boolean {
+  if (!Object.hasOwn(settings, 'frame_generation') && !Object.hasOwn(settings, 'frame_generator')) return true
+  const multiplier = settings.frame_generation ?? settingValue('frame_generation')
+  const generator = settings.frame_generator ?? settingValue('frame_generator', 'saved')
+  const available = frameGenerationOptions(generator).some(o => (o.value === multiplier || o.matches?.includes(multiplier)) && !o.disabled)
+  if (!available && notify) setNotice(t('Frame generation option unavailable for this hardware or verified runtime.'), true)
+  return available
+}
+
 export function applyPreset({ launch, settings }: GraphicsPreset, label?: string): void {
-  if (Object.keys(launch).length) {
-    Object.assign(state.config.launch, launch)
+  if (!presetFrameGenerationAllowed(settings)) return
+  // Older snapshots must not re-enable an external launch hook.
+  const safeLaunch = { ...launch }
+  delete safeLaunch.useMfgUnlocker
+  delete safeLaunch.mfgUnlocker
+  // The explicit VRAM Trim action may safely turn a saved INT8 override off.
+  if (safeLaunch.dlssInt8 !== 'off') delete safeLaunch.dlssInt8
+  delete safeLaunch.ultrawide
+  if (Object.keys(safeLaunch).length) {
+    Object.assign(state.config.launch, safeLaunch)
     void saveConfig(Object.keys(settings).length ? undefined : label).catch(() => undefined) // saveConfig reports the error.
   }
   void applyPresetSettings(settings, label)
@@ -260,7 +279,7 @@ export function customPreset(): GraphicsPreset | undefined {
   const key = mixKey()
   try {
     const saved = JSON.parse(sessionMixes.get(key) ?? localStorage.getItem(key) ?? 'null')
-    if (typeof saved?.launch?.useMfgUnlocker !== 'boolean' || !saved.settings) return
+    if (!saved?.launch || !saved.settings) return
     // Only restore keys still owned by a tier, excluding current Linux pins.
     const settings: Values = {}
     for (const name of Object.keys(graphicsPresets()[0].settings)) {
@@ -269,7 +288,8 @@ export function customPreset(): GraphicsPreset | undefined {
       if (typeof value !== 'string' || !value || /[\r\n\0]/.test(value)) return
       settings[name] = value
     }
-    return { launch: { useMfgUnlocker: saved.launch.useMfgUnlocker }, settings }
+    // Do not restore old community unlocker flags from a custom snapshot.
+    return { launch: {}, settings }
   } catch {
     return undefined
   }
@@ -277,6 +297,7 @@ export function customPreset(): GraphicsPreset | undefined {
 
 export function applyWithUndo(edit: GraphicsPreset, label: string, tier?: string): void {
   if (state.hardwarePending || !state.settingsLoaded || state.editingProfile) return
+  if (!presetFrameGenerationAllowed(edit.settings)) return
   const undo = presetUndo(edit)
   const id = tier ?? presetHistory()?.id ?? graphicsPresets().find(matchesPreset)?.id
   const leavingCustom = tier && !graphicsPresets().some(matchesPreset)
@@ -326,6 +347,7 @@ export function undoGraphicsPreset(): void {
   const entry = presetHistory()
   if (!entry?.undo || state.editingProfile) return
   for (const key of presetOverrides()) delete entry.undo.settings[key]
+  if (!presetFrameGenerationAllowed(entry.undo.settings)) return
   applyPreset(entry.undo, t('Undo'))
   entry.undo = undefined
   views.refreshSettingsViewPreservingFocus()

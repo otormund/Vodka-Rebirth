@@ -76,6 +76,12 @@ pub(super) fn planned(
     planned_with_writes(ctx, config, root, kind, translate, true)
 }
 
+pub(super) fn planned_public(ctx: &LaunchContext, config: &Config, root: &Path, kind: Kind, effective: &Values) -> Result<Command> {
+    let mut child = build_public(ctx,config,root,kind,effective,crate::displays::output(config))?;
+    append_action_args(&mut child,config,kind,false);
+    Ok(child)
+}
+
 fn planned_with_writes(
     ctx: &LaunchContext,
     config: &Config,
