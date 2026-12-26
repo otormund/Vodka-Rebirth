@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.0.1 - Initial Vodka Rebirth development baseline (unreleased)
+## 0.0.1 - Initial Vodka Rebirth release
 
-Vodka Rebirth is an independent continuation of VODKA 0.9.2, focused on performance, graphical fidelity, modern rendering technology, memory management, stability and hardware compatibility. This is the first Rebirth version, not an upstream VODKA release. The changes below describe the source, internal playtests and local paired QA builds; no distributable release has yet been validated or published.
+Vodka Rebirth is an independent continuation of VODKA 0.9.2, focused on performance, graphical fidelity, modern rendering technology, memory management, stability and hardware compatibility. This is the first Rebirth version, not an upstream VODKA release. See the [Windows installation guide](README.md#install-on-windows) for setup. The notes below include experimental features and development tests. Full installation, update and gameplay validation remains pending.
 
 ### Rendering and presentation
 

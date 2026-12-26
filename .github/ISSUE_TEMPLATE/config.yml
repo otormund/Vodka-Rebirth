@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Questions and help
-    url: https://fluxer.gg/KWtkSeP9
-    about: Setup questions and quick help on the VODKA Fluxer server.
-  - name: Experimental Linux setup
-    url: https://github.com/skuza-oss/vodka/blob/main/linux/README.md
-    about: Run the portable build with Proton or Wine and check the required files.
+  - name: Windows installation and troubleshooting
+    url: https://github.com/otormund/Vodka-Rebirth#install-on-windows
+    about: Install the signed package or resolve common bootstrap errors.
+  - name: Existing Vodka Rebirth issues
+    url: https://github.com/otormund/Vodka-Rebirth/issues
+    about: Look for known issues and workarounds before opening a report.

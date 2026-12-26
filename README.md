@@ -2,6 +2,8 @@
 
 Vodka Rebirth is an independent continuation of **VODKA 0.9.2**, focused on advancing the port's rendering technology, performance, graphical fidelity and stability on Windows. The project aims to scale across different hardware configurations, from memory-constrained systems to high-end GPUs. It is not just a low-spec optimization fork.
 
+[Install on Windows](#install-on-windows) · [Installation troubleshooting](#installation-troubleshooting)
+
 ## Vision
 
 Our development priorities are:
@@ -15,19 +17,45 @@ Our development priorities are:
 
 These are development goals, not a list of features guaranteed to work in the current build. Direct3D 12 is the current rendering API.
 
-## v0.0.1 development status
+## v0.0.1 compatibility
 
-**v0.0.1 is in development and has not been released.** Rebirth has its own versioning, application identity and isolated installation. A local paired QA build has started Play and shader preparation on an RTX 4050 Laptop GPU; final in-world gameplay, shutdown, warm-start, package and update validation are still pending. Public Play and shader preparation require an authenticated paired launcher/core installation and matching replacement-shader inventory. Development builds are not public release packages.
-
-The launcher has a separate Blood Orange visual identity, Rebirth repository and community links, runtime management, local save import and diagnostics. A local paired QA build with the restored Mods/VISE controls has been deployed for testing; native-mod permission availability was confirmed after the launcher returned to idle. This is not evidence that a mod works in the game. The installed VISE QA candidate passed 561 frontend and 856 native tests. A subsequent source-only full frontend suite passed 565 tests. Subsequent scoped regression suites cover the Mods status fix, restored built-in Ultrawide, manual NV Profile review, dedicated data/cache folders and local benchmark package verification. These latest source changes still require an integrated build and real-use checks. Automated and synthetic tests are not proof of gameplay compatibility, FPS gains, a lower VRAM minimum or physical controller support. See the [changelog](CHANGELOG.md) for implemented changes and remaining validation.
+Check [Releases](https://github.com/otormund/Vodka-Rebirth/releases) for availability and the [changelog](CHANGELOG.md) for features and known limitations. This early version still needs broader hardware and gameplay testing.
 
 VODKA documented Windows 10/11 x64, an x86-64-v3 CPU with AVX2, and a Direct3D 12 GPU (NVIDIA RTX or AMD RDNA 2 and newer) with at least 8 GB of VRAM. These are **upstream requirements**, not a Rebirth compatibility guarantee. GPUs with 6 GB of VRAM are a profiling target, not a supported minimum.
 
-## Intended public release workflow
+## Install on Windows
 
-Once v0.0.1 is validated and published, use Rebirth's own authenticated release package from its repository. A clean Rebirth installation will use its own application data, settings, profiles, saves and caches, rather than replacing another VODKA/LMB installation. The verified updater will use Rebirth's own GitHub Releases, not the legacy VODKA update feed; the owner-interactive encrypted-key preparation and offline signer are implemented, but the production key and real signed release/update validation are still pending.
+### First installation
 
-The current launcher implements the following workflow for a paired installation:
+1. Open [Vodka Rebirth Releases](https://github.com/otormund/Vodka-Rebirth/releases). Choose a published stable release and expand **Assets**. If no stable release is listed, the installer cannot complete a new installation.
+2. Download **`Vodka-Rebirth-Installer.zip`** and choose **Extract All** in Windows. Open the extracted folder. If the installer ZIP is unavailable, download the three files below individually from the same release. Keep all three together with their original names.
+
+   | File | Purpose |
+   | --- | --- |
+   | `vodka-rebirth-bootstrap.exe` | Installer to run |
+   | `rebirth-bootstrap.json` | Identifies the release and expected installer |
+   | `rebirth-bootstrap.sig` | Signature for the installer manifest |
+
+3. Run `vodka-rebirth-bootstrap.exe` from the extracted folder. Confirm installation of the bootstrap for your Windows account. When prompted, confirm the version to download from GitHub. Internet access is required.
+4. Wait for the launcher to open, then follow [First launch](#first-launch). Keep your existing game installation separate. Rebirth does not include game files.
+
+### How signatures and updates work
+
+The maintainer signs two manifests. The bootstrap checks the installer manifest and executable, then downloads `rebirth-update.json`, `rebirth-update.sig` and `vodka-rebirth-win64.zip` for the exact release. It verifies the update manifest and package before installing the launcher, core and replacement shaders together. The installation receipt lets Rebirth recognize that installation on later launches.
+
+**You do not need a signing key or password.** Extracting the ZIP manually skips creation of the installation receipt. GitHub's **Source code** archives are for developers.
+
+When the launcher offers an update, close the game and choose **Update** to approve it. Keep the existing installation and receipt together. Do not manually replace individual executables.
+
+### Installation troubleshooting
+
+| Message or symptom | What to do |
+| --- | --- |
+| Missing bootstrap files or signature mismatch | Stop and download the three bootstrap files again from the same official release. Check for renamed files and mixed versions. |
+| `GitHub release metadata returned HTTP 404 Not Found` | Check that the exact tag, such as `v0.0.1`, has a publicly accessible release. A tag alone or a draft is insufficient. If the release was withdrawn, download all three files from an available stable release. |
+| `Rebirth install is occupied without a signed receipt` | Close the game and launcher. Open `%LOCALAPPDATA%\app.otormund.vodkarebirth` in File Explorer. If `install` belongs to an old test or manual installation, rename only that folder to an unused backup name such as `install-backup`. Keep `data`, `cache`, `updates` and any custom folders intact. Retry the bootstrap. Keep the backup until you have checked your files and settings. If you previously installed a signed release, preserve the installation and seek support before moving anything. |
+
+### First launch
 
 1. Select your own legitimate compatible game installation in the launcher. Game assets are not supplied.
 2. Open **System > Runtimes** and use **Install** or **Repair** on individual components as needed. Official and experimental runtimes are separate; each transfer is manually confirmed after reviewing the source and license. Experimental packages can also be imported from an explicitly selected local folder. No runtime is downloaded automatically.
@@ -131,7 +159,7 @@ cargo build --locked --offline --release -j 3 -p larp --bin vodka
 
 The executable is `target/release/vodka.exe`. Here `--release` selects the optimized Cargo profile; it does not create or publish a Rebirth release. For a debug build, omit `--release` (output: `target/debug/vodka.exe`).
 
-For the future signed public release, the author-only core recipe is separate. It has passed offline synthetic tests, but has not yet produced a public release. The reviewed author checkout must be clean, at the neutral path `C:\RebirthRelease\Vodka-Rebirth` on the Windows system drive, and contain the configured public signing key. The author supplies the exact reviewed full commit and the same paired build ID as the launcher. The read-only preflight is:
+The signed public release uses a separate author-only core recipe. The reviewed author checkout must be clean, at the neutral path `C:\RebirthRelease\Vodka-Rebirth` on the Windows system drive, and contain the configured public signing key. The author supplies the exact reviewed full commit and the same paired build ID as the launcher. The read-only preflight is:
 
 ~~~powershell
 $reviewedCommit = (git rev-parse HEAD).Trim()
@@ -193,6 +221,8 @@ Output: `target/release/vodka-playtest.exe`. Plan is an inspection step, not a g
 Actual internal testing requires additional approved local inputs: the exact verified runner and matching replacement shader pack, the pinned D3D12 Agility runtime and license, the wrapper's verified vendor runtime sidecars and private cache seed, a fresh isolated Rebirth profile, and your own legitimate compatible game installation. Those runtime prerequisites and game assets are not supplied by the source build. If an input is unavailable or a hash does not match, stop rather than bypassing verification, downloading arbitrary DLLs, or using the old updater.
 
 Review the Plan, StageOnly and Verify actions of the playtest wrapper before any separate explicit local-risk test. The internal runner uses a private test profile, disables ordinary mod loading and stages no optional mods. A normal Windows process is not a security sandbox; GPU vendor runtimes may use their own system caches or networking. Do not run it against a primary game save or overwrite another port's installation.
+
+For help, [search existing issues](https://github.com/otormund/Vodka-Rebirth/issues) or [report a problem](https://github.com/otormund/Vodka-Rebirth/issues/new/choose).
 
 ## Development and contribution
 
