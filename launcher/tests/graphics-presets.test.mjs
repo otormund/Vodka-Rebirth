@@ -9,7 +9,7 @@ import { defaultUpscalerMode, launchFields, outputSize, segmentedTitleControls }
 const source = modules.find(m => m.fileName === 'graphics-presets.ts')
 const names = ['officialRuntimeOffer','runtimeInstallStatus', 'runtimePercent', 'drawRuntimeProgress', 'frameGenProvider', 'warnNeuralRendering', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'selectedFrameGenProvider', 'neuralRenderingWarning', 'settingValue', 'dlssFgStackState', 'renderPresetRow', 'graphicsSummary',
   'presetControls', 'verdict', 'renderGraphicsTop', 'showPreset', 'focusRow', 'runAction',
-  'applySetupFix', 'recommendedPreset', 'frameGenerationOptions', 'frameGeneratorOptions', 'frameGeneratorNotes', 'selectedRuntimes', 'runtimePlan', 'vendor', 'isTitleModified',
+  'applySetupFix', 'recommendedPreset', 'frameGenerationOptions', 'frameGeneratorOptions', 'frameGeneratorNotes', 'selectedRuntimes', 'runtimePlan', 'recommendedUpscaler', 'vendor', 'isTitleModified',
   'renderConsoleProfileControl', 'renderChoices', 'renderSegmentedHtml', 'renderLaunchFieldRow', 'fields',
   'displayChoice', 'isAutoDefault', 'defaultChoiceLabel', 'renderPlayProfiles', 'renderDlssRuntimeCallouts', 'defaultResolutionLabel', 'formatChoiceLabel']
 const nodes = [
@@ -568,6 +568,69 @@ test('experimental reset keeps curated Pro controls and staged runtimes out of l
   }
 })
 
+test('a saved unsupported DLSS selection is visible and clearable, not relabeled Auto', () => {
+  const app = fixture('rdna3')
+  app.values.upscaler = 'dlss'
+  app.packages = ['dlss', 'fsr'].map(id => ({ id, status: 'Missing' }))
+  const html = app.renderSegmentedHtml('setting', 'upscaler', app.settingValue('upscaler'), segmentedTitleControls.upscaler)
+  assert.match(html, /data-seg-value="dlss"\s+aria-checked="true"[^>]* disabled/)
+  assert.match(html, /data-seg-value="default"\s+aria-checked="false"[^>]*tabindex="0"/)
+  assert.match(html, /data-seg-value="fsr"\s+aria-checked="false"/)
+  assert.equal(app.values.upscaler, 'dlss')
+  assert.equal(app.writes.length, 0)
+  assert.equal(app.renderDlssRuntimeCallouts(), '')
+  assert.match(app.graphicsSummary(), /DLSS.*Not supported on this GPU/)
+})
+
+test('Play graphics summary distinguishes Auto request from a chosen upscaler', () => {
+  for (const arch of ['ada', 'rdna3']) {
+    const app = fixture(arch)
+    app.values.upscaler_mode = 'quality'
+    app.values.upscaler = 'default'
+    assert.match(app.graphicsSummary(), /Auto.*Quality/)
+    assert.doesNotMatch(app.graphicsSummary(), /DLSS|FSR/)
+    app.values.upscaler = 'fsr'
+    assert.match(app.graphicsSummary(), /FSR Quality/)
+  }
+})
+test('Graphics offers a manual install for missing FSR when explicitly requested or selected by Auto', () => {
+  for (const [arch, vendorId, upscaler] of [['ada', 0x10de, 'fsr'], ['rdna3', 0x1002, 'default'], ['rdna3', 0x8086, 'default']]) {
+    const app = fixture(arch)
+    app.hardware.vendorId = vendorId
+    app.values.upscaler = upscaler
+    app.values.frame_generation = 'off'
+    app.packages = ['dlss', 'fsr', 'xess'].map(id => ({ id, status: 'Missing' }))
+    const html = app.renderDlssRuntimeCallouts()
+    assert.match(html, /Missing: FSR/)
+    assert.match(html, /data-runtime="fsr"[^>]*>[^<]*(?:<span>)?Install FSR/)
+    assert.doesNotMatch(html, /data-runtime="(?:dlss|xess)"/)
+    app.packages[1].status = 'Verified'
+    assert.equal(app.renderDlssRuntimeCallouts(), '')
+  }
+})
+
+test('Graphics exposes Repair rather than Install for a mismatched selected upscaler package', () => {
+  for (const [id, label] of [['dlss', 'DLSS'], ['fsr', 'FSR'], ['xess', 'Intel XeSS 3.0.2']]) {
+    const app = fixture('ada')
+    app.values.upscaler = id
+    app.values.frame_generation = 'off'
+    app.packages = [{ id, status: 'Installed' }]
+    const html = app.renderDlssRuntimeCallouts()
+    assert.ok(html.includes('Needs repair') && html.includes(label), id)
+    assert.match(html, new RegExp(`data-runtime="${id}"[^>]*>`))
+    assert.match(html, /<span>Repair<\/span>/)
+    assert.doesNotMatch(html, /<span>Install /)
+    app.runtimeBusy = true
+    assert.match(app.renderDlssRuntimeCallouts(), new RegExp(`data-runtime="${id}"[^>]* disabled`))
+    app.runtimeBusy = false
+    app.runtimeProgress = { id, bytes: 1, total: 2 }
+    assert.match(app.renderDlssRuntimeCallouts(), /Installing .*50%/)
+    assert.doesNotMatch(app.renderDlssRuntimeCallouts(), /<button/)
+    app.runtimeProgress = undefined
+    app.values.upscaler = 'off'
+    assert.equal(app.renderDlssRuntimeCallouts(), '')
+  }
+})
 test('Graphics distinguishes queued, installing and manual DLSS and updates only the progress text', () => {
   const s = fixture()
   s.tab = 'Settings'

@@ -189,12 +189,12 @@ function updateFactsBar(): void {
 export function graphicsSummary(): string {
   const profile = activeConsoleProfile()
   const up = settingValue('upscaler')
-  const provider = up === 'default' ? (isNvidiaGpu() ? 'dlss' : 'fsr') : up
+  const unsupportedDlss = up === 'dlss' && state.hardware?.vendorId != null && !isNvidiaGpu()
   const mode = displayChoice('upscaler_mode')
   return [
     t(consoleField.choices!.find(([id]) => id === profile)![1]),
-    provider === 'off' ? 'TAAU' :
-      formatChoiceLabel(provider) + ' ' + formatChoiceLabel(mode === 'default' ? defaultUpscalerMode(state.config.launch.console) : mode),
+    up === 'off' ? 'TAAU' : unsupportedDlss ? `DLSS (${t('Not supported on this GPU.')})` :
+      (up === 'default' ? t('Auto') : formatChoiceLabel(up)) + ' ' + formatChoiceLabel(mode === 'default' ? defaultUpscalerMode(state.config.launch.console) : mode),
     formatChoiceLabel(outputSize(state.config.launch.console, state.config.launch.resolution, state.hardware, state.config.launch.ultrawide)),
   ].join(listSeparator())
 }

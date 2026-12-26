@@ -383,6 +383,13 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (!isNvidiaGpu() && ['dlssPreset', 'rrPreset', 'ray_reconstruction', 'raw_reflections', 'reflex'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
   }
+  // Preserve a saved explicit DLSS choice on non-NVIDIA hardware. Unlike
+  // Auto, the core falls back to TAAU when this SDK cannot initialize.
+  if (up === 'dlss' && state.hardware?.vendorId != null && !isNvidiaGpu()) {
+    if (key === 'upscaler' || ['upscaler_mode', 'upscaler_sharpener', 'upscaler_sharpening'].includes(key)) {
+      return { disabled: key !== 'upscaler', offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
+    }
+  }
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
   }
@@ -448,8 +455,10 @@ function renderSegmentedHtml(
 ): string {
   const label = kind === 'setting' ? state.definitions.get(key)?.label : launchFields.find(f => f.key === key)?.label
   if (!isNvidiaGpu() && key === 'upscaler') {
-    options = options.filter(option => option.value !== 'dlss')
-    if (key === 'upscaler' && current === 'dlss') current = 'default'
+    // Keep an imported explicit choice visible without treating it as Auto.
+    options = current === 'dlss' ? options.map(option => option.value === 'dlss'
+      ? { ...option, disabled: true, title: state.hardware?.vendorId != null ? 'DLSS needs an RTX card. FSR works on most GPUs.' : undefined } : option)
+      : options.filter(option => option.value !== 'dlss')
   }
   if (key === 'upscaler_sharpener' && (settingValue('upscaler') === 'fsr' || !isNvidiaGpu())) {
     // FSR uses its built-in RCAS for saved DLSS CAS profiles.
@@ -611,7 +620,8 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const { console: profile, resolution, ultrawide } = state.config.launch
   const backend = settingValue('upscaler')
   const opts = ['default', ...choices].map(mode => {
-    const size = renderDimensions(profile, resolution, mode, backend, isNvidiaGpu(), state.hardware, ultrawide)
+    const size = backend === 'dlss' && state.hardware?.vendorId != null && !isNvidiaGpu() ? ''
+      : renderDimensions(profile, resolution, mode, backend, isNvidiaGpu(), state.hardware, ultrawide)
     const label = mode === 'default' && size
       ? t('Auto ({0})', formatChoiceLabel(defaultUpscalerMode(profile))) : formatChoiceLabel(mode)
     return [mode, size ? `${label} · \u2066${size}\u2069` : label]

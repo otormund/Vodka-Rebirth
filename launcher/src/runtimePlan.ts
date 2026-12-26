@@ -50,6 +50,15 @@ interface Selection {
   rr: string
 }
 
+// This is a package recommendation, not a prediction of successful SDK activation.
+// Auto prefers DLSS on NVIDIA and FSR otherwise. An explicit incompatible DLSS
+// request falls back to the game's own upscaler, not another vendor SDK.
+export function recommendedUpscaler(value: string, gpu?: Hardware): string {
+  const target = vendor(gpu)
+  if (value === 'default') return target === 'nvidia' ? 'dlss' : 'fsr'
+  if (value === 'dlss' && target !== 'nvidia' && target !== 'unknown') return 'off'
+  return value
+}
 export function runtimePlan(packages: Package[], gpu: Hardware | undefined, selected: Selection, agility = true) {
   if (!agility) packages = packages.filter(pkg => pkg.id !== 'agility')
   const target = vendor(gpu)
@@ -57,7 +66,7 @@ export function runtimePlan(packages: Package[], gpu: Hardware | undefined, sele
   const automatic = rtx ? 'dlss' : 'fsr'
   const provider = (value: string) =>
     value === 'default' || (!rtx && value === 'dlss') ? automatic : value
-  const up = provider(selected.upscaler)
+  const up = recommendedUpscaler(selected.upscaler, gpu)
   const fg = provider(selected.generator)
   const wanted = new Set(agility ? ['agility', 'sdl'] : ['sdl'])
   if (up !== 'off') wanted.add(up)

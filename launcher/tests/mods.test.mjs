@@ -394,6 +394,11 @@ const settings = { upscaler: 'default', generator: 'default', generation: 'off',
 test('only recommend packages needed by the selected GPU and features', () => {
   const plan = (vendorId, overrides, arch) => runtimePlan(packages, { vendorId, arch }, { ...settings, ...overrides }).recommended.map(p => p.id)
   assert.deepEqual(plan(0x1002), ['agility', 'sdl', 'fsr'])
+  // Explicit unavailable SR does not become Auto/FSR; FG remains independent.
+  for (const vendorId of [0x1002, 0x8086]) {
+    assert.deepEqual(plan(vendorId, { upscaler: 'dlss' }), ['agility', 'sdl'])
+    assert.deepEqual(plan(vendorId, { upscaler: 'fsr' }), ['agility', 'sdl', 'fsr'])
+  }
   assert.deepEqual(plan(0x1002, { upscaler: 'dlss', generator: 'dlss', generation: '2x', unlocker: true, frameWarp: 'on' }), ['agility', 'sdl', 'fsr'])
   assert.deepEqual(plan(0x8086, { upscaler: 'xess' }), ['agility', 'sdl', 'xess'])
   assert.deepEqual(plan(0x10de, { upscaler: 'off' }), ['agility', 'sdl'])

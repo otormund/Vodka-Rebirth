@@ -2,8 +2,9 @@ import { icons, launchFields } from '../../controls'
 import { activeConsoleProfile, needsMoreVram, customPreset, graphicsPresets, matchesPreset, presetHistory } from '../../graphics-presets'
 import { t } from '../../i18n'
 import { officialRuntimeOffer } from '../../official-runtime'
+import { recommendedUpscaler } from '../../runtimePlan'
 import {
-  getFieldDimState, isBusyProcess, isNvidiaGpu, renderSegmentedHtml, runtimeInstallStatus,
+  getFieldDimState, isBusyProcess, renderSegmentedHtml, runtimeInstallStatus,
   selectedFrameGenProvider, settingValue, tx,
 } from '../../render'
 import { state } from '../../state'
@@ -25,14 +26,16 @@ export function renderConsoleProfileControl(): string {
 }
 
 function renderDlssRuntimeCallouts(): string {
-  if (!state.runtimesChecked) return ''
+  if (!state.runtimesChecked || state.runtimeLoading) return ''
   const dlssAvailable = !getFieldDimState('ray_reconstruction').disabled
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
-  const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
+  const sr = recommendedUpscaler(settingValue('upscaler'), state.hardware)
+  const wantsXess = sr === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
   const features = [
-    { enabled: isNvidiaGpu() && ['default', 'dlss'].includes(settingValue('upscaler')), id: 'dlss', label: 'DLSS' },
-    { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
+    { enabled: sr === 'dlss', id: 'dlss', label: 'DLSS', repairable: true },
+    { enabled: sr === 'fsr', id: 'fsr', label: 'FSR', repairable: true },
+    { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2', repairable: sr === 'xess' },
     { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: t('DLSS Ray Reconstruction') },
     // The frame generator row already offers a single install for its entire stack.
     { enabled: dlssAvailable && state.config.launch.dlssInt8 !== 'off' && selectedFrameGenProvider() !== 'int8',
@@ -41,22 +44,25 @@ function renderDlssRuntimeCallouts(): string {
   const unavailable = !state.config.paths.larpExe
   const disabled = unavailable || state.runtimeBusy || !!state.runtimeAuto?.active || isBusyProcess() || state.updateInstalling
   return features
-    .filter(({ enabled, id }) => enabled && state.packages.some(pkg => pkg.id === id && pkg.status === 'Missing'))
-    .map(({ id, label }) => {
+    .filter(({ enabled }) => enabled)
+    .map(({ id, label, repairable }) => {
+      const pkg = state.packages.find(pkg => pkg.id === id)
+      const repair = repairable && pkg?.status === 'Installed'
+      if (pkg?.status !== 'Missing' && !repair) return ''
       const status = runtimeInstallStatus(id, label)
       if (status === '') return ''
       const offer = officialRuntimeOffer(id)
       const action = status || !offer ? '' : `
         <div class="callout-actions">
           <button type="button" class="btn sm primary" data-runtime="${esc(id)}" data-unavailable="${unavailable}"${disabled ? ' disabled' : ''}>
-            ${icons.download}<span>${tx('Install {0}', label)}</span>
+            ${repair ? '' : icons.download}<span>${repair ? tx('Repair') : tx('Install {0}', label)}</span>
           </button>
         </div>`
       return `
         <div class="callout" role="note">
           <div class="callout-body">
             <span class="callout-icon">${icons.info}</span>
-            <p class="callout-text">${status ?? (offer ? tx('Missing: {0}', label) :
+            <p class="callout-text">${status ?? (repair ? `${tx('Needs repair')}: ${esc(label)}` : offer ? tx('Missing: {0}', label) :
               tx('Missing: {0}', label) + '. ' + tx('Open Runtimes'))}</p>
           </div>
           ${action}
