@@ -423,11 +423,26 @@ impl Inventory {
     // against the leaf names of all its mappings, including partial views.
     fn of(files: &[(String, u64)], views: &[CacheView]) -> Self {
         let mut all = Self { files: files.len(), ..Self::default() };
+        // Avoid repeatedly splitting every mapped path for large inventories.
+        // Keep tiny scans allocation-free. Only large files need a lookup.
+        const INDEX_MIN: usize = 8;
+        fn leaf(view: &CacheView) -> &str {
+            view.path.rsplit('\\').next().unwrap_or_default()
+        }
+        let mut large_files = files.iter().filter(|(_, size)| *size >= LARGE_VIEW as u64);
+        let mapped = (views.len() >= INDEX_MIN && large_files.nth(INDEX_MIN - 1).is_some()).then(|| {
+            views.iter().map(|v| leaf(v).to_ascii_lowercase()).collect::<std::collections::HashSet<_>>()
+        });
         for (name, size) in files {
             all.bytes = all.bytes.saturating_add(*size);
-            if *size >= LARGE_VIEW as u64 && !views.iter().any(|view| {
-                view.path.rsplit('\\').next().unwrap_or_default().eq_ignore_ascii_case(name)
-            }) {
+            if *size < LARGE_VIEW as u64 {
+                continue;
+            }
+            let present = match &mapped {
+                Some(names) => names.contains(&name.to_ascii_lowercase()),
+                None => views.iter().any(|v| leaf(v).eq_ignore_ascii_case(name)),
+            };
+            if !present {
                 all.unmapped = all.unmapped.saturating_add(*size);
                 all.largest = all.largest.max(*size);
             }
@@ -1413,6 +1428,20 @@ mod tests {
         assert_eq!(of(&[first.clone(), duplicate]), (2 * large, 2 * large));
         assert_eq!(of(&[first, relocated]), (0, 0));
         assert_eq!(Inventory::of(&[], &[]), Inventory::default());
+    }
+
+    #[test]
+    fn indexed_inventory_counts_only_unmapped_large_files() {
+        let large = LARGE_VIEW as u64;
+        let mut files: Vec<_> = (0..32).map(|i| (format!("{i}.NVPH"), large)).collect();
+        files.push(("small.nvph".into(), large - 1));
+        let views: Vec<_> = (0..32).map(|i| CacheView {
+            path: format!(r"\Device\relocated\{}.nvph", i % 16),
+            ..cache_view(1)
+        }).collect();
+        assert_eq!(Inventory::of(&files, &views), Inventory {
+            files: 33, bytes: 33 * large - 1, unmapped: 16 * large, largest: large,
+        });
     }
 
     #[test]
