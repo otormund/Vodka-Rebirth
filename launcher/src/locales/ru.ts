@@ -1,5 +1,8 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Reused": "Повторно использовано",
+  "History reused": "Из истории",
+  "Deduplicated": "Дедуплицировано",
   "Wait for the current task to finish before changing folders.": "Дождитесь завершения текущей задачи, прежде чем менять папки.",
   "Nothing is copied or moved. Saves, settings and key bindings will be loaded from the selected folder.": "Ничего не копируется и не перемещается. Сохранения, настройки и назначения клавиш будут загружены из выбранной папки.",
   "Nothing is copied or moved. A new shader cache may need preparation.": "Ничего не копируется и не перемещается. Новый кэш шейдеров может потребовать подготовки.",

@@ -152,6 +152,8 @@ test('shader drawer distinguishes preparation, compatibility translation and fin
   assert.doesNotMatch(cached.textContent, /[0-9%]/)
   log('PROGRESS 5/5')
   assert.equal(message.textContent, 'Finishing…')
+  log('pipelines 2 reused, 1 created')
+  log('pipeline_session history_reused=1 deduplicated=1 created=1')
   log('prepared 5/5 shaders (3 cached, 2 newly translated, 3 pipelines, 0 skipped)')
   assert.equal(cached.textContent, '3')
   s.process.active = false
@@ -160,6 +162,7 @@ test('shader drawer distinguishes preparation, compatibility translation and fin
   assert.equal(drawer.hidden, true)
   assert.equal(result.hidden, false)
   assert.match(summary.textContent, /Cached 3 · Newly translated 2/)
+  assert.match(summary.textContent, /Pipelines 3 \(History reused 1 · Deduplicated 1\)/)
 
   s.process = { kind: 'shaders', active: true }
   s.shaderResult = undefined
@@ -197,7 +200,16 @@ test('footer shows the current setup, can cancel with missing data, and estimate
   s.shaderStats.ingest('PROGRESS 2/5')
   s.updateActionbar()
   assert.equal(s.elements['shader-pct'].textContent, '40%')
-  assert.equal(s.elements['shader-eta'].textContent, 'About 15000 left')
+  assert.equal(s.elements['shader-eta'].textContent, 'Estimating…')
+  s.Date.now = () => 14000
+  s.shaderStats.ingest('PROGRESS 3/5')
+  s.updateActionbar()
+  assert.equal(s.elements['shader-eta'].textContent, 'About 6000 left')
+  s.shaderStats.ingest('PROGRESS 999/1000')
+  s.updateActionbar()
+  assert.equal(s.elements['shader-pct'].textContent, '99%')
+  assert.equal(s.elements['shader-eta'].textContent, 'Estimating…')
+  s.Date.now = () => 11000
   s.ready = true
   s.process = { kind: 'play', active: true }
   assert.equal(s.playHeading()[1], 'Changes here apply the next time you start the game. Press F10 in game to change settings now.')

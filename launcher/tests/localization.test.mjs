@@ -1728,3 +1728,24 @@ test('the product palette name is rebranded but its persisted identifier stays e
   assert.equal(preset.name, 'Vodka Rebirth')
   assert.equal(preset.backendPreset, 'ember')
 })
+
+test('pipeline result distinguishes shader hits, history reuse and same-session dedup in every locale', async () => {
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    const stats = new ShaderStats()
+    stats.ingest('pipelines 5 reused, 4 created')
+    const legacy = stats.summary(false, t, code)
+    assert.ok(legacy.includes(t('Reused') + ' ' + (5).toLocaleString(code)), code)
+    stats.ingest('pipeline_session history_reused=3 deduplicated=2 created=4')
+    stats.ingest('prepared 10/10 shaders (6 cached, 4 newly translated, 9 pipelines, 0 skipped)')
+    const summary = stats.summary(false, t, code)
+    for (const [label, value] of [['Cached', 6], ['History reused', 3], ['Deduplicated', 2]]) {
+      assert.ok(summary.includes(t(label) + ' ' + value.toLocaleString(code)), code + ' ' + label)
+    }
+    if (code !== 'en') {
+      const catalog = (await import('../src/locales/' + code + '.ts')).default
+      for (const key of ['Reused', 'History reused', 'Deduplicated']) assert.ok(catalog[key]?.trim(), code + ' ' + key)
+    }
+  }
+  await setLanguage('en', null)
+})

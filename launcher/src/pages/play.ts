@@ -79,7 +79,7 @@ function updateShaderDrawer(): void {
   const done = state.process.done ?? state.shaderStats.done
   const total = state.process.total ?? state.shaderStats.total
   const hasDeterminate = done != null && total != null && total > 0
-  const pct = hasDeterminate ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : null
+  const pct = hasDeterminate ? (done >= total ? 100 : Math.min(99, Math.round(done / total * 100))) : null
 
   if (msgEl) {
     if (hasDeterminate) {
@@ -95,9 +95,9 @@ function updateShaderDrawer(): void {
   if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
   const eta = el('shader-eta')
   if (eta) {
-    const elapsed = state.telemetry.startedAt ? Date.now() - state.telemetry.startedAt : 0
-    eta.textContent = hasDeterminate && done > 0 && done < total && elapsed > 0
-      ? t('About {0} left', formatDuration(Math.ceil(elapsed * (total - done) / done / 1000) * 1000))
+    const remaining = hasDeterminate ? state.shaderStats.remainingMs(done, total, Date.now()) : null
+    eta.textContent = remaining != null
+      ? t('About {0} left', formatDuration(remaining))
       : hasDeterminate && done >= total ? t('Finishing…') : t('Estimating…')
   }
   if (track && fill) {

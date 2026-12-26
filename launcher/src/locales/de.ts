@@ -1,4 +1,7 @@
 export default {
+  "Reused": "Wiederverwendet",
+  "History reused": "Aus Historie wiederverwendet",
+  "Deduplicated": "Dedupliziert",
   "Wait for the current task to finish before changing folders.": "Warte, bis die aktuelle Aufgabe abgeschlossen ist, bevor du die Ordner wechselst.",
   "Nothing is copied or moved. Saves, settings and key bindings will be loaded from the selected folder.": "Es wird nichts kopiert oder verschoben. Spielstände, Einstellungen und Tastenbelegungen werden aus dem ausgewählten Ordner geladen.",
   "Nothing is copied or moved. A new shader cache may need preparation.": "Es wird nichts kopiert oder verschoben. Ein neuer Shader-Cache muss möglicherweise vorbereitet werden.",

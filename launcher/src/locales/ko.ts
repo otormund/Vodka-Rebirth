@@ -1,6 +1,9 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Reused": "재사용",
+  "History reused": "기록에서 재사용",
+  "Deduplicated": "중복 제거",
   "Wait for the current task to finish before changing folders.": "현재 작업이 끝난 후 폴더를 변경하세요.",
   "Nothing is copied or moved. Saves, settings and key bindings will be loaded from the selected folder.": "파일을 복사하거나 이동하지 않습니다. 저장 데이터, 설정, 키 바인딩은 선택한 폴더에서 불러옵니다.",
   "Nothing is copied or moved. A new shader cache may need preparation.": "파일을 복사하거나 이동하지 않습니다. 새 셰이더 캐시를 준비해야 할 수 있습니다.",

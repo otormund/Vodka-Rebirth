@@ -1,5 +1,8 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Reused": "已复用",
+  "History reused": "历史复用",
+  "Deduplicated": "已去重",
   "Wait for the current task to finish before changing folders.": "请等待当前任务完成后再更改文件夹。",
   "Nothing is copied or moved. Saves, settings and key bindings will be loaded from the selected folder.": "不会复制或移动任何内容。存档、设置和按键绑定将从所选文件夹加载。",
   "Nothing is copied or moved. A new shader cache may need preparation.": "不会复制或移动任何内容。新的着色器缓存可能需要提前准备。",

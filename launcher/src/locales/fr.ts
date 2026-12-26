@@ -1,6 +1,9 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Reused": "Réutilisés",
+  "History reused": "Réutilisés de l’historique",
+  "Deduplicated": "Dédupliqués",
   "Wait for the current task to finish before changing folders.": "Attendez la fin de la tâche en cours avant de changer de dossier.",
   "Nothing is copied or moved. Saves, settings and key bindings will be loaded from the selected folder.": "Rien n'est copié ni déplacé. Les sauvegardes, les paramètres et les raccourcis clavier seront chargés depuis le dossier sélectionné.",
   "Nothing is copied or moved. A new shader cache may need preparation.": "Rien n'est copié ni déplacé. Un nouveau cache de shaders peut nécessiter une préparation.",

@@ -1,4 +1,7 @@
 export default {
+  "Reused": "Yeniden kullanılan",
+  "History reused": "Geçmişten yeniden kullanılan",
+  "Deduplicated": "Tekilleştirilen",
   "Wait for the current task to finish before changing folders.": "Klasörleri değiştirmeden önce mevcut görevin tamamlanmasını bekleyin.",
   "Nothing is copied or moved. Saves, settings and key bindings will be loaded from the selected folder.": "Hiçbir şey kopyalanmaz veya taşınmaz. Kayıtlar, ayarlar ve tuş atamaları seçilen klasörden yüklenir.",
   "Nothing is copied or moved. A new shader cache may need preparation.": "Hiçbir şey kopyalanmaz veya taşınmaz. Yeni gölgelendirici önbelleğinin hazırlanması gerekebilir.",

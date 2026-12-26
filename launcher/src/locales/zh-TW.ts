@@ -1,6 +1,9 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Reused": "已重複使用",
+  "History reused": "從歷史重複使用",
+  "Deduplicated": "已去除重複",
   "Wait for the current task to finish before changing folders.": "請等待目前工作完成後再變更資料夾。",
   "Nothing is copied or moved. Saves, settings and key bindings will be loaded from the selected folder.": "不會複製或移動任何內容。存檔、設定和按鍵綁定將從選取的資料夾載入。",
   "Nothing is copied or moved. A new shader cache may need preparation.": "不會複製或移動任何內容。新的著色器快取可能需要先行準備。",

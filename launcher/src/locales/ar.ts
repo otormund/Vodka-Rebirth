@@ -1,4 +1,7 @@
 export default {
+  "Reused": "مُعاد الاستخدام",
+  "History reused": "مُعاد الاستخدام من السجل",
+  "Deduplicated": "مُزال التكرار",
   "Wait for the current task to finish before changing folders.": "انتظر حتى تنتهي المهمة الحالية قبل تغيير المجلدات.",
   "Nothing is copied or moved. Saves, settings and key bindings will be loaded from the selected folder.": "لن يتم نسخ أي شيء أو نقله. سيتم تحميل ملفات الحفظ والإعدادات وتعيينات المفاتيح من المجلد المحدد.",
   "Nothing is copied or moved. A new shader cache may need preparation.": "لن يتم نسخ أي شيء أو نقله. قد تحتاج ذاكرة التخزين المؤقت الجديدة للمظللات إلى التحضير.",

@@ -1,5 +1,8 @@
 // Bản dịch tiếng Việt của @anlegame cho trình khởi chạy VODKA.
 export default {
+  "Reused": "Đã dùng lại",
+  "History reused": "Dùng lại từ lịch sử",
+  "Deduplicated": "Đã loại trùng",
   "Wait for the current task to finish before changing folders.": "Hãy đợi tác vụ hiện tại hoàn tất trước khi đổi thư mục.",
   "Nothing is copied or moved. Saves, settings and key bindings will be loaded from the selected folder.": "Không có gì được sao chép hoặc di chuyển. Dữ liệu lưu, cài đặt và gán phím sẽ được tải từ thư mục đã chọn.",
   "Nothing is copied or moved. A new shader cache may need preparation.": "Không có gì được sao chép hoặc di chuyển. Bộ nhớ đệm shader mới có thể cần được chuẩn bị.",

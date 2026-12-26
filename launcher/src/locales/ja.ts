@@ -1,6 +1,9 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Reused": "再利用",
+  "History reused": "履歴から再利用",
+  "Deduplicated": "重複排除",
   "Wait for the current task to finish before changing folders.": "現在の処理が完了してからフォルダーを変更してください。",
   "Nothing is copied or moved. Saves, settings and key bindings will be loaded from the selected folder.": "コピーや移動は行われません。セーブデータ、設定、キーバインドは選択したフォルダーから読み込まれます。",
   "Nothing is copied or moved. A new shader cache may need preparation.": "コピーや移動は行われません。新しいシェーダーキャッシュの準備が必要になる場合があります。",
