@@ -332,7 +332,7 @@ function exactBuildTools(){
   fail(system&&pf&&isAbsolute(system)&&isAbsolute(pf),'Missing local Windows SDK paths');
   plain(system,{directory:true});plain(join(system,'System32'),{directory:true});
   const vswhere=join(pf,'Microsoft Visual Studio','Installer','vswhere.exe');
-  fail(sha(readPlain(vswhere,16*1024*1024))==='c54f3b7c9164ea9a0db8641e81ecddaa80c2664ef5a47c4191406f848cc07c662','Visual Studio locator hash mismatch');
+  fail(sha(readPlain(vswhere,16*1024*1024))==='c54f3b7c9164ea9a0db8641e81ecdda80c2664ef5a47c4191406f848cc07c662','Visual Studio locator hash mismatch');
   const locatorEnv={SYSTEMROOT:system,WINDIR:system,PATH:join(system,'System32'),ProgramFiles:process.env.ProgramFiles||'', 'ProgramFiles(x86)':pf};
   const vs=runTool(vswhere,['-latest','-products','*','-requires','Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-property','installationPath'],{env:locatorEnv});
   fail(isAbsolute(vs),'Missing installed MSVC');

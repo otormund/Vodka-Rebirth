@@ -17,6 +17,13 @@ const pin='ab'.repeat(32)+'\n';
 const same=()=>({commit,status:'',diff:'',untracked:[],origin:'https://github.com/otormund/Vodka-Rebirth.git',pin});
 const args=()=>parseCoreArgs(['release','--reviewed-commit',commit,'--build-id',id]);
 
+test('Visual Studio locator is pinned to the exact reviewed SHA-256',()=>{
+  const source=readFileSync(new URL('./core-build.mjs',import.meta.url),'utf8');
+  const pin=/sha\(readPlain\(vswhere,16\*1024\*1024\)\)===\s*'([a-f0-9]+)','Visual Studio locator hash mismatch'/.exec(source)?.[1];
+  assert.match(pin,/^[a-f0-9]{64}$/);
+  assert.equal(pin,'c54f3b7c9164ea9a0db8641e81ecdda80c2664ef5a47c4191406f848cc07c662');
+});
+
 test('core command accepts only explicit clean reviewed release or read-only preflight arguments',()=>{
   assert.deepEqual(args(),{mode:'release',reviewedCommit:commit,buildId:id});
   assert.equal(parseCoreArgs(['preflight','--build-id',id,'--reviewed-commit',commit]).mode,'preflight');
@@ -146,7 +153,7 @@ test('receipt ties reviewed commit, exact fresh paths and complete verified evid
   const shader=verifyCompiledShaders(tracked,retiredSource,compiledBytes);
   const value={buildId:id,...validateCheckout(args(),same()),
     tools:{target:'x86_64-pc-windows-msvc',node:'v26.5.0',git:'git version 2.56.1.windows.2',cargo:'cargo 1.98.1 (797e8a9bc fixture)',rustc:'rustc 1.98.1\ncommit-hash: 48a229ceaefd4985c50990b14116b6d856af0985\nhost: x86_64-pc-windows-msvc',msvc:'14.44.35207',windowsSdkPresent:'10.0.26100.0',...CORE_TOOL_PINS},
-    locks:{'Cargo.lock':{sha256:'a'.repeat(64),lfSha256:'76fcb01212680a10b6945c4a980251c73fb5b5ab40e9540035c1acc8c9039af7'}},
+    locks:{'Cargo.lock':{sha256:'a'.repeat(64),lfSha256:'d7295ad28315ba81ad1404923b89ff903626321eff2eb9eb9e6d44273b8616de'}},
     snapshot:{path:base+'/snapshot',count:13,sha256:'b'.repeat(64)},
     crates:{locked:3,verified:2,nativePackages:2,absentOutsideNativeGraph:['unused@1.0.0'],archivesSha256:'c'.repeat(64)},
     binary:{path:base+'/x86_64-pc-windows-msvc/release/vodka.exe',bytes:128,sha256:'d'.repeat(64)},
